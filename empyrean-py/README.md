@@ -21,8 +21,7 @@ Uncertainty-first orbit propagation, ephemeris, orbit determination, and event d
 pip install empyrean
 ```
 
-Current release: **0.11.0rc1** (release candidate); `--pre` is required
-until 0.11.0 is final.
+Current release: **0.11.0**.
 
 A plain install pulls empyrean
 together with the B612 Foundation's

@@ -25,7 +25,7 @@ raw FFI pointers.
 
 ```toml
 [dependencies]
-empyrean = "0.11.0-rc.1"
+empyrean = "0.11.0"
 ```
 
 ## What it does

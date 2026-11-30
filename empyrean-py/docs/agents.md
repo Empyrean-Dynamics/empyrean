@@ -33,10 +33,10 @@ or copy `plugins/empyrean/skills/empyrean/` into your project's `.agents/skills/
 
 The `release` branch carries the skill for the latest final release, and
 `main` carries the next version, release candidates included. The Claude
-Code install reads `release`; the other agents read `main`. Until 0.11.0
-is final, `release` carries the 0.11.0 release candidate, because the
-skill first shipped during that cycle, and the matching package installs
-with `pip install --pre empyrean`.
+Code install reads `release`; the other agents read `main`. The release
+workflow fast-forwards `release` to each final tag, so the skill the
+Claude Code install reads documents the latest final release, 0.11.0, and
+the matching package installs with `pip install empyrean`.
 
 Once installed, the agent loads the skill's description at the start of
 a session and its body when a task matches; nothing is sent anywhere.

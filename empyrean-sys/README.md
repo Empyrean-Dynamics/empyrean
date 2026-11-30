@@ -68,16 +68,59 @@ independent counter instead, now retired, whose last published value is
 2 (v0.9.0); that counter is the subject of the historical notes below,
 and no library has ever reported a value between it and 1000.
 
-The 0.11.0 cycle reports 1100. Every layout change of that cycle ships
-under it, whichever pre-release carries the change first.
+The 0.11.0 release reports 1100. Every layout change of that cycle ships
+under it, whichever pre-release carried the change first.
 
 Only the base version is encoded — the pre-release suffix is not, so
-`0.10.0-rc.1` and `0.10.0` both report `1000`. The handshake therefore
+`0.11.0-rc.1` and `0.11.0` both report `1100`. The handshake therefore
 separates one version from another and never a version from its own
 pre-releases: a boundary change inside a pre-release cycle is not caught
 by it, and both sides must be rebuilt together.
 
+### The 0.11.0 ABI
+
+A consumer built against the 0.10.0 header is refused at the version
+handshake: recompile against this release's header. The changes, relative
+to 0.10.0:
+
+- **One packed joint.** An orbit's whole uncertainty is one
+  `EmpyreanPackedJoint` (56 bytes): the packed lower triangle over the state
+  and every solved parameter, an axis layout naming which parameter each
+  column belongs to, and the tags that say what the matrix describes. It is
+  the single covariance home on input and output, and the flat 6×6 on a
+  coordinate state is a derived view of its leading block. It replaces the
+  `EmpyreanOrbitCovariance` / `EmpyreanParamColumn` side arrays and the
+  `non_grav_cross` border of the 0.10.0 section below, which that section
+  keeps for consumers crossing from 0.9.0. `EmpyreanOrbit` is 672 bytes and
+  `EmpyreanODResult` 8048. A joint that breaks its own layout is refused by
+  a named `EMPYREAN_*` error code, never accepted and turned into a wrong
+  answer.
+- **Layout breaks, by size.** `EmpyreanEventConfig` grew from 40 to 56 bytes
+  (`detection_enabled`, `dense_origin`, `capture_criterion`), shifting every
+  field after `events` in `EmpyreanPropagationConfig` and
+  `EmpyreanEphemerisConfig`. `EmpyreanPhotometryConfig` grew from 32 to 48
+  bytes with the `band_conversions` pointer and length
+  (`EmpyreanBandConversion`, 24 bytes per row), and `EmpyreanODConfig` is
+  552 bytes. Re-derive a hand-mirrored layout rather than appending to it.
+- **Time scales.** `EMPYREAN_TIME_SCALE_UTC` (`0`) and
+  `EMPYREAN_TIME_SCALE_TDB` (`1`) name the scale of every time the boundary
+  takes or returns.
+- **Failure location.** `empyrean_error_location` (32-byte
+  `EmpyreanErrorLocation`) and `empyrean_error_location_free` report which
+  orbit, `orbit_id` and epoch a failed batch call failed on.
+- **The night product.** `empyrean_compute_visibility` surveys an orbit
+  against ground sites and fills an `EmpyreanVisibilityBatch`, released with
+  `empyrean_visibility_result_free`. The visibility fields of
+  `EmpyreanObservatoryConfig` are applied by it.
+- **Refused by name.** A solved parameter axis the observations leave
+  unconstrained is `EMPYREAN_OD_ERROR_SOLVED_AXIS_UNCONSTRAINED` (`53`).
+  The pre-built handle's encounter-floor guard is
+  `EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_ENCOUNTER_FLOOR` (`-23`).
+
 ### The 0.10.0 ABI — the joint covariance
+
+This section describes the 0.10.0 carriers; the 0.11.0 packed joint above
+supersedes them.
 
 The boundary now carries the **off-diagonal** blocks of a fit's
 `(6+P) × (6+P)` covariance, not only its diagonal blocks. Input side,
@@ -117,8 +160,7 @@ here, are in the ABI 3 notes below.
 
 Three new input structs carry the terms: `EmpyreanParamColumn` (16 bytes),
 `EmpyreanStateParamCross` (64), `EmpyreanParamPairCross` (40), plus
-`EmpyreanOrbitCovariance` (184) on the output side. Nine new constants:
-`EMPYREAN_PARAM_COLUMN_MARSDEN` / `_DT` / `_AMRAT` / `_THRUST`,
+`EmpyreanOrbitCovariance` (184) on the output side. New constants:
 `EMPYREAN_PARAM_FIXED` / `_SOLVED` / `_CONSIDERED`,
 `EMPYREAN_MAX_THRUST_SEGMENTS`, and
 `EMPYREAN_REJECTION_PER_OBSERVATION_SITE_REQUIRED` (15).
@@ -136,9 +178,8 @@ diagnostic. Every other change in this release is an append:
 `CoordinateState` 360 → 512, `EmpyreanOrbit` 648 → 832 → 912,
 `EmpyreanPropagatedState` 2392 → 2576, `EmpyreanNonGravParams` 160 → 176
 (`has_dt_variance` / `dt_variance`, which had no wire at all before),
-`EmpyreanObservatoryConfig` 40 → 64 (the visibility fields, which are
-marshaled in full but which no exported entry point applies — the gates that
-read them live in the engine's unexported visibility survey), and
+`EmpyreanObservatoryConfig` 40 → 64 (the visibility fields, applied by the
+`empyrean_compute_visibility` survey that 0.11.0 exports), and
 `EmpyreanODResult` 7688 → 8128 → 8192 (the joint, `dispositions`, the
 per-segment thrust posteriors and the `warnings` channel, then the
 solver-termination block), carrying
@@ -380,11 +421,9 @@ at the repository root for field-level semantics.
   `has_max_sun_altitude_deg` / `max_sun_altitude_deg` pair (unset takes the
   engine's default of −18°, astronomical twilight; the `has_` switch exists
   because `0.0` is a legal solar altitude, so a defaulted zero would plan a
-  campaign in daylight). Both are marshaled across in full, and **no
-  exported entry point applies them**: the gates that read them belong to
-  the engine's visibility survey, which this ABI does not export. They
-  ride the struct so that exposing the survey later needs no further ABI
-  break.
+  campaign in daylight). Both are marshaled across in full and are read by
+  `empyrean_compute_visibility`; `empyrean_evaluate_plan` does not apply
+  them.
 - **Basis-tagged mixture components.** Each `EmpyreanMixtureComponent`
   is tagged with the reference `frame` and center-body `origin` (NAIF
   id) its mean and covariance are expressed in.

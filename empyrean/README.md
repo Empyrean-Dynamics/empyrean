@@ -31,9 +31,10 @@ empyrean = "0.11.0"
 ## What it does
 
 - **Propagation** — N-body (Sun, planets, Moon, Pluto) with EIH general relativity, Sun J2 and Earth J2–J4 zonal harmonics, 16 asteroid perturbers, and the Marsden non-gravitational model — selectable across Approximate / Basic / Standard force-model tiers (Standard is the default). GR15 and DOP853 integrators. Optional finite-burn thrust arcs — constant-RTN, velocity-tangent, or inertial-fixed steering, with per-arc Δv targeting corrections — layer on as a continuous-thrust force input.
-- **Uncertainty** — First-order (Jet1) state transition matrices; second-order (Jet2) state transition tensors; unscented sigma-point and Monte Carlo sampling; an adaptive Auto mode that escalates the method automatically through close approaches and relaxes it elsewhere. Optional per-epoch tagged-covariance readback. A fit over the state and *P* parameters produces one (6+*P*)×(6+*P*) covariance, and the **off-diagonal** blocks travel with it — onto the fitted orbit, through propagation, and into impact probability, B-planes and ephemeris — so a chained calculation is conditioned on the covariance the fit actually computed rather than on its diagonal blocks.
+- **Uncertainty**: First-order (Jet1) state transition matrices; second-order (Jet2) state transition tensors; unscented sigma-point and Monte Carlo sampling; Gaussian-mixture splitting at close approaches; an adaptive Auto mode that escalates the method automatically through close approaches and relaxes it elsewhere. Every method propagates at every solved-parameter width from 6 to 17, and a method with no honest implementation on a path is refused by name, never substituted (a fit's covariance is first order, and a fit asked for any other method refuses). Optional per-epoch tagged-covariance readback. A fit over the state and *P* parameters produces one (6+*P*)×(6+*P*) covariance, and the **off-diagonal** blocks travel with it, onto the fitted orbit, through propagation, and into impact probability, B-planes and ephemeris, so a chained calculation is conditioned on the covariance the fit actually computed rather than on its diagonal blocks.
 - **Ephemeris** — RA/Dec, rates, photometry (H–G, H–G₁G₂, H–G₁₂), light time, phase angle, solar elongation, local horizon. Each row carries the 6×6 sky-plane covariance over (ρ, RA, Dec) and their rates, and the aberrated barycentric ICRF state at the photon-emission epoch with its own 6×6 covariance — both present when the input orbit carries a state covariance.
 - **Orbit determination** — Gauss, Herget, and systematic-ranging (admissible region + Manifold of Variations) IOD → N-body differential correction over optical and radar (delay / Doppler) observations fitted jointly, with span-grouped Jacobian reuse and outlier rejection. One call fits **every** object in an ADES set and returns per-object results keyed by designation. Solves beyond the six-element state for the Marsden A1/A2/A3 non-gravitational block, the cometary outgassing time delay DT, the SRP area-to-mass ratio AMRAT, and thrust Δv-correction segments — each partial supplied analytically by the hyperdual integrator, and each axis carrying a *disposition* (solved / considered / fixed) rather than a flag — and returns a tagged solved covariance that names every fitted parameter, a re-feedable orbit carrying that covariance's off-diagonal blocks, and an event-aware trust verdict on the delivered covariance. Every fit reports the solver's own stopping verdict, so a converged orbit and one the solver merely stopped producing steps for are distinguishable. Reusable through a pre-built force-model handle (build once, refit many) and through `Session` for mask-and-refit iteration on one arc. Optional post-fit photometry recovers H and the phase-function slope. Validated against `find_orb` and JPL SBDB.
+- **Observability**: `Context::compute_visibility` delivers the night product per site: twilight epochs, local solar midnight, observable intervals and a Moon-aware anchor with its circumstances and sky covariance.
 - **Events** — Close approach (start/end), periapsis, gravitational capture (start/end), shadow entry/exit, atmospheric entry/exit, impact, and possible impact.
 
 ## Quick start
@@ -74,7 +75,7 @@ or `compute_impact_probabilities`.
 ```rust,no_run
 # use empyrean::{Context, ODConfig};
 # let ctx = Context::from_data_dir(None)?;
-let obs = ctx.read_ades("observations.psv")?;   // optical + radar
+let obs = empyrean::query_observations(&["99942"], None)?;   // the MPC's optical arc
 // `determine` fits EVERY object in the arc and returns the batch;
 // `into_single` unwraps the one-object case and refuses to pick if
 // the file turned out to hold more.
@@ -141,6 +142,38 @@ on by default) is what recovers Earth co-orbitals of the 2010 TK7 /
 fitted as one piece fail loudly instead of delivering the reconcilable
 sub-arc with the remainder tagged `RejectionReason::OutsideArc`.
 
+The error law is part of the weighting contract. `WeightingConfig::noise_model`
+defaults to `NoiseModel::Gaussian`; `NoiseModel::StudentT { nu }` (with
+ν > 2, refused otherwise) fits a heavy-tailed law by iteratively reweighted
+least squares, so a large residual is down-weighted rather than removed, and it
+pairs with `RejectionKind::Blunder`. Every residual row records the σ it was
+fitted at (`sigma_ra_used_arcsec`, `sigma_dec_used_arcsec`) and its
+`robust_weight`.
+
+```rust,no_run
+use empyrean::{Context, NoiseModel, ODConfig, RejectionConfig, RejectionKind, WeightingConfig};
+
+let ctx = Context::from_data_dir(None)?;
+let obs = empyrean::query_observations(&["99942"], None)?;
+
+let cfg = ODConfig {
+    weighting: WeightingConfig {
+        noise_model: NoiseModel::StudentT { nu: 4.0 },
+        ..Default::default()
+    },
+    rejection: RejectionConfig { kind: RejectionKind::Blunder, ..Default::default() },
+    ..Default::default()
+};
+let fit = ctx.determine(&obs, None, &cfg)?.into_single()?;
+
+let r = &fit.residuals[0];
+println!(
+    "σ(RA) {:.3}\"  robust weight {:.3}",
+    r.sigma_ra_used_arcsec, r.robust_weight,
+);
+# Ok::<(), empyrean::Error>(())
+```
+
 ## Fitting a whole ADES set
 
 [`DetermineResults`] is the table `determine` returns: one
@@ -159,7 +192,8 @@ come back on `unmatched_orbit_ids()` rather than being dropped.
 use empyrean::{Context, ODConfig};
 
 let ctx = Context::from_data_dir(None)?;
-let obs = ctx.read_ades("nightly_batch.psv")?;
+// Several designations in one set: every object is fitted.
+let obs = empyrean::query_observations(&["99942", "2014 AA"], None)?;
 let fits = ctx.determine(&obs, None, &ODConfig::default())?;
 
 for entry in fits.iter() {
@@ -213,7 +247,7 @@ that fit's `termination` and `gn_step_qnorm`.
 ```rust,no_run
 # use empyrean::{Context, ODConfig, Session};
 # let ctx = Context::from_data_dir(None)?;
-let obs = ctx.read_ades("apophis.psv")?;
+let obs = empyrean::query_observations(&["99942"], None)?;
 
 // Find the noisy station's rows before `obs` moves into the session.
 let noisy: Vec<usize> = obs
@@ -298,44 +332,32 @@ travel with the matrix. Read a parameter's variance by its slot (`marsden_slot`,
 `width` alone is ambiguous (a 9×9 is Marsden-only *or* one thrust segment).
 
 ```rust,no_run
-use empyrean::{Context, ODConfig, ParamDisposition, SolveFor, SolveForParams};
+use empyrean::{Context, ODConfig, SolveForParams};
 
 let ctx = Context::from_data_dir(None)?;
-let obs = ctx.read_ades("comet_67p.psv")?;
+let obs = empyrean::query_observations(&["67P"], None)?;
 
-// First solve state + Marsden A1/A2/A3.
+// Solve state + Marsden A1/A2/A3.
 let fit = ctx.determine(&obs, None, &ODConfig {
     solve_for: SolveForParams::StateAndNonGrav,
     ..Default::default()
 })?.into_single()?;
 
-// Refine, additionally solving the outgassing time delay DT. Opening DT
-// requires a prior on it, carried on the orbit's packed covariance joint
-// (its DT axis) — the fitted orbit from the first solve already carries that
-// joint. Ask for DT without the prior and refine errors, never a zeroed
-// column.
-let prior = fit.orbit.with_non_grav_dt(Some(30.0));
-let refined = ctx.refine(&prior, &obs, &ODConfig {
-    solve_for: SolveForParams::Explicit(SolveFor {
-        marsden: ParamDisposition::Solved,
-        dt: ParamDisposition::Solved,
-        ..Default::default()
-    }),
-    ..Default::default()
-})?;
-
-// The solved covariance names its columns — read σ(DT) by slot.
-if let Some(cov) = &refined.solved_covariance {
-    if let Some(k) = cov.dt_slot {
-        println!(
-            "ΔDT = {:?} d,  σ(DT) = {:.3} d",
-            refined.dt_delta,
-            cov.matrix[k][k].sqrt(),
-        );
+// The solved covariance names its columns: read the Marsden block by slot,
+// never by guessing column order.
+if let Some(cov) = &fit.solved_covariance {
+    if let Some(k) = cov.marsden_slot {
+        println!("width {}, σ(A1) = {:e}", cov.width, cov.matrix[k][k].sqrt());
     }
 }
 # Ok::<(), empyrean::Error>(())
 ```
+
+Opening DT, AMRAT or a thrust segment is a `refine` call on an orbit whose
+packed joint already declares that axis: `refine` with
+`SolveForParams::Explicit(SolveFor { dt: ParamDisposition::Solved, .. })`
+on an orbit without the DT self-variance is refused by name, and
+`fit.orbit` from the state-plus-Marsden solve above does not carry one.
 
 ## The packed joint covariance
 
@@ -377,7 +399,7 @@ home.
 use empyrean::{Context, Epoch, ODConfig, PropagationConfig, SolveForParams};
 
 let ctx = Context::from_data_dir(None)?;
-let obs = ctx.read_ades("comet_67p.psv")?;
+let obs = empyrean::query_observations(&["67P"], None)?;
 let fit = ctx.determine(&obs, None, &ODConfig {
     solve_for: SolveForParams::StateAndNonGrav,
     ..Default::default()
@@ -471,7 +493,7 @@ whose band has no adopted V-band conversion are excluded and counted —
 use empyrean::{Context, ODConfig, PhotometryConfig};
 
 let ctx = Context::from_data_dir(None)?;
-let obs = ctx.read_ades("observations.psv")?;
+let obs = empyrean::query_observations(&["99942"], None)?;
 
 // Fit the orbit, then fit H/G from the magnitudes (Auto ladder:
 // H-only -> HG12 -> HG1G2).
@@ -525,26 +547,23 @@ conservative, which is the safe direction.
 Orbits, residuals, per-object fit summaries, ephemerides, and events all
 write to parquet, JSON, and CSV; orbits read back from all three as well
 (the propagator and the OD pipeline are the canonical producers of the
-rest). The three formats carry the same columns and differ only in how a
-non-computable number is spelled — CSV a literal `NaN`, JSON `null`,
-since JSON has no NaN literal. CSV is not the lossy choice for the ordinary
-column set: `write_orbits_csv` emits the same columns as
-`write_orbits_parquet`, covariance included.
+rest). The residual tables carry the same columns in all three formats and
+differ only in how a non-computable number is spelled, CSV a literal `NaN`,
+JSON `null`, since JSON has no NaN literal.
 
-The **joint** is where the three formats genuinely differ. Parquet carries the
-state↔Marsden border and the wide carrier in a tagged tail, so a fitted orbit
-round-trips through a parquet file holding the covariance the fit computed
-rather than its diagonal blocks. It is the only orbit format here that can,
-and the other two refuse such a batch **by name** rather than writing it
-short: the JSON orbit format is a flat row shape carrying the 6×6 and nothing
-beyond it, and CSV cannot express the difference between an absent cross and a
-supplied zero cross — it renders both as an empty cell, and that difference is
-load-bearing. A carrier holding thrust Δv terms is refused wherever it is
-offered, because no orbit-file format can serialize the thrust arcs those
-terms hang on. Refusing at the writer is the point: a silently dropped carrier
-produces a file that reads back as a block-diagonal joint, which is a
-different and tighter claim than the one you held, with nothing in the round
-trip to signal it happened.
+The **joint** is where the orbit formats differ. Parquet (73 columns) and JSON
+carry the whole packed joint, the packed lower triangle at the solved width
+together with its layout and tags, so a fitted orbit round-trips through
+either holding exactly the covariance the fit computed rather than its
+diagonal blocks. CSV (66 columns) is the flat, human-readable projection: it
+carries the 6×6 state block as an explicit lower triangle plus the
+covariance's scalar tags, and a joint with solved-parameter axes beyond the
+state is refused **by name** rather than written short, pointing at parquet or
+JSON. Refusing at the writer is the point: a silently dropped carrier produces
+a file that reads back as a block-diagonal joint, which is a different and
+tighter claim than the one you held, with nothing in the round trip to signal
+it happened. A JSON file written in the older flat shape, whose `covariance`
+field the joint replaced, is refused by name on read.
 
 Residual files carry the **whole** `ObservationResidual` surface — all
 36 fields — not a projection of it: the `obs_id` / `object_id` join
@@ -569,7 +588,7 @@ use empyrean::{
 };
 
 let ctx = Context::from_data_dir(None)?;
-let obs = ctx.read_ades("nightly_batch.psv")?;
+let obs = empyrean::query_observations(&["99942", "2014 AA"], None)?;
 let fits = ctx.determine(&obs, None, &ODConfig::default())?;
 
 // One row per input object — delivered and failed alike.
@@ -590,7 +609,8 @@ for (object_id, fit) in fits.delivered() {
     residuals.extend(fit.residuals.iter().cloned());
 }
 
-// CSV carries the covariance too — same columns as parquet.
+// CSV carries the 6×6 state covariance; a fit with solved-parameter axes
+// beyond the state is refused by name (use parquet or JSON for those).
 write_orbits_csv("fitted_orbits.csv", &OrbitBatch::new(orbits, orbit_ids, object_ids)?)?;
 write_residuals_parquet("residuals.parquet", &residuals)?;
 # Ok::<(), empyrean::Error>(())
@@ -629,9 +649,10 @@ whose observation-sensitivity chain was skipped) come back on
 
 A target that is itself one of the loaded perturbers (1 Ceres, 2 Pallas,
 4 Vesta, …) needs `EphemerisOverlapPolicy::ExcludeAndIntegrate` on the
-inner propagation config. The default, `SubstituteSPK`, returns that
-body's own SPK states — exact for the body, but no trajectory is
-produced, and ephemeris generation has no light-time chain to read.
+inner propagation config. The default, `SubstituteSPK`, serves that
+body's own SPK states, exact for the body, but not a propagation of your
+orbit: no trajectory is produced, the rows carry no sky covariance, and
+the substitution is named on `EphemerisResult::warnings`.
 
 ```rust,no_run
 use empyrean::{EphemerisConfig, EphemerisOverlapPolicy, PropagationConfig};
@@ -754,7 +775,7 @@ println!("{} states", result.states.len());
 Assembling the force model (planets, Moon, asteroid perturbers,
 harmonics, relativistic corrections) has a fixed per-call cost. A
 [`BuiltSystem`] assembles it once for a frozen `{force model, frame,
-encounter-timescale divisor}` key and reuses it across many
+encounter floor}` key and reuses it across many
 propagations — the build-once, propagate-many pattern for
 short-arc campaigns. It is `Send + Sync`, so `&handle` can be shared
 across threads. A call whose config disagrees with the frozen key, or
@@ -786,7 +807,7 @@ The same handle serves orbit determination: `BuiltSystem::determine` /
 explicitly because the handle is the receiver — the measure-and-extend
 loop, assembled once. Build that handle with
 `BuiltSystem::new_for_od(&ctx, force_model)`, not `Context::built_system`:
-a fit picks its own integration frame and encounter-timescale divisor, and
+a fit picks its own integration frame and encounter floor, and
 the frame is *not* the `Frame::ICRF` the propagation examples freeze, so
 such a handle is refused on the OD path with
 [`BuiltSystemGuardError::KeyMismatchFrame`]. `ODConfig::auto_force_model`
@@ -797,7 +818,8 @@ un-amortized is not a result this crate returns.
 ```rust,no_run
 # use empyrean::{BuiltSystem, Context, ForceModelTier, ODConfig, Observations};
 # let ctx = Context::from_data_dir(None)?;
-# let (arcs, orbit): (Vec<Observations>, empyrean::Orbit) = unimplemented!();
+# let arcs: Vec<Observations> = vec![empyrean::query_observations(&["99942"], None)?];
+# let orbit = ctx.determine(&arcs[0], None, &ODConfig::default())?.into_single()?.orbit;
 let system = BuiltSystem::new_for_od(&ctx, ForceModelTier::Standard)?;
 for arc in &arcs {
     let fit = system.refine(&ctx, &orbit, arc, &ODConfig::default())?;
@@ -814,7 +836,8 @@ side-by-side on the same encounter. Each returns one record per
 (method × orbit × body), tagged with its method and closest-approach epoch.
 Each record also carries the geodetic impact point on the body's reference
 ellipsoid (latitude / longitude / altitude — NaN when no surface projection
-is available for the encounter), the 95% binomial confidence half-width on
+is available for the encounter; the latitude and longitude are known to be
+wrong in this release), the 95% binomial confidence half-width on
 the Monte-Carlo fraction, the second-order corrected mean miss distance
 with its 1σ uncertainty and skewness, the closest-approach distance
 gradient and 6×6 Hessian with respect to the initial state, and the
@@ -908,13 +931,14 @@ is exposed — not because this release reads it.
 #     RadarPlanSpec, RadarStation, Representation,
 # };
 # let ctx = Context::from_data_dir(None)?;
-# let mut orbit = empyrean::query_sbdb(&["Apophis"], None)?.orbits[0].clone();
-orbit.state = ctx.transform_coordinates_single(
-    &orbit.state,
-    Representation::Cartesian,
-    Frame::EclipticJ2000,
-    Origin::SSB,
-)?;
+# let orbit = empyrean::query_sbdb(&["Apophis"], None)?.orbits[0].clone();
+// `transform_orbits` carries the whole packed joint through the change of
+// representation, frame and origin; the bare-state transforms refuse a
+// covariance-bearing state.
+let orbit = ctx
+    .transform_orbits(&[orbit], Representation::Cartesian, Frame::EclipticJ2000, Origin::SSB)?
+    .orbits
+    .remove(0);
 let t0 = orbit.state.epoch.mjd_tdb()?;
 
 let planned = vec![
@@ -953,8 +977,8 @@ stops the work:
 
 ```rust,no_run
 # let ctx = empyrean::Context::from_data_dir(None)?;
-# let orbits: Vec<empyrean::Orbit> = Vec::new();
-# let epochs: Vec<empyrean::Epoch> = Vec::new();
+# let orbits = empyrean::query_sbdb(&["Apophis"], None)?.orbits;
+# let epochs = vec![empyrean::Epoch::from_mjd_tdb(65000.0)];
 let config = empyrean::PropagationConfig {
     events: empyrean::EventConfig {
         detection_enabled: false,
@@ -1036,8 +1060,8 @@ roughly 4 kB for the states, and it is held for the whole scope.
 
 ```rust,no_run
 # let ctx = empyrean::Context::from_data_dir(None)?;
-# let orbits: Vec<empyrean::Orbit> = Vec::new();
-# let epochs: Vec<empyrean::Epoch> = Vec::new();
+# let orbits = empyrean::query_sbdb(&["Apophis"], None)?.orbits;
+# let epochs = vec![empyrean::Epoch::from_mjd_tdb(65000.0)];
 # let config = empyrean::PropagationConfig::default();
 let states = ctx.propagate(&orbits, &epochs, &config)?.into_states();
 # let _ = states;
@@ -1138,7 +1162,7 @@ and the resolved path, rather than reading your arguments through a
 layout that moved. The number encodes the release, so pairing across
 releases is exactly what it rejects. It encodes the **base** version
 only, though: a version and its pre-releases share one number, so the
-check cannot separate `0.10.0-rc.1` from `0.10.0`, and a boundary change
+check cannot separate `0.11.0-rc.1` from `0.11.0`, and a boundary change
 inside a pre-release cycle needs both sides rebuilt together rather than
 caught here. The bundled and downloaded artifacts satisfy the pairing by
 construction — only a hand-set `EMPYREAN_LIB` can pair the wrong two.
@@ -1157,10 +1181,9 @@ see its README for installation paths and the cross-channel quickstart.
 ## Accuracy
 
 Validated against JPL Horizons, `find_orb`, and GRSS across a curated
-catalog of 50 objects in 13 dynamical populations (NEOs, MBAs, Trojans,
-TNOs, comets, and more), with ASSIST as an additional propagation
-reference on a 39-object subset. Sub-meter propagation accuracy on
-bounded timescales;
+catalog spanning the dynamical populations (NEOs, MBAs, Trojans, TNOs,
+comets, and more), with ASSIST as an additional propagation reference on
+a subset. Sub-meter propagation accuracy on bounded timescales;
 see the [validation notes](https://github.com/Empyrean-Dynamics/empyrean#validation)
 in the main repository for the comparison setup.
 

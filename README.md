@@ -141,8 +141,7 @@ orbits = empyrean.query_sbdb(["99942"])
 epochs = empyrean.Epochs.from_orbits(orbits, [10.0 * 365.25])
 result = empyrean.propagate(orbits, epochs)
 
-counts = result.events.count_by_type()
-print(f"{len(result.states)} states, {sum(counts.values())} events")
+print(f"{len(result.states)} states, {len(result.events.summary)} events")
 ```
 
 #### Rust
@@ -182,18 +181,21 @@ empyrean --no-refresh init
 
 # Propagate Apophis 10 years past its SBDB epoch (epoch ≈ 61269 → 64922 MJD TDB).
 # --scale names the scale of every MJD argument; SBDB epochs are TDB. File
-# outputs are always written in TDB with *_mjd_tdb columns.
-empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --out-dir ./out
+# outputs are always written in TDB with *_mjd_tdb columns. The format is
+# spelled out because an SBDB orbit carries a covariance, and in this release
+# `propagate` writes a covariance-bearing orbit only as JSON: Parquet and CSV
+# refuse it and the command exits 1 without writing its tables.
+empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --format json --out-dir ./out
 
 # When only the states are wanted, --no-events switches event detection
 # off entirely. The detectors otherwise run on every accepted integrator
 # substep whether or not anything reads them, and skipping them is worth
 # about 1.5x. The propagated states are unchanged.
-empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --out-dir ./out --no-events
+empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --format json --out-dir ./out --no-events
 
-# Inspect the result Parquet, states + events tables, both with the
-# same orbit_id / object_id keys you can join in pandas / Polars / DuckDB.
-ls out/    # states.parquet  events.parquet
+# Inspect the result: states, events and status tables, with the same
+# orbit_id / object_id keys you can join in pandas / Polars / DuckDB.
+ls out/    # events.json  states.json  status.json
 
 # Or page through them without leaving the terminal.
 empyrean show ./out
@@ -282,13 +284,16 @@ chain was skipped, so a silent run is a clean run.
 One case needs a deliberate choice: generating an ephemeris for one of
 the sixteen SB441-N16 bodies (1 Ceres, 2 Pallas, 4 Vesta, 7 Iris, …),
 which at Standard tier are simultaneously the target and part of the
-force model. The default `ephemeris_overlap_policy` returns the body's
-own SPK states and integrates nothing, so the call fails for want of a
-dense trajectory. Set the policy to `exclude_and_integrate` (or name
+force model. The default `ephemeris_overlap_policy` serves the body's
+own SPK states and integrates nothing: the rows are the authoritative
+solution for that body, not a propagation of the state you supplied,
+they carry no sky covariance, and the substitution is named on the
+result's warnings. Set the policy to `exclude_and_integrate` (or name
 the body in `excluded_perturbers`) and the overlapped perturber is
-dropped from the force model, your initial conditions are integrated,
-and the overlap is reported. It lives on the propagation config, so
-Python, Rust, and C all reach it; the CLI exposes no flag for it.
+dropped from the force model, your initial conditions and their
+covariance are integrated, and the overlap is reported. It lives on the
+propagation config, so Python, Rust, and C all reach it; the CLI
+exposes no flag for it.
 
 ### Observability (the night product)
 
@@ -382,8 +387,8 @@ the night product is a Python, Rust, and C capability.
 
 ### Orbit determination (with `Session`)
 
-Fit Apophis's orbit from its full MPC astrometric arc, optical and
-radar together, then iterate with `Session` to mask a noisy night and
+Fit Apophis's orbit from its full MPC astrometric arc (with JPL's radar
+astrometry in Python), then iterate with `Session` to mask a noisy night and
 compare χ² / DOF before vs after. `determine` is multi-object at every
 layer: hand it an ADES set covering many designations and it returns one
 result per object, keyed by designation. The CLI exposes the one-shot
@@ -396,10 +401,13 @@ import empyrean
 
 empyrean.initialize()
 
-# 1. One-shot: read ADES PSV, run Gauss + Herget IOD + N-body DC + rejection.
-#    A file's radar block is folded into the same fit as the astrometry.
-obs, radar = empyrean.read_ades("apophis.psv")
-fits = empyrean.determine(obs, radar=radar)   # every object in the file
+# 1. One-shot: Gauss + Herget IOD + N-body DC + rejection over the MPC's
+#    astrometry and JPL's radar delay / Doppler for Apophis, solved together.
+#    `empyrean.read_ades("apophis.psv")` returns the same (optical, radar)
+#    pair from an ADES file of your own.
+obs = empyrean.query_observations(["99942"])
+radar = empyrean.query_radar(["99942"])
+fits = empyrean.determine(obs, radar=radar)   # every object in the data
 result = fits.single()                        # one object in, one fit out
 print(
     f"χ²/dof = {result.summary.reduced_chi2:.3f}, "
@@ -437,7 +445,8 @@ let cfg = ODConfig::default();
 // 1. One-shot. `determine` fits every object the file groups into;
 //    `into_single` unwraps the one-object case and refuses, naming
 //    them, rather than choosing among several.
-let obs = ctx.read_ades("apophis.psv")?;
+let obs = empyrean::query_observations(&["99942"], None)?; // the MPC's optical arc
+// (`ctx.read_ades("apophis.psv")?` reads an ADES file of your own instead.)
 let batch = ctx.determine(&obs, None, &cfg)?;
 println!("{} of {} object(s) delivered", batch.delivered_count(), batch.len());
 for f in batch.failures() {
@@ -476,7 +485,9 @@ println!(
 #### CLI
 
 ```sh
-empyrean determine apophis.psv --out-dir ./out
+# Apophis's optical arc as an ADES PSV file ships in this repository's
+# Python test fixtures; any ADES PSV (or MPC 80-column) file works.
+empyrean determine empyrean-py/tests/fixtures/99942_apophis_multiapp.psv --out-dir ./out
 ls out/    # fit_summary.csv  fit_summary.parquet  fitted_orbits.parquet  residuals.parquet
 
 # stderr carries a per-object table, converged, iterations, RA / Dec RMS,
@@ -705,11 +716,11 @@ downgrades a requested refresh to off and announces it on stderr, and it
 can only ever remove network access, never restore it. It binds **data
 provisioning** on every channel that reads the environment, both Rust
 constructors (`Context::from_data_dir` and `Context::from_data_dir_with`),
-`initialize()` in Python, and the CLI's data-acquiring commands, and
-the provisioning calls that have no offline form
-(`empyrean::download_data`, `empyrean.download_data()`, `empyrean init`)
-refuse under it rather than download. Only the exact value `1` asserts
-it.
+`initialize()` in Python, and the CLI's data-acquiring commands. The
+provisioning calls that have no offline form (`empyrean::download_data`,
+`empyrean.download_data()`) refuse under it rather than download, and
+`empyrean init` becomes a verifier that downloads nothing and reports what
+the directory lacks. Only the exact value `1` asserts it.
 
 Two things it deliberately does **not** cover, so that a machine-level
 assertion is never mistaken for more than it is. The catalog query
@@ -736,11 +747,33 @@ Files already present with the right hash are kept, so a refresh moves only what
 changed. The bucket is private; `empyrean init` and the B612 data packages remain
 the path for everyone else.
 
+## Known issues in 0.11.0
+
+The [CHANGELOG](CHANGELOG.md) lists every defect known in this release;
+most are fixed in 0.12.0. The ones a reader of this page is most likely to
+meet:
+
+- `empyrean propagate` cannot write an orbit that carries a covariance as
+  Parquet or CSV (it exits 1 without writing); `--format json` can. SBDB
+  orbits carry one.
+- A fit that combines optical and radar observations and solves for
+  parameters beyond the orbital state publishes the optical-only covariance,
+  which is far too wide; the orbit, residuals and fit statistics are correct.
+- Impact latitude and longitude are wrong.
+- One-way light time carries an error that moves near-Earth optical
+  ephemerides by up to about 2 mas.
+- Python `PropagationResult.states` is six wide for an orbit with solved
+  parameters, and `transform_orbits` returns positional ids in place of each
+  orbit's own.
+- `determine` with an initial orbit can stop with an internal error on some
+  observation sets when the seed is not in ICRF about the solar-system
+  barycentre; hand the seed in that frame and about that origin.
+
 ## Validation
 
 Every release is validated against JPL Horizons, `find_orb`, and GRSS
 on a curated catalog of 50 objects across 13
-dynamical populations, NEOs, MBAs, SB441-N16 self-perturbers, Jupiter
+dynamical populations: NEOs, MBAs, SB441-N16 self-perturbers, Jupiter
 / Neptune / Earth Trojans, TNOs, Centaurs, comets, interstellar objects,
 temporarily-captured objects, confirmed impactors, and short-arc NEOs.
 The same plan runs through all four channels, so cross-channel parity is
@@ -748,9 +781,10 @@ measured rather than assumed. Propagated states agree with JPL Horizons
 at the sub-meter level on bounded timescales; orbit determination
 results are cross-checked against `find_orb` fits and JPL SBDB
 solutions, and radar delay / Doppler residuals against GRSS; ASSIST
-serves as an additional propagation reference on a 39-object subset.
-Per-release
-changes are tracked in the [CHANGELOG](CHANGELOG.md).
+serves as an additional propagation reference on 35 of the 50 objects. The
+report for
+each release is linked from its [CHANGELOG](CHANGELOG.md) entry, which also
+tracks the per-release changes.
 
 ## Citing
 

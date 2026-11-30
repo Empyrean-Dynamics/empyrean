@@ -61,13 +61,16 @@ empyrean init
 
 # Propagate Apophis 10 years past its SBDB epoch.
 # --scale names the scale of every MJD argument; SBDB epochs are TDB. File
-# outputs are always written in TDB with *_mjd_tdb columns.
-empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --out-dir ./out
+# outputs are always written in TDB with *_mjd_tdb columns. The format is
+# spelled out: an SBDB orbit carries a covariance, and in this release
+# `propagate` writes a covariance-bearing orbit only as JSON (see below).
+empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --format json --out-dir ./out
 
-# Generate an ephemeris from the same orbit at observatory 568.
+# Generate an ephemeris from the same orbit at observatory 568 (Parquet).
 empyrean ephemeris --object-id 99942 --observers 568 --epoch 64922.0 --scale tdb --out-dir ./out
 
-# Fit every object in an ADES PSV — one fit per designation, one command.
+# Fit every object in an ADES PSV (or MPC 80-column) file, one fit per
+# designation, one command. See "Orbit determination" for fetching a file.
 empyrean determine observations.psv --out-dir ./out
 
 # Page through what any of them wrote.
@@ -80,7 +83,13 @@ empyrean version
 
 The pipeline commands (`propagate` / `ephemeris` / `determine`) emit
 Parquet tables under `--out-dir` by default; `--format json` and
-`--format csv` are also available. Parquet and JSON both carry the full
+`--format csv` are also available. **Known issue in this release:**
+`empyrean propagate` cannot write an orbit that carries a covariance as
+Parquet or CSV. It refuses by naming the disagreement, exits 1, and writes
+none of its tables; `--format json` writes the input epoch's covariance
+beside the propagated state. Orbits queried from SBDB carry one, so the
+examples here use `--format json`; the same orbit through `ephemeris` and
+`determine` is unaffected. Parquet and JSON both carry the full
 packed joint: the parquet orbits schema is 73 columns and the JSON orbit
 record carries the joint in its own `cov_*` fields (the packed triangle
 plus its tags). CSV flattens an orbit to 66 columns carrying the 6×6 state
@@ -93,16 +102,16 @@ units — so you can mix-and-match channels for the same workflow.
 
 `empyrean show` browses what they wrote — see [Browsing output](#browsing-output).
 
-**Known gap — the sixteen SB441-N16 bodies.** At Standard tier
+**The sixteen SB441-N16 bodies.** At Standard tier
 1 Ceres, 2 Pallas, 4 Vesta and their thirteen siblings are
-simultaneously the target and part of the force model, and resolving
-that needs the ephemeris overlap policy — which this command does not
-expose. `empyrean ephemeris --object-id 1` therefore fails, with no
-in-CLI remedy; reach for the Python, Rust, or C channel for those
-bodies. `empyrean propagate` still works on them, but note what it
-returns: under the same default the engine serves that body's own SPK
-solution rather than integrating your initial conditions — exact for
-the body, and not a trajectory you supplied.
+simultaneously the target and part of the force model, and the ephemeris
+overlap policy decides what a command returns for them. This CLI does not
+expose that policy, so it runs under the default: `empyrean ephemeris
+--object-id 1` succeeds, but its rows are the body's own SPK solution, not a
+propagation of the orbit you supplied, and they carry no sky covariance.
+`empyrean propagate` behaves the same way. To integrate the supplied state
+with the overlapped perturber removed, reach for the Python, Rust, or C
+channel.
 
 Beyond the headline pipelines: `propagate` takes `--uncertainty-method`
 (`first-order` / `second-order` / `sigma-point` / `monte-carlo` /
@@ -163,11 +172,12 @@ $ empyrean show --out-dir ./out
 ./out
 
     FILE               ROWS  SIZE      DESCRIPTION
- 1. ephemeris.parquet  96    12.4 KiB  Predicted ephemeris — RA/Dec per observer and epoch
- 2. events.parquet     3     9.8 KiB   Detected events — close approaches, impacts, and their geometry
- 3. states.parquet     1     20.1 KiB  Propagated states — position, velocity, covariance at the target epoch
+ 1. ephemeris.parquet  1     8.1 KiB   Predicted ephemeris — RA/Dec per observer and epoch
+ 2. events.json        19    20.6 KiB  Detected events — close approaches, impacts, and their geometry
+ 3. states.json        1     2.0 KiB   Propagated states — position, velocity, covariance at the target epoch
+ 4. status.json        1     167 B     Table
 
-Open [1-3] (q to quit): 1
+Open [1-4] (q to quit): 1
 ```
 
 Parquet row counts come from the file footer, so they are exact and cost
@@ -206,8 +216,8 @@ empyrean show ./out/fit_summary.csv --columns object_id,status,rms_ra_arcsec,fit
 
 ```text
 object_id  status     rms_ra_arcsec  fit_acceptable
-99942      delivered  0.32           true
-2010 TK7   delivered  0.41           true
+2014 AA    delivered  0.1096         true
+99942      delivered  0.502032       true
 K25X99Z    failed     NaN            false
 ```
 
@@ -263,7 +273,7 @@ is never silently dropped.
 - `dv_corrections` is positional with `arcs`. A per-correction burn prior rides the orbit's packed covariance joint (its thrust axes), not a separate per-segment covariance carrier; a file still declaring the removed carrier field is refused by name.
 
 ```sh
-empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --thrust-arcs burn.json --out-dir ./out
+empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --thrust-arcs burn.json --format json --out-dir ./out
 ```
 
 ## Orbit determination
@@ -277,27 +287,32 @@ jointly, which is what pulls a hard object's orbit down.
 ```sh
 # 6-parameter fit per object. The default `--solve-for auto` starts
 # state-only and escalates to non-grav automatically on a poor fit.
+# `observations.psv` is any ADES PSV (or MPC 80-column) file; the
+# repository ships Apophis's optical arc as
+# empyrean-py/tests/fixtures/99942_apophis_multiapp.psv.
 empyrean determine observations.psv --out-dir ./out
 ```
 
+A file holding three objects, Apophis, 2014 AA and a three-observation
+track too short to fit, reads like this:
+
 ```text
-Loaded context (2.4s)
-Read 883 observation(s) from observations.psv
+Loaded context (0.3s)
+Read 1597 observation(s) from observations.psv
 Running orbit determination...
-OD complete (41.7s): 2 of 3 object(s) delivered
+OD complete (12.3s): 2 of 3 object(s) delivered
 
   Object           Converged  Iter  RMS_RA" RMS_Dec"    Obs    Sel     Fit  Extrap
   ------------------------------------------------------------------------------------
-  99942                  yes    11     0.32     0.28    128    126     yes     yes
-  2010 TK7               yes     9     0.41     0.37    318    311     yes      no
+  2014 AA                yes    19     0.11     0.05      7      7     yes      no
+  99942                  yes    10     0.50     0.44   1587   1579     yes     yes
   K25X99Z             FAILED     -        -        -      -      -       -       -
 
   1 of 3 object(s) produced no orbit:
-    K25X99Z: no viable IOD seed
-
+    K25X99Z: differential correction failed: did not converge after 20 iterations: iteration budget exhausted; undamped GN step qnorm 4.35e7 (the quantity convergence_tol bounds), damped accepted step 1.97e4 (NOT comparable to the tolerance)
   ./out/fitted_orbits.parquet (2 rows)
   ./out/fit_summary.parquet + fit_summary.csv (3 rows)
-  ./out/residuals.parquet (437 rows)
+  ./out/residuals.parquet (1594 rows)
 
   Output: ./out/
 ```
@@ -356,7 +371,7 @@ below the prior σ, rather than returning the prior echo as an estimate.
 
 ```sh
 empyrean determine observations.psv --out-dir ./out
-echo $?    # 3 — some objects delivered, some did not
+echo $?    # 3 for the three-object file above: some delivered, some did not
 ls out/    # fit_summary.csv  fit_summary.parquet  fitted_orbits.parquet  residuals.parquet
 ```
 
@@ -390,13 +405,17 @@ beyond the 6-element state:
 - `non-grav-amrat` — state + Marsden + AMRAT.
 - `auto` (default) — state-only, escalating to non-grav automatically on a poor fit.
 
-`--thrust-segments <N>` additionally solves the leading `N` impulsive
-**thrust Δv segments** (0 = none), up to the engine's maximum of 3. Each
+`--thrust-segments <N>` asks for the leading `N` impulsive **thrust Δv
+segments** (0 = none, at most 3, the engine's maximum) to be solved. Each
 solved segment is a 3-vector in the integration frame; its burn window must be
 bracketed by observations, or empyrean refuses the fit rather than letting the
 state quietly absorb the maneuver. An over-budget `N` is **refused**, not
 clamped — silently fitting three of four requested burns would marginalize the
-fourth without a word.
+fourth without a word. Thrust segments are a refine-path solve, which needs a
+seed orbit that already declares its burns; `determine` seeds from initial
+orbit determination and carries none, so `empyrean determine ...
+--thrust-segments 2` is refused by name (it points at `refine` on a primed
+orbit). Fit thrust segments through `refine` in Python, Rust or C.
 
 Underneath, each axis carries a *disposition* rather than a flag: solved,
 fixed, or **considered** — not estimated, but its prior uncertainty still
@@ -419,45 +438,33 @@ are exact rather than finite-differenced.
 
 ```sh
 # State + Marsden + the cometary outgassing time delay. --dt-variance (days²)
-# opens + priors the DT column; --dt sets the value, else the seed's is kept.
-empyrean determine comet.psv --solve-for dt --dt-variance 400 --out-dir ./out
+# opens + priors the DT column; --dt sets the value (a seed with no DT value
+# needs one, 0.0 for a zero-centred prior), else the seed's is kept.
+empyrean determine observations.psv --solve-for dt --dt 0.0 --dt-variance 400 --out-dir ./out
 
 # State + SRP area-to-mass ratio. --amrat (m²/kg) seeds the SRP slot,
 # --amrat-variance ((m²/kg)²) opens + priors the AMRAT column; --cr defaults to 1.0.
-empyrean determine object.psv --solve-for amrat --amrat 3.0e-3 --amrat-variance 1e-8 --out-dir ./out
-
-# State + Marsden + two solved thrust Δv-correction segments.
-empyrean determine maneuvering.psv --solve-for non-grav --thrust-segments 2 --out-dir ./out
+empyrean determine observations.psv --solve-for amrat --amrat 3.0e-3 --amrat-variance 1e-8 --out-dir ./out
 ```
 
 After the per-object table, each delivered object gets a readback of
 exactly the wide axes it recovered, under its own designation. A line for
 a scalar axis appears only when that axis was actually solved, so a missing
-line reads as "not recovered", never a zero. Thrust is the exception, and
-deliberately so: the segments are indexed by **declared** burn, so every
-declared segment gets a line and an unsolved one says `not solved` rather
-than printing zeros — a zero there would read as a fitted correction of
-exactly zero, which is a result the fit never produced:
+line reads as "not recovered", never a zero. Thrust segments, when a fit
+carries them, are indexed by **declared** burn, so every declared segment
+gets a line and an unsolved one says `not solved` rather than printing
+zeros: a zero there would read as a fitted correction of exactly zero, which
+is a result the fit never produced. The `--solve-for dt` command above, run
+on Apophis's optical arc, prints:
 
 ```text
   Object           Converged  Iter  RMS_RA" RMS_Dec"    Obs    Sel     Fit  Extrap
   ------------------------------------------------------------------------------------
-  1P                     yes    14     0.38     0.35    642    629     yes     yes
+  99942                  yes    12     0.50     0.50   1587   1587     yes     yes
 
-  1P:
+  99942:
     Solved covariance width: 10
-    Non-grav time delay  ΔDT = 0.0142 d
-```
-
-With three burns declared on the orbit and `--thrust-segments 2` opening the
-leading two, the readback is positional across all three:
-
-```text
-  2024 ABC:
-    Solved covariance width: 15
-    Thrust dv[0] = [0.412, -0.089, 0.003] m/s
-    Thrust dv[1] = [0.118, 0.201, -0.044] m/s
-    Thrust dv[2] = not solved
+    Non-grav time delay  ΔDT = -2.0021 d
 ```
 
 ### Tagged solved covariance
@@ -486,12 +493,14 @@ supports, and reports the model it actually fit alongside an honest 1σ on
 H:
 
 ```sh
-empyrean determine apophis.psv --photometry --out-dir ./out
+empyrean determine observations.psv --photometry --out-dir ./out
 ```
+
+On Apophis's optical arc it prints, under the object's table row:
 
 ```text
   99942:
-    Photometry: H = 19.234 ± 0.041  G1 = 0.150  (model HG12, chi2_r 1.02)
+    Photometry: H = 18.415 ± 0.212  G1 = 0.890  (model HG12, chi2_r 1.84)
 ```
 
 Each magnitude is converted to Johnson V before the fit with the MPC
@@ -501,7 +510,7 @@ carry no MPC conversion and are refused by name until supplied. It
 requires `--photometry`:
 
 ```sh
-empyrean determine lsst.psv --photometry --band-conversion Lu=-1.41:0.30 --out-dir ./out
+empyrean determine observations.psv --photometry --band-conversion Lu=-1.41:0.30 --out-dir ./out
 ```
 
 ## Runtime requirement

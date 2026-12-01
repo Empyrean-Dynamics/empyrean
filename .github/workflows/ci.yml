@@ -171,7 +171,7 @@ jobs:
             lib: target/release/libempyrean.so
             nm_cmd: "nm -D"
             nm_filter: " T "
-          - os: macos-14
+          - os: macos-15
             lib: target/release/libempyrean.dylib
             nm_cmd: "nm -gU"
             nm_filter: ""
@@ -258,7 +258,7 @@ jobs:
             python: "3.12"
           - os: ubuntu-latest
             python: "3.13"
-          - os: macos-14
+          - os: macos-15
             python: "3.12"
     runs-on: ${{ matrix.os }}
     permissions:

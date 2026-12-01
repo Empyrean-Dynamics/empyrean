@@ -130,13 +130,13 @@ jobs:
             target: aarch64-unknown-linux-gnu
             lib: target/aarch64-unknown-linux-gnu/release/libempyrean.so
             artifact: libempyrean-linux-aarch64
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             lib: target/aarch64-apple-darwin/release/libempyrean.dylib
             artifact: libempyrean-macos-aarch64
-          # Cross-compiled on the arm64 macos-14 runner (the deprecated/scarce
+          # Cross-compiled on the arm64 macos-15 runner (the deprecated/scarce
           # Intel macos-13 runner is retired); build target/host differ here.
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             lib: target/x86_64-apple-darwin/release/libempyrean.dylib
             artifact: libempyrean-macos-x86_64

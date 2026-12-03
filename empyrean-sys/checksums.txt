@@ -9,7 +9,7 @@
 # release serves. in-tree development links the local ../target/release build
 # and never reads this file.
 #
-# Pinned for v0.11.0-rc.1.
+# Pinned for v0.11.0.
 #
 # The pinned binaries were built from the include/empyrean.h below. Hashing
 # the tarballs proves WHICH bytes were downloaded, not which struct layouts
@@ -21,7 +21,7 @@
 # Header-SHA256: 033c860ff1f3ae511f6491611ecb0b7eb7b505eb9abd3e7bafa931cd6fc21f76
 #
 # Format: <asset-stem> <sha256>
-libempyrean-linux-aarch64 97c5fbed548bed9c3f9130c00d4f49981ab5665c9e3e8e0fba76b6a675d64e9b
-libempyrean-linux-x86_64 16b0ba1818c3f2bcc2af5395bc08a52a5d1e7f541033917da25c4a330c9e6c97
-libempyrean-macos-aarch64 370a797006c02c0fc010e30b66ae20f79c6a887fe31470006c9b07cb9d5c7bf8
-libempyrean-macos-x86_64 2d9b929c461356f981e30317e3f01e8cca6e054e69157e70d87f0798660b7351
+libempyrean-linux-aarch64 b551a471e5c699ee273ed6e44c15b2c69be0982336ec2f3c94517793e4095442
+libempyrean-linux-x86_64 ddcac0ad55dbbf98a1c3448b84592ba2e4b0000cd32339998656947e2c2b9db0
+libempyrean-macos-aarch64 ea06e9d137086bf7a663e8d79d38124a8b5ea8c30ddc20d2876613cfac88372e
+libempyrean-macos-x86_64 f7af76919f754a6f28cfda684b8e2587428481bace9e923777ba28a5a08aa7e2

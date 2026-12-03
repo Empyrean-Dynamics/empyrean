@@ -21,8 +21,7 @@ Uncertainty-first orbit propagation, ephemeris, orbit determination, and event d
 pip install empyrean
 ```
 
-Current release: **0.11.0rc1** (release candidate); `--pre` is required
-until 0.11.0 is final.
+Current release: **0.11.0**.
 
 A plain install pulls empyrean
 together with the B612 Foundation's
@@ -61,9 +60,10 @@ carry reference values to check a result against.
 ## What it does
 
 - **Propagation** — N-body (Sun, planets, Moon, Pluto) with EIH general relativity, Sun J2 and Earth J2–J4 zonal harmonics, 16 asteroid perturbers, and the Marsden non-gravitational model — selectable across Approximate / Basic / Standard force-model tiers (Standard is the default). GR15 and DOP853 integrators. Optional finite-burn thrust arcs — constant-RTN, velocity-tangent, or inertial-fixed steering, with per-arc Δv targeting corrections — layer on as a continuous-thrust force input.
-- **Uncertainty** — First-order (Jet1) state transition matrices; second-order (Jet2) state transition tensors; unscented sigma-point and Monte Carlo sampling; an adaptive Auto mode that escalates the method automatically through close approaches and relaxes it elsewhere. Optional per-epoch tagged-covariance readback.
+- **Uncertainty**: First-order (Jet1) state transition matrices; second-order (Jet2) state transition tensors; unscented sigma-point and Monte Carlo sampling; Gaussian-mixture splitting at close approaches; an adaptive Auto mode that escalates the method automatically through close approaches and relaxes it elsewhere. Every method propagates at every solved-parameter width from 6 to 17, and a method with no honest implementation on a path is refused by name, never substituted (a fit's covariance is first order, and a fit asked for any other method refuses). Optional per-epoch tagged-covariance readback.
 - **Ephemeris** — RA/Dec, rates, photometry (H–G, H–G₁G₂, H–G₁₂), light time, phase angle, solar elongation, local horizon, and the aberrated (light-time corrected) barycentric state per row — with sky-plane and aberrated-state covariances when the input orbit carries one.
 - **Orbit determination** — batch-first: one `determine()` call fits every object in an ADES set and returns per-object results. Gauss, Herget, and systematic-ranging (admissible region + Manifold of Variations) IOD, plus a co-orbital lane that recovers Earth co-orbitals of the 2010 TK7 / 2020 XL5 class → N-body differential correction over optical and radar (delay / Doppler) observations solved jointly rather than in sequence, with span-grouped Jacobian reuse and outlier rejection. Long comet arcs deliver as full-arc fits. Solves the state — escalating to the Marsden A1/A2/A3 non-gravitational coefficients on a poor fit — plus, on the refine path, the cometary outgassing time delay DT, SRP area-to-mass, and continuous-thrust Δv corrections, all differentiated analytically, returned in a tagged solved covariance. Every deselected observation carries a typed reason. Optional post-OD H–G photometry fit recovers absolute magnitude H with an honest σ. Validated against `find_orb` and JPL SBDB.
+- **Observability**: `compute_visibility` delivers the night product per site: twilight epochs, local solar midnight, observable intervals and a Moon-aware anchor with its circumstances and sky covariance.
 - **Events** — Close approach (start/end), periapsis, gravitational capture (start/end), shadow entry/exit, atmospheric entry/exit, impact, and possible impact.
 
 ## Quick start
@@ -116,8 +116,10 @@ supplied it is grouped by the same identifier and fitted jointly with the
 optical astrometry.
 
 ```python
-obs, radar = empyrean.read_ades("observations.psv")   # (optical, radar)
-fits = empyrean.determine(obs, radar=radar)            # every object in the file
+obs = empyrean.query_observations(["99942"])           # MPC optical astrometry
+radar = empyrean.query_radar(["99942"])                # JPL radar delay / Doppler
+# From an ADES file instead: obs, radar = empyrean.read_ades("observations.psv")
+fits = empyrean.determine(obs, radar=radar)            # every object in the data
 
 print(len(fits), "object(s),", len(fits.delivered), "delivered")
 print(fits.orbits)      # one row per DELIVERED object, carrying object_id
@@ -127,7 +129,7 @@ print(fits.residuals)   # every delivered fit's rows, tagged with object_id
 for object_id, failure in fits.failures.items():
     print(f"{object_id}: {failure.kind}: {failure.message}")
 
-result = fits["2024 YR4"]                              # DetermineResult
+result = fits["99942"]                                # DetermineResult
 print(
     f"converged={result.converged}, "
     f"RMS={result.summary.rms_ra_arcsec:.2f}\" RA / "
@@ -155,6 +157,13 @@ result = empyrean.determine(obs).single()              # one object in, one fit 
 `fits.orbits` is a `CartesianOrbits` table carrying `object_id`,
 covariance, and the fitted non-grav / SRP slots — feed it straight back
 into `propagate`, `generate_ephemeris`, or `compute_impact_probabilities`.
+
+Known issue in this release: a fit that combines optical and radar
+observations and also solves for parameters beyond the orbital state (for
+example the Marsden coefficients the default `auto` escalates to) publishes
+the optical-only covariance, which is far too wide. The fitted orbit, the
+residuals and the fit statistics are correct. A state-only fit is
+unaffected.
 
 Underneath, the fit is the engine's: optical and radar are solved jointly
 rather than in sequence, so a hard object's delay and Doppler tighten the
@@ -282,9 +291,9 @@ trip):
 ```python
 import empyrean
 
-obs, _radar = empyrean.read_ades("apophis.psv")
+obs = empyrean.query_observations(["99942"])
 
-sess = empyrean.Session.from_observations(obs)     # or Session("apophis.psv")
+sess = empyrean.Session.from_observations(obs)     # or Session(path_to_psv)
 sess.refine()                                      # initial fit -> history[0]
 
 for i, code in enumerate(obs.stn.to_pylist()):
@@ -403,6 +412,7 @@ from empyrean import ODConfig, ParamDisposition, SolveFor
 # Solve state + Marsden A1/A2/A3 + the outgassing time delay DT. The
 # seed orbit's packed covariance joint carries the priors that open each
 # axis — a Marsden block (opens Marsden) and a DT-axis variance (opens DT).
+# `orbit` is the seed orbit, one whose covariance joint declares those priors.
 config = ODConfig(solve_for_flags=SolveFor(marsden="solved", dt="solved"))
 result = empyrean.refine(orbit, obs, config=config)
 
@@ -478,13 +488,18 @@ correlation — so a second leg handed only the 6×6 reports a *tighter*
 uncertainty than the first leg supports.
 
 Moving a covariance between representations, frames or origins goes through
-`transform_orbits`, whose Jacobian transports the whole joint; the
+`transform_orbits`, whose Jacobian transports the whole joint (in this release
+it returns positional ids, `orbit_0`, `orbit_1`, and so on, in place of each
+orbit's own `orbit_id` and `object_id`); the
 bare-state `transform_coordinates` refuses a covariance-bearing input
 rather than drop it silently, raising a `PushError`
 (`PushErrorVariant.TRANSFORM_COVARIANCE_UNSUPPORTED`) that points at
 `transform_orbits`.
 
-Propagated states carry the same joint per output epoch. With
+Propagated states carry the same joint per output epoch, with one known issue
+in this release: `PropagationResult.states` holds only the state block of each
+row's joint, so an orbit with solved parameters comes back six wide there; the
+tagged covariance below carries the whole joint. With
 `tagged_covariance=True`, `result.tagged_covariance_series(i)` and the flat
 `result.tagged_covariance` table hold one `PackedJoint` per epoch on their
 own `covariance` column; `tc.joint` is the authority and `tc.matrix()` its
@@ -650,12 +665,14 @@ All sixteen SB441-N16 bodies (1 Ceres, 2 Pallas, 4 Vesta, 7 Iris, …) are
 simultaneously members of the Standard force model and legitimate objects
 to propagate. `ephemeris_overlap_policy` says what the engine does when a
 target coincides with its own perturber: `SUBSTITUTE_SPK` (the default)
-returns the body's authoritative SPK states and integrates nothing — so
-there is no dense trajectory, no STM, and no sensitivity chain, and
-ephemeris generation for such a body fails outright.
-`EXCLUDE_AND_INTEGRATE` drops the overlapped perturber, integrates the
-caller's own initial conditions, and reports the overlap. It is what
-generating an ephemeris for an SB441-N16 body at Standard tier requires.
+serves the body's authoritative SPK states and integrates nothing, so
+there is no dense trajectory, no STM, and no sensitivity chain. Ephemeris
+generation still succeeds: the rows are samples of the body's own SPK, not a
+propagation of your orbit, they carry no sky covariance, and the substitution
+is named on `eph.warnings`. `EXCLUDE_AND_INTEGRATE` drops the overlapped
+perturber, integrates the caller's own initial conditions and their
+covariance, and reports the overlap on the same channel. It is what
+propagating an SB441-N16 body's supplied state at Standard tier requires.
 
 ```python
 from empyrean import EphemerisConfig, EphemerisOverlapPolicy, PropagationConfig
@@ -769,8 +786,8 @@ result = empyrean.propagate(orbits, epochs, thrust_arcs=[ThrustParams(arcs=[arc]
 ## System handles
 
 Assembling the force model has a fixed per-call cost. `build_system`
-assembles it once for a frozen `{force model, frame, encounter-timescale
-divisor}` key and returns a `BuiltSystem` you reuse across many
+assembles it once for a frozen `{force model, frame, encounter
+floor}` key and returns a `BuiltSystem` you reuse across many
 propagations — the build-once, propagate-many pattern for short-arc
 campaigns. Its `propagate` / `generate_ephemeris` release the GIL, so
 the handle can be shared across threads. A call that disagrees with the
@@ -782,7 +799,7 @@ The same handle serves orbit determination: `determine` / `evaluate` /
 `empyrean.evaluate` / `empyrean.refine` argument for argument, which is
 the measure-and-extend loop — assemble once, refine many. Build that
 handle with `od_system(force_model)` rather than `build_system`: a fit
-picks its own integration frame and encounter-timescale divisor, and the
+picks its own integration frame and encounter floor, and the
 frame is *not* the one the propagation examples freeze, so a
 `frame="icrf"` handle is refused on the OD path with a frame-mismatch
 error. `ODConfig.auto_force_model` is refused too — it lets the fit
@@ -861,7 +878,7 @@ ips = empyrean.compute_impact_probabilities(
     end_epoch=empyrean.Epochs.from_mjd([63000.0], scale="tdb"),
     methods=[
         Auto(threshold_first=0.05, threshold_mixture=5.0, gmm_max_depth=4),
-        MonteCarlo(n_samples=100_000, seed=7),
+        MonteCarlo(n_samples=1_000, seed=7),   # each sample is a full propagation
     ],
 )
 # ip_agm is populated when the mixture refinement fired; a null means it
@@ -877,7 +894,8 @@ to it.
 
 Each `ImpactProbabilities` row also carries the geodetic impact point
 (latitude / longitude / altitude on the body's reference ellipsoid;
-null when no surface projection is available), the 95% binomial
+null when no surface projection is available; the latitude and longitude are
+known to be wrong in this release), the 95% binomial
 confidence half-width on `ip_mc`, the second-order corrected mean miss
 distance, 1σ miss-distance uncertainty, and skewness, the
 closest-approach distance gradient and 6×6 Hessian with respect to the
@@ -891,19 +909,16 @@ before you spend the telescope time:
 
 ```python
 import empyrean
-from empyrean import (
-    CartesianCoordinates,
-    Epochs,
-    PlannedObservation,
-    transform_coordinates,
-)
+from empyrean import Epochs, PlannedObservation, transform_orbits
+
+fit = empyrean.determine(obs).single()     # any orbit carrying a covariance will do
 
 # The planner consumes a Cartesian, barycentric covariance and converts
-# neither, so both are required. One call does both; the origin half is a
-# pure translation, so the covariance and its metrics come across unchanged.
-coords = transform_coordinates(fit.orbit.coordinates, CartesianCoordinates, origin="SSB")
-orbit = fit.orbit.set_column("coordinates", coords)
-t0 = float(coords.epochs.mjd_tdb()[0])
+# neither, so both are required. `transform_orbits` does both and carries the
+# orbit's whole joint through; the origin half is a pure translation, so the
+# covariance and its metrics come across unchanged.
+orbit = transform_orbits(fit.orbit, "cartesian", origin="SSB")
+t0 = float(orbit.coordinates.epochs.mjd_tdb()[0])
 
 plan = empyrean.evaluate_plan(
     orbit,
@@ -1066,10 +1081,15 @@ parquet / JSON / CSV, and reads orbits back.
 
 ```python
 empyrean.io.write_orbits_parquet("orbits.parquet", fits.orbits)
-empyrean.io.write_orbits_csv("orbits.csv", fits.orbits)
+empyrean.io.write_orbits_json("orbits.json", fits.orbits)
 empyrean.io.write_residuals_parquet("residuals.parquet", fits.residuals)
 
 orbits = empyrean.io.read_orbits_parquet("orbits.parquet")
+orbits = empyrean.io.read_orbits_json("orbits.json")
+
+# CSV is the flat state-only projection: `write_orbits_csv` refuses an orbit
+# whose fit solved parameters beyond the state, naming it, rather than
+# writing it short.
 ```
 
 Neither writer projects. The residual writers marshal every column of
@@ -1228,10 +1248,9 @@ is connectivity, or a pin the upstream still serves.
 ## Accuracy
 
 Validated against JPL Horizons, `find_orb`, and GRSS across a curated
-catalog of 50 objects in 13 dynamical populations (NEOs, MBAs, Trojans,
-TNOs, comets, etc.), with ASSIST as an additional propagation reference
-on a 39-object subset. Sub-meter propagation accuracy on bounded
-timescales.
+catalog spanning the dynamical populations (NEOs, MBAs, Trojans, TNOs,
+comets, etc.), with ASSIST as an additional propagation reference on a
+subset. Sub-meter propagation accuracy on bounded timescales.
 See [the validation notes](https://github.com/Empyrean-Dynamics/empyrean#validation).
 
 ## No guarantee of accuracy

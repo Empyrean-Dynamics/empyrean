@@ -571,11 +571,13 @@ reads the caller's arguments through the wrong layout instead of failing.
 also carried by a loaded SPK: `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_SUBSTITUTE_SPK`
 (the `memset(0)` value) serves the kernel's own solution and integrates
 nothing, so there is no dense trajectory, no STM and no sensitivity
-chain — ephemeris generation and the radar forward model therefore fail
-loudly for an overlapped body rather than serving a silently degraded
-answer. `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_EXCLUDE_AND_INTEGRATE` drops
-the overlapped perturber from the force model, integrates the caller's
-own initial conditions, and reports the overlap.
+chain. Ephemeris generation serves the body's own SPK rows with no sky
+covariance and names the substitution on the result's warnings; the radar
+forward model refuses an overlapped body loudly rather than serving a
+degraded answer. `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_EXCLUDE_AND_INTEGRATE`
+drops the overlapped perturber from the force model, integrates the
+caller's own initial conditions and their covariance, and reports the
+overlap.
 
 ### Acceptability verdicts
 
@@ -864,7 +866,7 @@ itself with `empyrean_builtsystem_free`).
 
 The three OD entry points need an **OD handle**, which is not the handle
 the propagation examples build: a fit integrates in EclipticJ2000 (frame
-code `1`) at the engine-default encounter-timescale divisor, and `EmpyreanODConfig`
+code `1`) at the engine-default integrator tolerance, and `EmpyreanODConfig`
 carries no knob for either. Build it with
 `empyrean_builtsystem_new_for_od(ctx, force_model, &out)`, which freezes
 that recipe for you. Handing an ICRF propagation handle to
@@ -886,17 +888,17 @@ governs the three OD entry points:
 | `EMPYREAN_BUILTSYSTEM_DATA_MISMATCH` (`-20`) | the handle was not built from this context's ephemeris data — it would serve physics from a foreign kernel set |
 | `EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_FRAME` (`-21`) | the per-call config's output frame diverges from the frozen frame |
 | `EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_FORCE_MODEL` (`-22`) | the per-call force-model tier diverges from the frozen tier |
-| `EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_DIVISOR` (`-23`) | the per-call encounter-timescale divisor diverges from the frozen divisor |
+| `EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_ENCOUNTER_FLOOR` (`-23`) | the per-call encounter floor angle, which the engine derives from the integrator tolerance, diverges from the frozen one |
 | `EMPYREAN_BUILTSYSTEM_STALE` (`-24`) | a kernel was loaded into the context after the handle was built — rebuild it |
 | `EMPYREAN_BUILTSYSTEM_CONFIG_MUTATES_KEY` (`-25`) | the config, not the handle, would move the frozen key mid-call (`EmpyreanODConfig::auto_force_model`) — clear it, or use the one-shot |
 | `EMPYREAN_BUILTSYSTEM_NULL_POINTER` (`-1`) / `_INVALID_ARGUMENT` (`-2`) / `_PROPAGATION` (`-3`) / `_ALLOC` (`-5`) / `_PANIC` (`-99`) | non-guard failures |
 
-The C-ABI ephemeris config carries no divisor knob, so a handle frozen at
-a non-default divisor is rejected by
-`empyrean_builtsystem_generate_ephemeris` with
-`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_DIVISOR` rather than served under the
-wrong dynamics — build the handle with the default divisor for ephemeris
-reuse, and with `empyrean_builtsystem_new_for_od` for OD reuse.
+The encounter floor angle is derived from the integrator tolerance and is
+not a construction knob, so a per-call tolerance that differs from the
+handle's is rejected by `empyrean_builtsystem_generate_ephemeris` with
+`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_ENCOUNTER_FLOOR` rather than served under
+the wrong dynamics, build the handle at the tolerance the calls use for
+ephemeris reuse, and with `empyrean_builtsystem_new_for_od` for OD reuse.
 `empyrean_last_error()` carries the message on every non-zero return.
 
 The guard **refuses**; it never degrades to a per-solve assembly. That is

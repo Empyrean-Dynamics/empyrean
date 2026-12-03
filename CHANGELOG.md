@@ -4,7 +4,116 @@ Notable changes to the empyrean distribution — the `empyrean`, `empyrean-sys`,
 `empyrean-c`, and `empyrean-cli` crates and the `empyrean` Python package. This
 project adheres to [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.11.0] - 2026-12-02
+
+The 0.11.0 final. Identical in content to 0.11.0-rc.1, with no code change
+since, and the release of record for everything the two candidates below
+carried. It is built from the same engines (empyrean-core 0.11.1, villeneuve
+1.26.5, scott 1.19.5). Relative to 0.10.0, one generation:
+
+**The C ABI is 1100 and a 0.10.0 consumer is refused at the handshake**
+(recompile against the new header; the rc.0 entry lists every signature and
+layout change). An orbit's uncertainty is one packed joint over its state and
+every solved parameter: the same object on input and output, on the
+propagation, ephemeris, radar, mixture, impact and orbit-determination paths,
+in Parquet and JSON and across the C boundary, and `transform_orbits` carries
+the whole joint through a change of representation, frame or origin. Every
+uncertainty method (first order, second order, sigma point, Monte Carlo and
+Gaussian mixture) propagates at every solved-parameter width from 6 to 17,
+with `Auto` escalating on measured curvature and every explicit method pure.
+Orbit determination and planning take the same method setting, and a method
+with no honest implementation on a path is refused by name, never substituted:
+a fit's covariance is first order, and a fit asked for any other method
+refuses. Every input orbit is reported as delivered or failed by name, and a
+withheld covariance carries its reason. The observation-weighting contract is
+enforced: a per-station noise model with a Student-t error law, a blunder
+gate, the caller's layers ahead of the preset's, every residual recording the
+sigma it was fitted at, and named refusals for an invalid weight, an
+observatory code the registry cannot resolve and a solved axis the
+observations leave unconstrained. `compute_visibility` delivers the night
+product: per observatory and local night, the twilight epochs, the local solar
+midnight, the observable intervals and an anchor with its circumstances.
+Impact probability integrates over the disc on every rung. Survey-band
+magnitudes convert to V through a table the caller owns. Every time the
+distribution returns carries its scale, and results come back in the scale the
+caller supplied (new at rc.1). The engines are named by release in every
+version report, and the repository ships a coding-agent skill with
+agent-readable documentation. The third-order uncertainty method and every
+`encounter_timescale_divisor` surface are retired.
+
+The 0.10.0 known issue is fixed: the second-order covariance closure uses the
+correct Isserlis coefficient, so every delivered second-order covariance
+shrinks its quadratic term by a factor of two.
+
+The validation report for this release, run on its published artifacts with
+the engine facade as the reference, is published at
+https://validation.empyrean-dynamics.com/releases/v0.11.0/validation_report.html
+once the run that follows the release completes.
+
+### Known issues
+
+These defects are known in 0.11.0 and are fixed in 0.12.0:
+
+- `empyrean propagate` cannot write an orbit that carries a covariance.
+  `--format parquet` and `--format csv` refuse it by name and the command
+  exits 1 without writing its states, events or status; `--format json` writes
+  the input epoch's covariance beside the propagated state. A running
+  `empyrean serve` knows four of the six uncertainty method names.
+- Python `PropagationResult.states` carries only the state block of each row's
+  joint, so an orbit with solved parameters comes back six wide.
+- `transform_orbits` returns positional ids (`orbit_0`, `orbit_1`, and so on)
+  in place of each orbit's own `orbit_id` and `object_id`.
+- Impact latitude and longitude are wrong: the impact point is rotated twice
+  and the J2000 z axis is used as the pole.
+- A fit that the observations cannot determine can be delivered as an orbit
+  instead of being refused.
+- A fit that combines optical and radar observations and solves for parameters
+  beyond the orbital state publishes the optical-only covariance, which is far
+  too wide; the fitted orbit, residuals and fit statistics are correct.
+- One-way light time carries an error that moves near-Earth optical
+  ephemerides by up to about 2 mas.
+- A Monte Carlo member or sigma-point node that strikes a body flies on
+  through it instead of stopping at its first contact with the surface.
+- Where an input covariance's mean differs from its nominal state, the
+  sampled and second-order transforms are taken about the nominal, not the
+  mean.
+- A propagation that carries a covariance follows a slightly different step
+  sequence from the plain propagation of the same orbit, so the two nominal
+  trajectories differ at the level of the integrator's error.
+- `empyrean.initialize()` and `empyrean.download_data()`, called without a
+  data directory while the B612 data packages are installed, replace every
+  symbolic link in the data directory that carries the name of a kernel those
+  packages supply, including a link to a file you made yourself; a real file
+  is kept.
+- The MPC 80-column reader fails on the two-line records of a space-based
+  observation, so the MPC's own 80-column output for an object observed from a
+  spacecraft does not load (Apophis's stops with `bad Dec degrees`).
+- Some examples in the coding-agent skill's reference pages do not run as
+  written: a page may use a name it does not define or read a file the
+  repository does not ship.
+- A radar prediction for an orbit that carries no covariance but has
+  non-gravitational, radiation-pressure or thrust parameters, asked for
+  first-order derivatives, carries all-zero covariances tagged linear instead
+  of none.
+- `determine` with an initial orbit can stop with an internal error when the
+  seed is not in ICRF about the solar-system barycentre: on some observation
+  sets a seed in another frame or about another origin is not converted and
+  the call panics (`RuntimeError` in Python, code -99 at the C boundary). A
+  seed handed in ICRF about the barycentre is unaffected.
+
+Two more are known and are still open:
+
+- An orbit fit that combines optical and radar observations can stop without
+  declaring convergence although it has reached its solution, and whether it
+  does can turn on a change of tens of metres in one observatory's
+  coordinates. The combined fit of Apophis does so with some observatory
+  tables; its optical-only fit is unaffected.
+- `determine` without an initial orbit fails when
+  `ODConfig.output_representation` asks for Keplerian or cometary output
+  (`OD result orbit is not in Cartesian representation`); only the default
+  Cartesian output delivers an orbit.
+
+## [0.11.0-rc.1] - 2026-10-27
 
 **Coding agents.** The repository ships an `empyrean` skill
 (`plugins/empyrean/skills/empyrean/`, Agent Skills format) that tells a coding agent when

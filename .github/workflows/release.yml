@@ -117,13 +117,13 @@ jobs:
             target: aarch64-unknown-linux-gnu
             binary: target/aarch64-unknown-linux-gnu/release/empyrean
             artifact: empyrean-linux-aarch64
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             binary: target/aarch64-apple-darwin/release/empyrean
             artifact: empyrean-macos-aarch64
-          # Cross-compiled on the arm64 macos-14 runner (the deprecated/scarce
+          # Cross-compiled on the arm64 macos-15 runner (the deprecated/scarce
           # Intel macos-13 runner is retired); build target/host differ here.
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             binary: target/x86_64-apple-darwin/release/empyrean
             artifact: empyrean-macos-x86_64
@@ -190,7 +190,7 @@ jobs:
   # ── Build the macOS wheels (arm64 + x86_64, abi3) ──────────
   # One abi3 wheel per arch (cp310-abi3-macosx_*): the pyo3/abi3-py310 feature
   # in pyproject makes a single build cover CPython 3.10+, so the matrix spans
-  # ARCHITECTURES, not Python minors. Both legs run on the arm64 macos-14 runner
+  # ARCHITECTURES, not Python minors. Both legs run on the arm64 macos-15 runner
   # (the Intel macos-13 runner is retired) and cross-compile to their target:
   # aarch64-apple-darwin natively and x86_64-apple-darwin cross.
   wheels-macos:
@@ -200,13 +200,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             arch: arm64
             target: aarch64-apple-darwin
             artifact: wheel-macos-arm64
-          # Cross-compiled on the arm64 macos-14 runner (the deprecated/scarce
+          # Cross-compiled on the arm64 macos-15 runner (the deprecated/scarce
           # Intel macos-13 runner is retired); build target/host differ here.
-          - os: macos-14
+          - os: macos-15
             arch: x86_64
             target: x86_64-apple-darwin
             artifact: wheel-macos-x86_64

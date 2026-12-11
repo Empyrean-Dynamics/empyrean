@@ -144,8 +144,8 @@ def transform_orbits(
     frame: Frame | str | None = None,
     origin: Origin | str | None = None,
 ) -> AnyOrbits:
-    """Transform a batch of orbits — coordinate state plus its packed joint
-    covariance — to a different representation, frame, or origin.
+    """Transform a batch of orbits (coordinate state plus its packed joint
+    covariance) to a different representation, frame, or origin.
 
     The orbit's joint is transported through the \\(6 \\times 6\\) Jacobian of
     the transformation; this is the entry point for moving a covariance

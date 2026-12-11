@@ -12,8 +12,8 @@ license = "BSD-3-Clause"
 # crates.io enforces a 5-keyword max, 20-char-each limit. These five
 # lead with the unique angle (the installed binary is `empyrean`) and
 # follow with the three headline pipelines a user would search for.
-keywords = ["astrodynamics", "cli", "ephemeris", "propagation", "asteroids"]
-categories = ["command-line-utilities", "science", "aerospace::space-protocols"]
+keywords = ["astrodynamics", "asteroid", "orbit", "ephemeris", "cli"]
+categories = ["command-line-utilities", "science", "aerospace::simulation"]
 # Ship only the binary sources + the per-crate README + LICENSE. The
 # CLI does not depend on `..` paths above the crate root, so cargo
 # publish has everything it needs in this directory.

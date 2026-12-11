@@ -285,7 +285,7 @@ class WeightingLayerKind(str, Enum):
 
 @dataclass
 class WeightingLayer:
-    """One element of the weighting pipeline. Tagged-union shape —
+    """One element of the weighting pipeline. Tagged-union shape:
     the active fields depend on :attr:`kind`, and fields belonging to
     the *other* kind must be left at their defaults: a
     ``NIGHTLY_DEWEIGHTING`` layer reads only :attr:`max_gap_days`
@@ -1048,7 +1048,7 @@ class GateRecord:
 
 @dataclass
 class PhotometryResult:
-    """Post-OD photometric solution — an H/G fit over the arc's
+    """Post-OD photometric solution: an H/G fit over the arc's
     magnitudes, run after the orbit is solved. Mirrors
     ``empyrean::PhotometryResult``.
 
@@ -1155,8 +1155,8 @@ class CovarianceTrust:
 
 @dataclass
 class StallDelivery:
-    """The numbers behind a fit delivered by the stable-stall acceptance
-    — one whose final solve latched no convergence criterion but was
+    """The numbers behind a fit delivered by the stable-stall acceptance:
+    one whose final solve latched no convergence criterion but was
     stationary to a small fraction of its own formal σ, with χ² clearing
     the fit-quality bars.
 
@@ -1202,7 +1202,7 @@ class StallDelivery:
 
 @dataclass
 class DetermineResult:
-    """Result of orbit determination — returned by both
+    """Result of orbit determination: returned by both
     :func:`~empyrean.od.determine.determine` (full IOD + DC pipeline)
     and :func:`~empyrean.od.determine.refine` (Bayesian-prior fit
     against an existing orbit + covariance).
@@ -1400,7 +1400,7 @@ class DetermineFailure:
 
 @dataclass
 class DetermineResults:
-    """The result of a batch orbit determination — every object the
+    """The result of a batch orbit determination: every object the
     observations grouped into, delivered or not.
 
     :func:`~empyrean.od.determine.determine` fits **every** object in the

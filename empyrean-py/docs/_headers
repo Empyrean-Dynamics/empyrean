@@ -1,0 +1,9 @@
+# Cloudflare Pages response headers (https://developers.cloudflare.com/pages/configuration/headers/).
+# Keep every *.pages.dev host (the project host and its dev. and rc. aliases)
+# out of search indexes; the custom domain docs.empyrean-dynamics.com is not
+# matched by these host-specific rules and stays indexable.
+https://:project.pages.dev/*
+  X-Robots-Tag: noindex
+
+https://:version.:project.pages.dev/*
+  X-Robots-Tag: noindex

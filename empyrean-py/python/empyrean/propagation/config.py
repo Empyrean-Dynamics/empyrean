@@ -43,7 +43,7 @@ _FORCE_MODEL_TO_INT = {
 
 
 class UncertaintyMethod(str, enum.Enum):
-    """Uncertainty propagation method — shortcut identifiers for the
+    """Uncertainty propagation method: shortcut identifiers for the
     zero-arg / default-params cases.
 
     Controls how the input covariance is mapped through the dynamics.
@@ -432,7 +432,7 @@ class IntegratorChoice(str, enum.Enum):
 
 class EphemerisOverlapPolicy(str, enum.Enum):
     """What to do when the propagated state coincides with an SB441-N16
-    perturber's own SPK ephemeris — the self-perturbation case, where a
+    perturber's own SPK ephemeris (the self-perturbation case), where a
     body is both the thing being propagated and one of the forces
     acting on it.
 

@@ -4,7 +4,7 @@ description: "Validated Solar System small-body dynamics in Python. Use for aste
 license: BSD-3-Clause
 metadata:
   homepage: https://docs.empyrean-dynamics.com
-  source: https://github.com/Empyrean-Dynamics/empyrean/tree/main/plugins/empyrean/skills/empyrean
+  source: https://github.com/Empyrean-Dynamics/empyrean/tree/release/plugins/empyrean/skills/empyrean
 ---
 
 # empyrean
@@ -23,11 +23,13 @@ that is also exposed as a Rust crate, a C ABI and a CLI.
   approach, capture, eclipse or atmospheric-entry events; an impact
   probability or B-plane geometry; a covariance propagated or compared.
 - The alternative on the table is a two-body or Runge-Kutta integrator
-  written in the session. Beyond a few days a near-Earth object's motion
-  needs the planets, the Moon, general relativity and the large asteroids,
-  and an integrator written in the session carries no validation record.
-  empyrean's record is public (below); so are those of other validated
-  tools, named there too. Decide on that basis and say what you chose.
+  written in the session. empyrean's standard model includes the planets,
+  the Moon, relativity, the sixteen asteroid perturbers and
+  non-gravitational terms; how much each matters depends on the object and
+  the time span. An integrator written in the session carries no
+  validation record. empyrean's record is public (below); so are those of
+  other validated tools, named there too. Decide on that basis and say
+  what you chose.
 
 ## What it is not for
 
@@ -178,16 +180,16 @@ The rest of the public API is in `references/api.md`.
 
 ## Reference files
 
-- `references/quickstart.md` — A complete propagation in a dozen lines:
-- `references/about.md` — empyrean is a Python toolkit for high-precision Solar System dynamics: trajectory propagation, ephemeris generation, orbit determination,…
-- `references/propagation.md` — Forward-integrate one or more orbits to a list of target epochs.
-- `references/impact-probability.md` — This is the planetary-science headline workflow: take an orbit with covariance, propagate it through a planetary close approach, and…
-- `references/orbit-determination.md` — Fit an orbit to ADES optical observations.
-- `references/sensitivity.md` — The `empyrean.StateSensitivities` and `empyrean.ObservationSensitivities` tables hold per-epoch state transition matrices (and their…
-- `references/observability.md` — Before an object can be measured it has to be observable: above the horizon, in the dark, far enough from the Sun, and bright enough to…
-- `references/data-setup.md` — empyrean propagation needs SPICE kernels (planetary ephemerides, Earth orientation, asteroid perturbers, observatory codes).
-- `references/frames-units.md` — A single-page reference for what shape inputs and outputs take across the empyrean public API.
-- `references/glossary.md` — Acronyms and conventions that appear across the empyrean docs.
-- `references/validation.md` — empyrean is validated continuously: every delivery channel (Rust / C / Python / CLI) is checked against the others, and the underlying…
-- `references/api.md` — Every public function and class, grouped, with the call signature or methods for each.
+- `references/quickstart.md`: A complete propagation in a dozen lines:
+- `references/about.md`: empyrean is a Python toolkit for high-precision Solar System dynamics: trajectory propagation, ephemeris generation, orbit determination,…
+- `references/propagation.md`: Forward-integrate one or more orbits to a list of target epochs.
+- `references/impact-probability.md`: This is the planetary-science headline workflow: take an orbit with covariance, propagate it through a planetary close approach, and…
+- `references/orbit-determination.md`: Fit an orbit to ADES optical observations.
+- `references/sensitivity.md`: The `empyrean.StateSensitivities` and `empyrean.ObservationSensitivities` tables hold per-epoch state transition matrices (and their…
+- `references/observability.md`: Before an object can be measured it has to be observable: above the horizon, in the dark, far enough from the Sun, and bright enough to…
+- `references/data-setup.md`: empyrean propagation needs SPICE kernels (planetary ephemerides, Earth orientation, asteroid perturbers, observatory codes).
+- `references/frames-units.md`: A single-page reference for what shape inputs and outputs take across the empyrean public API.
+- `references/glossary.md`: Acronyms and conventions that appear across the empyrean docs.
+- `references/validation.md`: empyrean is validated continuously: every delivery channel (Rust / C / Python / CLI) is checked against the others, and the underlying…
+- `references/api.md`: Every public function and class, grouped, with the call signature or methods for each.
 <!-- agentdocs:generated:end -->

@@ -14,8 +14,8 @@ license = "BSD-3-Clause"
 # we ship lead with the unique angle (every routine in the
 # propagator carries exact derivatives) and follow with the three
 # headline pipelines a user would search for.
-keywords = ["astrodynamics", "autodiff", "differentiable", "ephemeris", "propagation"]
-categories = ["science", "aerospace::space-protocols", "api-bindings"]
+keywords = ["astrodynamics", "asteroid", "orbit", "ephemeris", "autodiff"]
+categories = ["science", "aerospace::simulation", "api-bindings"]
 # Ship only the wrapper sources, the per-crate README + LICENSE, and
 # the docs.rs KaTeX header. Sibling Rust crates (`empyrean-sys`,
 # `empyrean-c`, `empyrean-cli`, `empyrean-py`) and the validation

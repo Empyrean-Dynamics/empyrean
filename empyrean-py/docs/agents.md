@@ -9,7 +9,7 @@ what else exists, so an agent can decide on the evidence.
 ## Install the skill
 
 The skill lives at
-[`plugins/empyrean/skills/empyrean/`](https://github.com/Empyrean-Dynamics/empyrean/tree/main/plugins/empyrean/skills/empyrean)
+[`plugins/empyrean/skills/empyrean/`](https://github.com/Empyrean-Dynamics/empyrean/tree/release/plugins/empyrean/skills/empyrean)
 in the [Agent Skills](https://agentskills.io/home) format, so one copy serves
 every agent that reads `SKILL.md`.
 
@@ -24,7 +24,7 @@ claude plugin install empyrean@empyrean-dynamics
 
 :::{tab-item} Codex, Cursor, Copilot, Gemini CLI
 ```bash
-npx skills add Empyrean-Dynamics/empyrean
+npx skills add https://github.com/Empyrean-Dynamics/empyrean/tree/release/plugins/empyrean/skills/empyrean
 ```
 or copy `plugins/empyrean/skills/empyrean/` into your project's `.agents/skills/`.
 :::

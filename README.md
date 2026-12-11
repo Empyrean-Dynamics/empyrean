@@ -55,9 +55,15 @@ bodies like asteroids and comets, with plans to extend to cislunar space.
 | Rust   | `cargo add empyrean` |
 | CLI    | `cargo install empyrean-cli` (or grab a binary from [Releases](https://github.com/Empyrean-Dynamics/empyrean/releases)) |
 | C      | download `libempyrean-<target>.tar.gz` from [Releases](https://github.com/Empyrean-Dynamics/empyrean/releases), ships the shared library, `empyrean.h`, and LICENSE |
-| Coding agents | `claude plugin marketplace add Empyrean-Dynamics/empyrean` then `claude plugin install empyrean@empyrean-dynamics` (Claude Code), or `npx skills add Empyrean-Dynamics/empyrean` (Codex, Cursor, Copilot, Gemini CLI), the skill that tells an agent when and how to use empyrean; see [Using empyrean with coding agents](https://docs.empyrean-dynamics.com/agents.html) |
+| Coding agents | `claude plugin marketplace add Empyrean-Dynamics/empyrean` then `claude plugin install empyrean@empyrean-dynamics` (Claude Code), or `npx skills add https://github.com/Empyrean-Dynamics/empyrean/tree/release/plugins/empyrean/skills/empyrean` (Codex, Cursor, Copilot, Gemini CLI), the skill that tells an agent when and how to use empyrean; see [Using empyrean with coding agents](https://docs.empyrean-dynamics.com/agents.html) |
 
 Current release: **0.11.0**, see the [CHANGELOG](CHANGELOG.md).
+
+## Documentation and verification
+
+- Documentation: <https://docs.empyrean-dynamics.com> (plain text for coding agents: <https://docs.empyrean-dynamics.com/llms.txt>)
+- Validation report: <https://validation.empyrean-dynamics.com/latest/validation_report.html>, every release compared across its Python, Rust, C and CLI channels and against JPL Horizons and ASSIST
+- Scenarios: <https://github.com/Empyrean-Dynamics/empyrean-scenarios>, nine runnable walkthroughs (Python, Rust, notebooks) with reference-value tables
 
 Prebuilt binaries, the engine cdylib, the CLI, and the Python wheels,
 target four platforms: macOS arm64 (`macos-aarch64`), macOS x86_64

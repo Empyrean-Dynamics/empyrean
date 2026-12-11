@@ -10,12 +10,11 @@ documentation = "https://docs.rs/empyrean-sys"
 repository = "https://github.com/Empyrean-Dynamics/empyrean"
 readme = "README.md"
 license = "BSD-3-Clause"
-# crates.io enforces a 5-keyword max, 20-char-each limit. These five
-# describe the FFI nature of the crate so users searching for low-
-# level bindings find it; the higher-level `empyrean` crate carries
-# the workflow-flavored keywords (propagation / ephemeris / etc.).
-keywords = ["astrodynamics", "ffi", "bindings", "sys", "differentiable"]
-categories = ["external-ffi-bindings", "science", "aerospace::space-protocols"]
+# crates.io enforces a 5-keyword max, 20-char-each limit. These five pair
+# the FFI nature of the crate (so users searching for low-level bindings
+# find it) with the domain terms people search for (asteroid, orbit).
+keywords = ["astrodynamics", "asteroid", "orbit", "ffi", "bindings"]
+categories = ["external-ffi-bindings", "science", "aerospace::simulation"]
 # The pre-generated bindings (src/bindings.rs) ship with the crate, so no C
 # header or libclang/bindgen is needed at build time. The build script only
 # locates / downloads the prebuilt libempyrean and records its path; the library

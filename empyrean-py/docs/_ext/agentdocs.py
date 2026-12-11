@@ -306,8 +306,8 @@ def skill_tail(docs_dir, module):
     summaries = _reference_summaries(docs_dir, titles)
     ref_lines = ["## Reference files", ""]
     for out_name, _ in _REFERENCE_PAGES:
-        ref_lines.append("- `references/" + out_name + "` — " + summaries[out_name])
-    ref_lines.append("- `references/api.md` — " + API_SUMMARY)
+        ref_lines.append("- `references/" + out_name + "`: " + summaries[out_name])
+    ref_lines.append("- `references/api.md`: " + API_SUMMARY)
     sections.append("\n".join(ref_lines))
 
     return "\n\n".join(sections)
@@ -411,7 +411,8 @@ def llms_index(pages, titles, summaries, base_url, version, description):
         "",
         "> "
         + _sentence(description)
-        + " Install with `pip install empyrean`; this file indexes the "
+        + " Install with `pip install empyrean` (Python), `cargo add empyrean` "
+        + "(Rust) or `cargo install empyrean-cli` (CLI); this file indexes the "
         + "documentation of version "
         + str(version)
         + ".",
@@ -448,7 +449,7 @@ def llms_index(pages, titles, summaries, base_url, version, description):
             "page concatenated into one file"
         ),
         (
-            "- [Agent skill](https://github.com/Empyrean-Dynamics/empyrean/tree/main/"
+            "- [Agent skill](https://github.com/Empyrean-Dynamics/empyrean/tree/release/"
             "plugins/empyrean/skills/empyrean): the SKILL.md generated from these pages"
         ),
         (
@@ -489,16 +490,14 @@ def write_llms(outdir, docs_dir, module, base_url, version, description):
     titles = _titles(docs_dir)
 
     stripped = {}
-    summaries = {}
+    summaries = page_summaries(docs_dir)
     for docname in pages:
         if docname == "api":
-            body = api_index((docs_dir / "api.md").read_text(encoding="utf-8"), module)
-            stripped[docname] = body
-            summaries[docname] = API_SUMMARY
+            stripped[docname] = api_index((docs_dir / "api.md").read_text(encoding="utf-8"), module)
         else:
-            body = strip_myst((docs_dir / (docname + ".md")).read_text(encoding="utf-8"), titles)
-            stripped[docname] = body
-            summaries[docname] = first_sentence(body)
+            stripped[docname] = strip_myst(
+                (docs_dir / (docname + ".md")).read_text(encoding="utf-8"), titles
+            )
 
     written = []
     index_path = outdir / "llms.txt"
@@ -516,6 +515,91 @@ def write_llms(outdir, docs_dir, module, base_url, version, description):
         path.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
         written.append(path)
     return written
+
+
+def page_summaries(docs_dir):
+    """Return ``{docname: one-line summary}`` for every page in :func:`page_order`.
+
+    The summary is the first sentence of the page's prose (the fixed
+    :data:`API_SUMMARY` for ``api``). It feeds ``llms.txt`` and the meta
+    description of the rendered page, so the two never drift apart.
+    """
+    docs_dir = Path(docs_dir)
+    titles = _titles(docs_dir)
+    summaries = {}
+    for docname in page_order(docs_dir):
+        if docname == "api":
+            summaries[docname] = API_SUMMARY
+        else:
+            body = strip_myst((docs_dir / (docname + ".md")).read_text(encoding="utf-8"), titles)
+            summaries[docname] = first_sentence(body)
+    return summaries
+
+
+def page_description(pagename, summaries, project_description):
+    """Return the meta description of one rendered page.
+
+    The home page is what a search for the project returns, so it carries the
+    project's own description; its first sentence introduces a code example and
+    says nothing about what empyrean is. Every other page carries its summary.
+    """
+    if pagename == "index":
+        return _sentence(project_description)
+    return summaries.get(pagename) or _sentence(project_description)
+
+
+def home_title(docstitle, title):
+    """Return the title of the home page: the site name first, then the page title.
+
+    ``_templates/layout.html`` writes the same form into ``<title>``.
+    """
+    site = (docstitle or "empyrean").strip() + " documentation"
+    return site + ": " + title if title else site
+
+
+def page_url(base_url, pagename):
+    """Return the canonical URL of a Sphinx page: the form that answers 200 with no redirect.
+
+    Cloudflare Pages serves extensionless URLs and redirects ``/x.html`` to
+    ``/x`` and ``/index.html`` to ``/``, so a canonical URL never carries
+    ``.html``; an ``index`` page is its directory with a trailing slash.
+    """
+    base = base_url.rstrip("/")
+    if pagename == "index":
+        return base + "/"
+    if pagename.endswith("/index"):
+        return base + "/" + pagename[: -len("index")]
+    return base + "/" + pagename
+
+
+def sitemap_xml(urls):
+    """Render a sitemaps.org ``sitemap.xml`` listing ``urls`` (sorted, de-duplicated)."""
+    from xml.sax.saxutils import escape
+
+    entries = "".join("  <url><loc>" + escape(url) + "</loc></url>\n" for url in sorted(set(urls)))
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + entries + "</urlset>\n"
+    )
+
+
+def meta_tags(url, title, description):
+    """Return the ``<head>`` tags for one page: canonical, description and Open Graph."""
+    from html import escape
+
+    url_attr = escape(url, quote=True)
+    title_attr = escape(title, quote=True)
+    desc_attr = escape(description, quote=True)
+    return "\n".join(
+        [
+            '<link rel="canonical" href="' + url_attr + '" />',
+            '<meta name="description" content="' + desc_attr + '" />',
+            '<meta property="og:title" content="' + title_attr + '" />',
+            '<meta property="og:description" content="' + desc_attr + '" />',
+            '<meta property="og:url" content="' + url_attr + '" />',
+            '<meta property="og:type" content="website" />',
+        ]
+    )
 
 
 def first_sentence(text, limit=140):
@@ -545,6 +629,7 @@ def setup(app):
 
     app.add_config_value("agentdocs_base_url", "https://docs.empyrean-dynamics.com", "html")
     app.add_config_value("agentdocs_skill_dir", None, "html")
+    app.connect("html-page-context", _on_page_context)
     app.connect("build-finished", _on_build_finished)
     return {"version": "0.1", "parallel_read_safe": True, "parallel_write_safe": True}
 
@@ -713,7 +798,7 @@ def _render_entry(module, name):
             head = "`" + short + "` (" + ", ".join(methods) + ")"
         else:
             head = "`" + short + "` (" + str(len(methods)) + " methods)"
-        return head + (" — " + doc if doc else "")
+        return head + (": " + doc if doc else "")
     if inspect.isroutine(obj) or callable(obj):
         return _render_signature(short, obj)
     return "`" + short + "`"
@@ -916,6 +1001,46 @@ def _meta(docs_dir):
     return version or "0.0.0", description or "empyrean"
 
 
+def rendered_pagenames(outdir):
+    """Return the sorted Sphinx page names of every indexable ``.html`` file under ``outdir``."""
+    outdir = Path(outdir)
+    names = []
+    for path in outdir.rglob("*.html"):
+        name = path.relative_to(outdir).with_suffix("").as_posix()
+        if name not in _UNINDEXED_PAGES:
+            names.append(name)
+    return sorted(names)
+
+
+# Pages that get no canonical URL and no sitemap entry: the standalone 404 page
+# (served at any depth) and the search page (a query form, not content).
+_UNINDEXED_PAGES = ("404", "search")
+
+
+def _on_page_context(app, pagename, templatename, context, doctree):
+    """Add the canonical link, description and Open Graph tags to each HTML page."""
+    if app.builder.name != "html":
+        return
+    if pagename == "search":
+        context["metatags"] = (
+            context.get("metatags", "") + '\n<meta name="robots" content="noindex" />'
+        )
+        return
+    if pagename in _UNINDEXED_PAGES:
+        return
+    docs_dir = Path(str(app.srcdir))
+    summaries = getattr(app.env, "agentdocs_summaries", None)
+    if summaries is None:
+        summaries = page_summaries(docs_dir)
+        app.env.agentdocs_summaries = summaries
+    description = page_description(pagename, summaries, _meta(docs_dir)[1])
+    url = page_url(app.config.agentdocs_base_url, pagename)
+    title = re.sub(r"<[^>]+>", "", str(context.get("title", ""))).strip() or "empyrean"
+    if pagename == "index":
+        title = home_title(str(context.get("docstitle", "")), title)
+    context["metatags"] = context.get("metatags", "") + "\n" + meta_tags(url, title, description)
+
+
 def _on_build_finished(app, exception):
     """On a successful HTML build, write the llms files and regenerate the skill."""
     if exception is not None or app.builder.name != "html":
@@ -931,6 +1056,11 @@ def _on_build_finished(app, exception):
     base_url = app.config.agentdocs_base_url
     for path in write_llms(app.outdir, srcdir, module, base_url, app.config.release, description):
         logger.info("agentdocs: wrote %s", path)
+
+    pages = rendered_pagenames(app.outdir)
+    sitemap = Path(app.outdir) / "sitemap.xml"
+    sitemap.write_text(sitemap_xml([page_url(base_url, name) for name in pages]), encoding="utf-8")
+    logger.info("agentdocs: wrote %s", sitemap)
 
     skill_dir_cfg = app.config.agentdocs_skill_dir
     if skill_dir_cfg:

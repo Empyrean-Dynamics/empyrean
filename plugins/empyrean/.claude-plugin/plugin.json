@@ -10,5 +10,6 @@
   "homepage": "https://docs.empyrean-dynamics.com",
   "repository": "https://github.com/Empyrean-Dynamics/empyrean",
   "license": "BSD-3-Clause",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": ["astrodynamics", "asteroids", "comets", "ephemeris", "orbit-determination", "orbit-propagation", "impact-probability", "planetary-science"]
 }

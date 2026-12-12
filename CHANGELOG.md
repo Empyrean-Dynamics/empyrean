@@ -4,6 +4,36 @@ Notable changes to the empyrean distribution — the `empyrean`, `empyrean-sys`,
 `empyrean-c`, and `empyrean-cli` crates and the `empyrean` Python package. This
 project adheres to [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+Findability of the documentation and the crates, no change to any engine or
+API. The docs site gives every page a canonical URL on
+docs.empyrean-dynamics.com, a meta description and Open Graph tags, and
+publishes `sitemap.xml`; the `*.pages.dev` hosts answer `X-Robots-Tag:
+noindex`. `llms.txt` states the Rust and CLI install lines as well as pip, and
+the agent skill and `llms.txt` point at the `release` branch the plugin is
+served from. Page titles, the generated skill, `llms.txt` and `llms-full.txt`
+carry no em dashes. The `empyrean`, `empyrean-cli` and `empyrean-sys` READMEs
+(the crates.io and docs.rs pages) and the root README link the documentation,
+the plain-text index, the validation report and the scenarios; the three
+published crates' keywords now include `asteroid` and `orbit`, and their
+category is `aerospace::simulation` in place of `aerospace::space-protocols`.
+`context7.json` follows the `release` branch, and the release preparation check
+verifies that its `previousVersions` lists the previous final release. A pull
+request now builds the docs site and runs the agent-docs tests. The skill and the
+Context7 rules no longer say which force terms matter "beyond a few days",
+a claim no measurement backed; they state what the standard model includes. The `npx skills add` line in
+the README and the agents page installs from the `release` branch, so the
+installed skill documents the released version. The data-setup page, the skill
+and the Context7 rules said the first `empyrean.initialize()` downloads one
+file of about 30 MB; it downloads two (a 13 MB Moon-orientation kernel and a
+10 MB archive that unpacks to the 37 MB debiasing table), and they now say so. The
+PyPI README gave the two sizes in MiB under an MB heading and now agrees.
+Generated API pages carry a description of their own object (its name and
+the first sentence of its docstring, as plain text) instead of repeating the
+project's on every page; source listings, the general index, constants and
+type aliases carry none.
+
 ## [0.11.0] - 2026-12-02
 
 The 0.11.0 final. Identical in content to 0.11.0-rc.1, with no code change

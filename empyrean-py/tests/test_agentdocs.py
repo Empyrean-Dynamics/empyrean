@@ -5,9 +5,12 @@ extension module directly from ``empyrean-py/docs/_ext`` rather than through
 Sphinx, and they double as the docs-vs-package drift guard (``api_index``).
 """
 
+import re
 import shutil
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import empyrean
 import pytest
@@ -217,3 +220,274 @@ def test_tail_states_the_documented_version():
     text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     tail = text.split("agentdocs:generated:start", 1)[1]
     assert "This skill documents empyrean " + version + "." in tail
+
+
+# ── (g) canonical URLs, sitemap, meta tags ───────────────────────────
+
+BASE = "https://docs.empyrean-dynamics.com"
+EM_DASH = "\u2014"
+
+
+def test_page_url_is_the_extensionless_form_cloudflare_answers_200_for():
+    assert agentdocs.page_url(BASE, "index") == BASE + "/"
+    assert agentdocs.page_url(BASE + "/", "index") == BASE + "/"
+    assert agentdocs.page_url(BASE, "about") == BASE + "/about"
+    assert agentdocs.page_url(BASE, "cookbook/propagation") == BASE + "/cookbook/propagation"
+    assert agentdocs.page_url(BASE, "_modules/index") == BASE + "/_modules/"
+
+
+def test_canonical_urls_never_end_in_html_or_name_pages_dev():
+    names = [
+        *agentdocs.page_order(DOCS),
+        "genindex",
+        "_generated/empyrean.Orbits",
+        "_modules/index",
+    ]
+    for name in names:
+        url = agentdocs.page_url(BASE, name)
+        assert url.startswith(BASE + "/"), url
+        assert not url.endswith(".html"), url
+        assert "pages.dev" not in url, url
+
+
+def test_sitemap_xml_is_valid_sorted_and_deduplicated():
+    urls = [BASE + "/b", BASE + "/", BASE + "/a&b", BASE + "/b"]
+    xml = agentdocs.sitemap_xml(urls)
+    root = ET.fromstring(xml)
+    ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+    locs = [el.text for el in root.iter(ns + "loc")]
+    assert locs == sorted({BASE + "/b", BASE + "/", BASE + "/a&b"})
+    for loc in locs:
+        assert not loc.endswith(".html") and "pages.dev" not in loc
+
+
+def test_sitemap_of_every_docs_page_has_no_html_or_pages_dev():
+    urls = [agentdocs.page_url(BASE, name) for name in agentdocs.page_order(DOCS)]
+    xml = agentdocs.sitemap_xml(urls)
+    assert ".html" not in xml and "pages.dev" not in xml
+    assert xml.count("<loc>") == len(EXPECTED_ORDER)
+
+
+def test_meta_tags_carry_canonical_description_and_open_graph():
+    tags = agentdocs.meta_tags(BASE + "/about", 'About "empyrean"', "Fast <orbits> & more.")
+    assert '<link rel="canonical" href="' + BASE + '/about" />' in tags
+    assert '<meta name="description" content="Fast &lt;orbits&gt; &amp; more." />' in tags
+    assert 'property="og:title" content="About &quot;empyrean&quot;"' in tags
+    assert 'property="og:description"' in tags
+    assert 'property="og:url" content="' + BASE + '/about"' in tags
+    assert 'property="og:type" content="website"' in tags
+
+
+def test_page_summaries_cover_every_page_and_reuse_the_llms_summary():
+    summaries = agentdocs.page_summaries(DOCS)
+    assert list(summaries) == EXPECTED_ORDER
+    assert summaries["api"] == agentdocs.API_SUMMARY
+    assert all(summaries[name] for name in EXPECTED_ORDER)
+
+
+def test_home_page_describes_the_project_and_other_pages_keep_their_summary():
+    summaries = agentdocs.page_summaries(DOCS)
+    description = agentdocs._meta(DOCS)[1]
+    home = agentdocs.page_description("index", summaries, description)
+    assert home == agentdocs._sentence(description)
+    assert home != summaries["index"] and "asteroids and comets" in home
+    assert agentdocs.page_description("about", summaries, description) == summaries["about"]
+    for name in summaries:
+        text = agentdocs.page_description(name, summaries, description)
+        assert text and not MARKUP.search(text), (name, text)
+    assert "`" in summaries["cookbook/sensitivity"]  # llms.txt keeps its Markdown
+    # A page with nothing of its own to say gets no description, not the project's.
+    assert agentdocs.page_description("_modules/empyrean/api", summaries, description) == ""
+    assert agentdocs.page_description("genindex", summaries, description, empyrean) == ""
+
+
+def test_api_pages_describe_their_object_in_plain_text():
+    summaries = agentdocs.page_summaries(DOCS)
+    description = agentdocs._meta(DOCS)[1]
+    seen = set()
+    for name in ("empyrean.propagate", "empyrean.EphemerisConfig", "empyrean.DetermineResult"):
+        text = agentdocs.page_description("_generated/" + name, summaries, description, empyrean)
+        assert text == agentdocs.api_description(empyrean, name)
+        assert text.startswith(name + ": ") and len(text) > len(name) + 12
+        assert "`" not in text and ":func:" not in text and ":class:" not in text
+        seen.add(text)
+    assert len(seen) == 3 and agentdocs._sentence(description) not in seen
+    assert agentdocs.api_description(empyrean, "empyrean.no_such_name") == ""
+    assert agentdocs.api_description(empyrean, "other.propagate") == ""
+
+
+MARKUP = re.compile(r":[A-Za-z][\w-]*:|\*|\\|::|`|\$|[,;:][.!?]$")
+
+
+def test_every_api_page_description_is_plain_text_about_its_own_object():
+    api_md = (DOCS / "api.md").read_text(encoding="utf-8")
+    names = sorted(set(agentdocs._API_NAME_RE.findall(api_md)))
+    assert len(names) > 100
+    described = {}
+    for name in names:
+        text = agentdocs.api_description(empyrean, name)
+        assert not MARKUP.search(text), (name, text)
+        assert "->" not in text and "PEP 604" not in text, (name, text)
+        if text:
+            described.setdefault(text, []).append(name)
+    assert all(len(v) == 1 for v in described.values()), described
+    # Constants and type aliases report their type's docstring: no description.
+    for name in ("empyrean.SENSITIVITY_ROW_RA", "empyrean.STAGE_PRIOR", "empyrean.SteeringLaw"):
+        assert name in names and agentdocs.api_description(empyrean, name) == "", name
+
+
+def test_plain_text_drops_math_emphasis_roles_and_rust_paths():
+    plain = agentdocs._plain_text
+    assert plain("Thrust along the velocity: :math:`\\hat{d} = \\hat{v}`.") == (
+        "Thrust along the velocity."
+    )
+    assert plain("One row per **input** object, *always*.") == "One row per input object, always."
+    assert plain("Fit-quality verdict: mirrors scott::od::Report.") == "Fit-quality verdict."
+    assert plain("Config for :func:`empyrean.propagate` and ``x``.") == (
+        "Config for empyrean.propagate and x."
+    )
+    assert plain("Area $A$ of the plate") == "Area of the plate."
+    assert plain("Cost is $5 and $6 each.") == "Cost is $5 and $6 each."
+    assert plain("Hello (see crate::a::B).") == "Hello (see B)."
+    assert plain("See :ref:`the guide <guide>` and :func:`~empyrean.od.determine`.") == (
+        "See the guide and determine."
+    )
+
+
+def test_a_wrapped_line_that_opens_with_a_role_stays_in_the_sentence():
+    text = "Thrust arcs plus optional\n:math:`\\Delta v` targeting corrections.\n"
+    assert agentdocs.first_sentence(text).endswith("targeting corrections.")
+    assert agentdocs.first_sentence("Intro.\n\n:param x: the x.\n") == "Intro."
+    assert agentdocs.api_description(empyrean, "empyrean.ThrustParams").endswith(
+        "optional targeting corrections."
+    )
+
+
+def test_a_summary_that_introduces_code_ends_as_a_sentence():
+    assert agentdocs.first_sentence("Run this:\n\n```python\nx = 1\n```\n") == "Run this."
+    summaries = agentdocs.page_summaries(DOCS)
+    assert not [k for k, v in summaries.items() if v.endswith(":")]
+
+
+def _metatags(pagename, title, docstitle="empyrean 1.2.3"):
+    """Run the html-page-context hook for one page and return the tags it adds."""
+    app = SimpleNamespace(
+        builder=SimpleNamespace(name="html"),
+        srcdir=str(DOCS),
+        env=SimpleNamespace(),
+        config=SimpleNamespace(agentdocs_base_url=BASE),
+    )
+    context = {"title": title, "docstitle": docstitle}
+    agentdocs._on_page_context(app, pagename, "page.html", context, None)
+    return context.get("metatags", "")
+
+
+def test_page_hook_writes_the_tags_each_kind_of_page_should_carry():
+    description = agentdocs._sentence(agentdocs._meta(DOCS)[1])
+    summaries = agentdocs.page_summaries(DOCS)
+
+    home = _metatags("index", "Quickstart")
+    assert 'property="og:title" content="empyrean 1.2.3 documentation: Quickstart"' in home
+    assert '<meta name="description" content="' + description + '" />' in home
+    assert '<link rel="canonical" href="' + BASE + '/" />' in home
+
+    about = _metatags("about", "About <em>empyrean</em> &amp; more")
+    assert 'property="og:title" content="About empyrean &amp; more"' in about
+    assert "&amp;amp;" not in about and description not in about
+    assert summaries["about"].split(":")[0] in about
+
+    api = _metatags("_generated/empyrean.propagate", "empyrean.propagate")
+    assert '<meta name="description" content="empyrean.propagate: ' in api
+
+    source = _metatags("_modules/empyrean/api", "empyrean.api")
+    assert 'rel="canonical"' in source and 'name="description"' not in source
+
+    index_page = _metatags("genindex", "")
+    assert 'rel="canonical"' in index_page and "og:title" not in index_page
+
+    # The summaries are cached on the application, never on the pickled environment.
+    app = SimpleNamespace(
+        builder=SimpleNamespace(name="html"),
+        srcdir=str(DOCS),
+        env=SimpleNamespace(),
+        config=SimpleNamespace(agentdocs_base_url=BASE),
+    )
+    agentdocs._on_page_context(app, "about", "page.html", {"title": "About"}, None)
+    assert app._agentdocs_summaries == summaries and vars(app.env) == {}
+
+    # With no site name the template writes the bare title, and so does the hook.
+    assert 'property="og:title" content="Quickstart"' in _metatags("index", "Quickstart", "")
+    assert _metatags("search", "Search") == '\n<meta name="robots" content="noindex" />'
+    assert _metatags("404", "Page not found") == ""
+
+
+def test_meta_tags_leave_out_an_empty_title_or_description():
+    tags = agentdocs.meta_tags(BASE + "/genindex", "", "")
+    assert '<link rel="canonical" href="' + BASE + '/genindex" />' in tags
+    assert "description" not in tags and "og:title" not in tags
+    assert 'property="og:url"' in tags
+
+
+def test_home_page_title_leads_with_the_site_name():
+    assert agentdocs.home_title("empyrean 1.2.3", "Quickstart") == (
+        "empyrean 1.2.3 documentation: Quickstart"
+    )
+    assert agentdocs.home_title("", "") == "empyrean documentation"
+    layout = (DOCS / "_templates" / "layout.html").read_text(encoding="utf-8")
+    assert "{{ docstitle|e }} documentation: {{ title|striptags|e }}" in layout
+
+
+def test_rendered_pagenames_skip_the_404_and_search_pages(tmp_path):
+    for rel in ("index.html", "404.html", "search.html", "about.html", "cookbook/x.html"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("<html></html>")
+    assert agentdocs.rendered_pagenames(tmp_path) == ["about", "cookbook/x", "index"]
+
+
+def test_robots_txt_names_the_sitemap_and_headers_noindex_every_pages_dev_host():
+    robots = (DOCS / "robots.txt").read_text(encoding="utf-8")
+    assert "Sitemap: " + BASE + "/sitemap.xml" in robots
+    headers = (DOCS / "_headers").read_text(encoding="utf-8")
+    rules = [ln for ln in headers.splitlines() if ln and not ln.startswith(("#", " "))]
+    assert rules == ["https://:project.pages.dev/*", "https://:version.:project.pages.dev/*"]
+    assert headers.count("X-Robots-Tag: noindex") == len(rules)
+    assert "empyrean-dynamics.com" not in "\n".join(rules)
+    assert "_headers" in (DOCS / "conf.py").read_text(encoding="utf-8")
+
+
+# ── (h) install lines, plugin source, no em dashes ───────────────────
+
+
+def test_llms_index_states_every_install_line_and_the_release_branch(tmp_path):
+    agentdocs.write_llms(tmp_path, DOCS, empyrean, BASE, "9.9.9", "Test description.")
+    llms = (tmp_path / "llms.txt").read_text(encoding="utf-8")
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    for command in ("pip install empyrean", "cargo add empyrean", "cargo install empyrean-cli"):
+        assert "`" + command + "`" in llms
+        assert "`" + command + "`" in readme, "llms.txt must state what the README states"
+    assert "empyrean/tree/release/plugins/empyrean/skills/empyrean" in llms
+    assert "tree/main" not in llms
+    skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    assert "tree/release/plugins/empyrean/skills/empyrean" in skill
+    assert "tree/main" not in skill
+
+
+def test_no_em_dash_in_generated_agent_facing_files(tmp_path):
+    agentdocs.write_llms(tmp_path, DOCS, empyrean, BASE, "9.9.9", "Test description.")
+    for name in ("llms.txt", "llms-full.txt"):
+        assert EM_DASH not in (tmp_path / name).read_text(encoding="utf-8"), name
+    for path in sorted(SKILL_DIR.rglob("*.md")):
+        assert EM_DASH not in path.read_text(encoding="utf-8"), str(path.relative_to(REPO))
+
+
+def test_no_em_dash_in_page_titles():
+    for template in sorted((DOCS / "_templates").glob("*.html")):
+        for title in re.findall(r"<title>(.*?)</title>", template.read_text("utf-8"), re.DOTALL):
+            assert EM_DASH not in title and "&#8212;" not in title, template.name
+    layout = (DOCS / "_templates" / "layout.html").read_text(encoding="utf-8")
+    assert "htmltitle" in layout and "&#8212;" not in layout.split("#}", 1)[1]
+    built = DOCS / "_build" / "html"
+    for page in sorted(built.rglob("*.html")) if built.exists() else []:
+        for title in re.findall(r"<title>(.*?)</title>", page.read_text("utf-8"), re.DOTALL):
+            assert EM_DASH not in title and "&#8212;" not in title, str(page)

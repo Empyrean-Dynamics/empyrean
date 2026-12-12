@@ -25,11 +25,11 @@ Current release: **0.11.0**.
 
 A plain install pulls empyrean
 together with the B612 Foundation's
-pre-packaged SPICE kernels (~740 MB — see the table below). After
-installation, the first call to `empyrean.initialize()` downloads a
-small remainder (the
-`moon_pa` Moon-orientation kernel and the `bias.dat` star-catalog
-debiasing table — about 50 MB) that isn't available on PyPI.
+pre-packaged SPICE kernels (~740 MB; see the table below). After
+installation, the first call to `empyrean.initialize()` downloads the
+two files that are not available on PyPI: the `moon_pa`
+Moon-orientation kernel and the `bias.dat` star-catalog debiasing
+table, 23 MB over the network and 50 MB on disk.
 
 Wheels are published for CPython >= 3.10 as a single abi3 stable-ABI
 wheel per architecture — one wheel covers CPython 3.10 and every newer
@@ -1195,8 +1195,8 @@ platform data directory (`~/.local/share/empyrean/data/` on Linux,
 
 | File | Size | When | Source |
 |------|------|------|--------|
-| `moon_pa_de440_*.bpc` | 12 MB | first `initialize()` | NAIF — Moon orientation; the dated release is resolved by the loader's glob |
-| `bias.dat` | 35 MB | first `initialize()` | Star-catalog debiasing table (Eggl, Farnocchia, Chamberlin & Chesley 2020) |
+| `moon_pa_de440_*.bpc` | 13 MB | first `initialize()` | NAIF: Moon orientation; the dated release is resolved by the loader's glob |
+| `bias.dat` | 37 MB (a 10 MB archive) | first `initialize()` | JPL: star-catalog debiasing table (Eggl, Farnocchia, Chamberlin & Chesley 2020) |
 | `jwst_rec.bsp` | 121 MB | on demand, for JWST observers | NAIF — JWST ephemeris |
 
 Any of these can be relocated by pointing `EMPYREAN_DATA_DIR` at a

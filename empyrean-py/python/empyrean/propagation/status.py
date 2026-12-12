@@ -39,7 +39,7 @@ class OrbitOutcome(str, enum.Enum):
 
 
 class OrbitStatuses(qv.Table):
-    """One row per input orbit, in input order — a batch's delivery table.
+    """One row per input orbit, in input order: a batch's delivery table.
 
     Delivery is read from :attr:`outcome` alone, never from
     :attr:`num_rows`, which is zero both for a failed orbit and for a

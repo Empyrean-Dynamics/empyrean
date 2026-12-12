@@ -43,6 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true   # the context7.json check below reads the earlier final tags
 
       - name: Configure git for private dependencies
         run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
@@ -104,6 +106,32 @@ jobs:
             mismatch=1
           else
             printf "  OK  %-20s %s\n" "plugin.json" "$plugin_version"
+          fi
+
+          # Context7 serves the `release` branch (the latest final release) and
+          # lists every OLDER final release by tag. A final release must keep
+          # that list in step: the previous final tag has to be in
+          # previousVersions, and the version being prepared must not be.
+          if echo "$want" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            c7_branch=$(jq -r '.branch' context7.json)
+            if [ "$c7_branch" != "release" ]; then
+              echo "::error::context7.json branch is $c7_branch, expected release"
+              mismatch=1
+            fi
+            prev=$( { git tag -l | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' ; echo "v$want"; } \
+              | sort -uV | grep -Fx -B1 "v$want" | head -n1 )
+            if [ -n "$prev" ] && [ "$prev" != "v$want" ]; then
+              if jq -e --arg t "$prev" '[.previousVersions[] | (if type == "string" then . else .tag end)] | index($t)' context7.json >/dev/null; then
+                printf "  OK  %-20s lists %s\n" "context7.json" "$prev"
+              else
+                echo "::error::context7.json previousVersions does not list the previous final release $prev"
+                mismatch=1
+              fi
+            fi
+            if jq -e --arg t "v$want" '[.previousVersions[] | (if type == "string" then . else .tag end)] | index($t)' context7.json >/dev/null; then
+              echo "::error::context7.json previousVersions lists v$want, the version being prepared"
+              mismatch=1
+            fi
           fi
 
           [ "$mismatch" -eq 0 ] || { echo; echo "Version mismatch — bump the manifests to $want before preparing."; exit 1; }

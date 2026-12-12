@@ -18,7 +18,7 @@ _equal: Callable[[pa.ChunkedArray | pa.Array, pa.Scalar], pa.BooleanArray] = pc.
 
 
 class ADESRadarObservations(qv.Table):
-    """ADES radar observations — full schema.
+    """ADES radar observations: full schema.
 
     ADES models radar astrometry as its own top-level table, parallel to
     the optical :class:`~empyrean.od.ades_observations.ADESObservations`

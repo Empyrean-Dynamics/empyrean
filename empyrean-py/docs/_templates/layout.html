@@ -1,0 +1,15 @@
+{#- Docs-local override of the theme layout (the theme is a separate repo).
+    Sphinx's basic layout writes the page title as "Title &#8212; site"; the
+    house rule is no em dashes in public copy, so the separator is a pipe.
+    The home page leads with the site name (agentdocs.home_title writes the
+    same form into og:title): a search result for it reads as the project's
+    documentation, not as a page called Quickstart. -#}
+{%- extends "!layout.html" %}
+
+{%- block htmltitle %}
+    {%- if pagename == "index" and not embedded and docstitle %}
+    <title>{{ docstitle|e }} documentation: {{ title|striptags|e }}</title>
+    {%- else %}
+    <title>{{ title|striptags|e }}{% if not embedded and docstitle %} | {{ docstitle|e }}{% endif %}</title>
+    {%- endif %}
+{%- endblock %}

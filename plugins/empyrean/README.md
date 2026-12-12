@@ -26,7 +26,7 @@ CLI wrappers are BSD-3-Clause; the engine they call ships inside the wheel
 as a prebuilt, proprietary binary. The package contacts only the data
 sources a task asks for (JPL, the Minor Planet Center, NAIF): there is no
 account, no key and no telemetry. The first call in a fresh environment
-downloads two small files, about 50 MB in all (a Moon-orientation
+downloads two files, 23 MB over the network and 50 MB on disk (a Moon-orientation
 kernel and a star-catalog debiasing table); with `EMPYREAN_OFFLINE=1` it
 runs with no network at all and fails loudly rather than degrading.
 

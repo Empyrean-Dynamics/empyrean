@@ -25,7 +25,7 @@ _greater_equal: Callable[[pa.Array, pa.Scalar], pa.BooleanArray] = pc.__dict__["
 
 
 class ObservationResults(qv.Table):
-    """Per-observation OD results — full upstream surface.
+    """Per-observation OD results: full upstream surface.
 
     Mirrors ``scott::results::ObservationResult`` field-for-field.
     Use :attr:`obs_id` to cross-match a row back to its source ADES
@@ -281,7 +281,7 @@ class StationBiases(qv.Table):
 
 @dataclass
 class AcceptabilityReport:
-    """Structured fit-quality verdict — mirrors
+    """Structured fit-quality verdict: mirrors
     ``scott::od::AcceptabilityReport``.
 
     Each ``*_ok`` flag is the verdict; ``*_value`` is the measured
@@ -405,7 +405,7 @@ class AcceptabilityReport:
 
 
 class FitSummary(qv.Table):
-    """One row per **input** object of a batch orbit determination —
+    """One row per **input** object of a batch orbit determination:
     delivered or not.
 
     :func:`~empyrean.od.determine.determine` fits every object in the

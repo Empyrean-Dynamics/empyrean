@@ -404,7 +404,7 @@ class PackedJoint:
 
 
 class PackedJoints(qv.Table):
-    """Row-aligned packed joint covariances — the orbit covariance column.
+    """Row-aligned packed joint covariances: the orbit covariance column.
 
     Attached to each orbit table as a nullable sub-table column: an orbit
     with no joint carries per-row nulls (a gravity-only or SBDB orbit), so

@@ -23,6 +23,14 @@ propagation, ephemeris generation, orbit determination, and event
 detection), emits Parquet output you can join in pandas / Polars /
 DuckDB, and pages through what it wrote without leaving the terminal.
 
+## Documentation and verification
+
+- Documentation: <https://docs.empyrean-dynamics.com> (plain text for coding agents: <https://docs.empyrean-dynamics.com/llms.txt>)
+- Using empyrean with coding agents: <https://docs.empyrean-dynamics.com/agents>
+- Validation report: <https://validation.empyrean-dynamics.com/latest/validation_report.html>, every release compared across its Python, Rust, C and CLI channels and against JPL Horizons and ASSIST
+- Scenarios: <https://github.com/Empyrean-Dynamics/empyrean-scenarios>, nine runnable walkthroughs (Python, Rust, notebooks) with reference-value tables
+- PyPI: <https://pypi.org/project/empyrean/>
+
 ## Install
 
 Current release: **0.11.0**.

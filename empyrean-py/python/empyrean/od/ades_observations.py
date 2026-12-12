@@ -41,7 +41,7 @@ _is_in: _IsIn = pc.__dict__["is_in"]
 
 
 class ADESObservations(qv.Table):
-    """ADES optical observations — full schema.
+    """ADES optical observations: full schema.
 
     Every named PSV column round-trips losslessly across the Python ↔
     wrapper ↔ C ABI boundary. The class name signals that the schema is

@@ -435,3 +435,102 @@ jobs:
             -f event_type=sibling-main-push \
             -f "client_payload[source]=${{ github.repository }}" \
             -f "client_payload[sha]=${{ github.sha }}"
+
+  # ── Docs site ───────────────────────────────────────────────────
+  # Builds the empyrean-py docs the way deploy-docs.yml does (same sibling
+  # theme checkout, same install) so a docs break is seen on the pull
+  # request, not after the merge. Authenticates exactly as the other jobs
+  # do: GH_PAT for the private engine repos, SPHINX_THEME_READ_TOKEN for
+  # the theme (both are repository secrets, available to same-repo pull
+  # requests; a fork's pull request has neither, as for every job above).
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure git for private dependencies
+        run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
+
+      # Siblings of this checkout: the engine path dependencies (see the
+      # jobs above) and the Sphinx theme, which empyrean-py/pyproject.toml
+      # reaches as ../../empyrean-sphinx-theme.
+      - name: Checkout sibling repos
+        run: |
+          for repo in empyrean-core empyrean-validation villeneuve scott; do
+            git clone --depth 1 https://x-access-token:${{ secrets.GH_PAT }}@github.com/Empyrean-Dynamics/$repo.git ../$repo
+          done
+          git clone --depth 1 https://x-access-token:${{ secrets.SPHINX_THEME_READ_TOKEN }}@github.com/Empyrean-Dynamics/empyrean-sphinx-theme.git ../empyrean-sphinx-theme
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      # The editable install below (maturin) links libempyrean from
+      # target/release; build the cdylib first, as deploy-docs.yml does.
+      - name: Build libempyrean (release)
+        run: cargo build -p empyrean-c --release
+
+      - name: Install build deps + theme + docs extras
+        working-directory: empyrean-py
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ../../empyrean-sphinx-theme
+          pip install -e .
+          pip install --group docs
+          pip install pytest
+
+      # Every warning from our own sources fails the job. The inherited
+      # quivr.Table docstrings ("Field list ends without a blank line") and
+      # intersphinx inventory fetches are not ours to fix, so they are
+      # filtered from the warning log; anything else left in it fails.
+      - name: Build HTML
+        working-directory: empyrean-py/docs
+        run: python -m sphinx -M html . _build --keep-going -w _build/warnings.log
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+
+      - name: Fail on warnings from our own sources
+        working-directory: empyrean-py/docs
+        run: |
+          grep -v -e 'docstring of quivr\.' -e 'intersphinx' _build/warnings.log > _build/own-warnings.log || true
+          if [ -s _build/own-warnings.log ]; then
+            echo "::error::Sphinx warnings from our own sources:"
+            cat _build/own-warnings.log
+            exit 1
+          fi
+
+      - name: Check the rendered site
+        working-directory: empyrean-py/docs/_build/html
+        run: |
+          set -u
+          fail=0
+          # Cross-reference roles that did not resolve show up as literal text.
+          leaked=$(grep -rn -E ':(class|func|meth|attr|doc):' . --include='*.html' | grep -v -E '(^|/)(_modules|_generated)/' || true)
+          if [ -n "$leaked" ]; then echo "::error::leaked RST roles in rendered pages:"; echo "$leaked" | head -20; fail=1; fi
+          # House rule: no em dashes in public copy (page bodies and every agent-facing file).
+          dashes=$(grep -rl -e '—' -e '&#8212;' . --include='*.html' --include='*.txt' --include='*.md' --include='*.xml' | grep -v -E '(^|/)(_modules|_generated|_sources)/' || true)
+          if [ -n "$dashes" ]; then echo "::error::em dashes in:"; echo "$dashes"; fail=1; fi
+          # Discoverability: every page names its canonical URL, sitemap and noindex headers ship.
+          for f in $(find . -name '*.html' -not -name 404.html -not -name search.html); do
+            grep -q '<link rel="canonical" href="https://docs.empyrean-dynamics.com/' "$f" || { echo "::error::no canonical URL in $f"; fail=1; }
+          done
+          if grep -rh '<link rel="canonical"' . | grep -q -e '\.html"' -e 'pages\.dev'; then echo "::error::canonical URL ends in .html or names pages.dev"; fail=1; fi
+          for f in sitemap.xml robots.txt _headers llms.txt llms-full.txt; do [ -s "$f" ] || { echo "::error::$f missing from the build"; fail=1; }; done
+          # The home page reads as the project's documentation, and a description names one page only.
+          grep -q '<title>empyrean [^<]* documentation: ' index.html || { echo "::error::the home page title does not lead with the site name"; fail=1; }
+          shared=$(grep -rho '<meta name="description" content="[^"]*"' . --include='*.html' | sort | uniq -d || true)
+          marked=$(grep -rho '<meta name="description" content="[^"]*"' . --include='*.html' | grep -E '`|\\|::|\*\*|\$[^$ ][^$]*\$|[,;:][.!?]"' || true)
+          if [ -n "$marked" ]; then echo "::error::markup in meta descriptions:"; echo "$marked" | head -10; fail=1; fi
+          if [ -n "$shared" ]; then echo "::error::meta descriptions shared by more than one page:"; echo "$shared" | head -10; fail=1; fi
+          exit $fail
+
+      - name: Agent docs tests
+        working-directory: empyrean-py
+        run: pytest tests/test_agentdocs.py -q

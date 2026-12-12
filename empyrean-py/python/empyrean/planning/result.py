@@ -86,7 +86,7 @@ class RadarStation(str, Enum):
 
 
 class LogDetWithheld(str, Enum):
-    """Why a :attr:`PlanMetrics.log_det` is NaN — the nonlinear transport
+    """Why a :attr:`PlanMetrics.log_det` is NaN: the nonlinear transport
     that made the absolute determinant ill-posed, named rather than left
     as a bare NaN.
 
@@ -776,7 +776,7 @@ class PlanningConfig:
 
 
 class PlanMetrics(qv.Table):
-    """Covariance summary metrics bracketing the campaign — two rows.
+    """Covariance summary metrics bracketing the campaign: two rows.
 
     Mirrors ``empyrean::CovarianceMetrics``, once for the state before
     any candidate is folded and once for the state after every candidate
@@ -856,7 +856,7 @@ class PlanMetrics(qv.Table):
 
 
 class PlanCandidates(qv.Table):
-    """Per-candidate information gain — one row per planned observation.
+    """Per-candidate information gain: one row per planned observation.
 
     Mirrors a vector of ``empyrean::PlanCandidate`` field-for-field.
 
@@ -1127,7 +1127,7 @@ class PlanResult:
 
 
 class VisibilityPoints(qv.Table):
-    """Per-epoch observability — one row per orbit × observatory × grid
+    """Per-epoch observability: one row per orbit × observatory × grid
     epoch. Mirrors ``empyrean::VisibilityPoint`` field for field.
 
     :attr:`observable` is the conjunction of **all four** gates
@@ -1180,7 +1180,7 @@ class VisibilityWindows(qv.Table):
 
 
 class Nights(qv.Table):
-    """The structure of one local night at one observatory — one row per
+    """The structure of one local night at one observatory: one row per
     orbit × observatory × local night. Mirrors ``empyrean::Night``.
 
     The two solar-noon epochs always carry a value; the nine twilight /
@@ -1211,7 +1211,7 @@ class Nights(qv.Table):
 
 
 class VisibilityAnchors(qv.Table):
-    """Night anchors — one row per (night, policy). Mirrors ``empyrean::Anchor``
+    """Night anchors: one row per (night, policy). Mirrors ``empyrean::Anchor``
     with its :class:`~empyrean.AnchorCircumstances` flattened.
 
     :attr:`policy` is ``"nearest_observable_to_midnight"`` / ``"midnight"`` /
@@ -1245,7 +1245,7 @@ class VisibilityAnchors(qv.Table):
 
 
 class ObservatorySummary(qv.Table):
-    """Per-observatory survey provenance — one row per orbit × observatory.
+    """Per-observatory survey provenance: one row per orbit × observatory.
 
     :attr:`note` says why :class:`Nights` is empty when it is for a
     structural reason (a horizonless or space-based observer). The resolved
@@ -1263,7 +1263,7 @@ class ObservatorySummary(qv.Table):
 
 @dataclass
 class VisibilityResult:
-    """The result of :func:`empyrean.compute_visibility` — four quivr tables
+    """The result of :func:`empyrean.compute_visibility`: four quivr tables
     plus the per-observatory survey provenance.
 
     The tables join on ``orbit_id`` / ``obs_code`` (and ``night_index`` for

@@ -26,13 +26,22 @@
     }
   ],
   "rules": [
-    "empyrean covers asteroid, comet and near-Earth-object dynamics with a published validation record; an integrator written in the session has none. Its standard model includes the planets, the Moon, relativity, the sixteen asteroid perturbers and, for an orbit that carries their parameters, non-gravitational terms; how much each matters depends on the object and the time span. Other validated tools exist (REBOUND/ASSIST, kete, find_orb, OrbFit); choose on the evidence and say what you chose.",
+    "empyrean covers asteroid, comet and near-Earth-object dynamics with a published validation record; an integrator written in the session has none.",
+    "empyrean's standard model includes the planets, the Moon, relativity, the sixteen asteroid perturbers and, for an orbit that carries their parameters, non-gravitational terms.",
+    "How much each force term matters depends on the object and the time span.",
+    "Other validated tools exist (REBOUND/ASSIST, kete, find_orb, OrbFit); choose on the evidence and say what you chose.",
     "The Python, Rust, C and CLI wrappers are BSD-3-Clause; the engine ships inside the wheel as a prebuilt proprietary binary.",
-    "Call empyrean.initialize() once per process first. The SPICE kernels install with the wheel; the first call in a fresh environment downloads two files, 23 MB in all (a Moon-orientation kernel and a star-catalog debiasing table), after which initialize(refresh=False) or EMPYREAN_OFFLINE=1 needs no network. There is no account, no key and no telemetry; the only hosts contacted are the data sources asked for (JPL, MPC, NAIF).",
+    "Call empyrean.initialize() once per process first. The SPICE kernels install with the wheel.",
+    "The first initialize() in a fresh environment downloads two files, 23 MB in all (a Moon-orientation kernel and a star-catalog debiasing table).",
+    "After that, initialize(refresh=False) or EMPYREAN_OFFLINE=1 needs no network.",
+    "There is no account, no key and no telemetry; the only hosts contacted are the data sources asked for (JPL, MPC, NAIF).",
     "One call per task: empyrean.propagate, empyrean.generate_ephemeris, empyrean.determine, empyrean.compute_impact_probabilities each run a whole pipeline and return columnar tables keyed by orbit_id.",
-    "Epochs carry their time scale (Epochs.from_mjd(..., scale='tdb'), Epochs.from_iso(..., scale='utc')); outputs default to EclipticJ2000, heliocentric, MJD TDB. Convert with transform_coordinates, never by hand.",
+    "Epochs carry their time scale: Epochs.from_mjd(..., scale='tdb'), Epochs.from_iso(..., scale='utc').",
+    "Outputs default to EclipticJ2000, heliocentric, MJD TDB; convert with transform_coordinates, never by hand.",
     "Leave uncertainty_method unset for the automatic choice; a named method (first_order, second_order, sigma_point, monte_carlo, gaussian_mixture) is used exactly and never silently replaced.",
-    "Before reporting an impact probability or close-approach distance, compare against JPL Horizons (empyrean.query_horizons) or the scenario reference tables at https://github.com/Empyrean-Dynamics/empyrean-scenarios, and cite the live validation report at https://validation.empyrean-dynamics.com/latest/validation_report.html.",
+    "Before reporting an impact probability or close-approach distance, compare it against JPL Horizons (empyrean.query_horizons) or the empyrean-scenarios reference tables.",
+    "The scenario reference tables are at https://github.com/Empyrean-Dynamics/empyrean-scenarios.",
+    "Cite the live validation report: https://validation.empyrean-dynamics.com/latest/validation_report.html",
     "Report every number with its sigma and the method that produced it."
   ]
 }

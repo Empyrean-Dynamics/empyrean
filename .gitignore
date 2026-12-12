@@ -91,4 +91,4 @@ htmlcov/
 !.claude/skills/
 
 # Plugin eval runs (claude plugin eval): reports and transcripts, never committed
-plugins/empyrean/evals/results/
+plugins/empyrean-evals/results/

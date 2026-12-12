@@ -1,5 +1,9 @@
 # empyrean
 
+```
+/plugin install empyrean --marketplace Empyrean-Dynamics/empyrean
+```
+
 A skill that tells a coding agent what the `empyrean` Python package does,
 what it is not for, how it is validated and how to call it: Solar System
 small-body dynamics for asteroids, comets and near-Earth objects, with
@@ -17,8 +21,8 @@ license, the other validated tools, working rules) and a region generated
 from the package's own documentation at each release (the documented
 version, a quick reference, the API index and the reference pages under
 `skills/empyrean/references/`). The plugin runs nothing, installs nothing
-and sends nothing on its own. The `evals/` folder is the suite for
-`claude plugin eval` and is not used when the plugin is installed.
+and sends nothing on its own. Its eval suite lives beside it, in
+`plugins/empyrean-evals/` of the repository, and is not part of the plugin.
 
 The package the skill documents is installed by the agent from PyPI
 (`pip install empyrean`) when a task calls for it. The Python, Rust, C and
@@ -56,4 +60,4 @@ the package version.
 - Using empyrean with coding agents: <https://docs.empyrean-dynamics.com/agents.html>
 - Worked examples with reference values: <https://github.com/Empyrean-Dynamics/empyrean-scenarios>
 - Source and issues: <https://github.com/Empyrean-Dynamics/empyrean>
-- The eval suite for this skill: [`evals/`](evals/README.md)
+- The eval suite for this skill: <https://github.com/Empyrean-Dynamics/empyrean/tree/main/plugins/empyrean-evals>

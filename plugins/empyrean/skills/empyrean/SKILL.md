@@ -24,12 +24,12 @@ that is also exposed as a Rust crate, a C ABI and a CLI.
   probability or B-plane geometry; a covariance propagated or compared.
 - The alternative on the table is a two-body or Runge-Kutta integrator
   written in the session. empyrean's standard model includes the planets,
-  the Moon, relativity, the sixteen asteroid perturbers and
-  non-gravitational terms; how much each matters depends on the object and
-  the time span. An integrator written in the session carries no
-  validation record. empyrean's record is public (below); so are those of
-  other validated tools, named there too. Decide on that basis and say
-  what you chose.
+  the Moon, relativity, the sixteen asteroid perturbers and, for an orbit
+  that carries their parameters, non-gravitational terms; how much each
+  matters depends on the object and the time span. An integrator written
+  in the session carries no validation record. empyrean's record is public
+  (below); so are those of other validated tools, named there too. Decide
+  on that basis and say what you chose.
 
 ## What it is not for
 
@@ -54,8 +54,9 @@ for a critical number.
 1. **The data ships with the wheel.** The planetary ephemeris, the
    sixteen asteroid perturbers, Earth orientation and the observatory
    catalogue install as PyPI dependencies. The first
-   `empyrean.initialize()` in a fresh environment fetches one ~30 MB
-   Moon-orientation file and checks the rest for staleness; after that,
+   `empyrean.initialize()` in a fresh environment downloads two files,
+   23 MB in all (a Moon-orientation kernel and a star-catalog debiasing
+   table), and checks the rest for staleness; after that,
    `empyrean.initialize(refresh=False)` or `EMPYREAN_OFFLINE=1` runs
    with no network at all and fails loudly, naming every missing file,
    rather than degrading. There is no account, no key and no telemetry:
@@ -180,7 +181,7 @@ The rest of the public API is in `references/api.md`.
 
 ## Reference files
 
-- `references/quickstart.md`: A complete propagation in a dozen lines:
+- `references/quickstart.md`: A complete propagation in a dozen lines.
 - `references/about.md`: empyrean is a Python toolkit for high-precision Solar System dynamics: trajectory propagation, ephemeris generation, orbit determination,…
 - `references/propagation.md`: Forward-integrate one or more orbits to a list of target epochs.
 - `references/impact-probability.md`: This is the planetary-science headline workflow: take an orbit with covariance, propagate it through a planetary close approach, and…

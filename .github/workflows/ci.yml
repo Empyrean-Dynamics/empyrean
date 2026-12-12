@@ -523,6 +523,12 @@ jobs:
           done
           if grep -rh '<link rel="canonical"' . | grep -q -e '\.html"' -e 'pages\.dev'; then echo "::error::canonical URL ends in .html or names pages.dev"; fail=1; fi
           for f in sitemap.xml robots.txt _headers llms.txt llms-full.txt; do [ -s "$f" ] || { echo "::error::$f missing from the build"; fail=1; }; done
+          # The home page reads as the project's documentation, and a description names one page only.
+          grep -q '<title>empyrean [^<]* documentation: ' index.html || { echo "::error::the home page title does not lead with the site name"; fail=1; }
+          shared=$(grep -rho '<meta name="description" content="[^"]*"' . --include='*.html' | sort | uniq -d || true)
+          marked=$(grep -rho '<meta name="description" content="[^"]*"' . --include='*.html' | grep -E '`|\\|::|\*\*|\$[^$ ][^$]*\$|[,;:][.!?]"' || true)
+          if [ -n "$marked" ]; then echo "::error::markup in meta descriptions:"; echo "$marked" | head -10; fail=1; fi
+          if [ -n "$shared" ]; then echo "::error::meta descriptions shared by more than one page:"; echo "$shared" | head -10; fail=1; fi
           exit $fail
 
       - name: Agent docs tests

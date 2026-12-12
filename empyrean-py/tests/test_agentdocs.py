@@ -10,6 +10,7 @@ import shutil
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import empyrean
 import pytest
@@ -291,7 +292,140 @@ def test_home_page_describes_the_project_and_other_pages_keep_their_summary():
     assert home == agentdocs._sentence(description)
     assert home != summaries["index"] and "asteroids and comets" in home
     assert agentdocs.page_description("about", summaries, description) == summaries["about"]
-    assert agentdocs.page_description("no-such-page", summaries, description) == home
+    for name in summaries:
+        text = agentdocs.page_description(name, summaries, description)
+        assert text and not MARKUP.search(text), (name, text)
+    assert "`" in summaries["cookbook/sensitivity"]  # llms.txt keeps its Markdown
+    # A page with nothing of its own to say gets no description, not the project's.
+    assert agentdocs.page_description("_modules/empyrean/api", summaries, description) == ""
+    assert agentdocs.page_description("genindex", summaries, description, empyrean) == ""
+
+
+def test_api_pages_describe_their_object_in_plain_text():
+    summaries = agentdocs.page_summaries(DOCS)
+    description = agentdocs._meta(DOCS)[1]
+    seen = set()
+    for name in ("empyrean.propagate", "empyrean.EphemerisConfig", "empyrean.DetermineResult"):
+        text = agentdocs.page_description("_generated/" + name, summaries, description, empyrean)
+        assert text == agentdocs.api_description(empyrean, name)
+        assert text.startswith(name + ": ") and len(text) > len(name) + 12
+        assert "`" not in text and ":func:" not in text and ":class:" not in text
+        seen.add(text)
+    assert len(seen) == 3 and agentdocs._sentence(description) not in seen
+    assert agentdocs.api_description(empyrean, "empyrean.no_such_name") == ""
+    assert agentdocs.api_description(empyrean, "other.propagate") == ""
+
+
+MARKUP = re.compile(r":[A-Za-z][\w-]*:|\*|\\|::|`|\$|[,;:][.!?]$")
+
+
+def test_every_api_page_description_is_plain_text_about_its_own_object():
+    api_md = (DOCS / "api.md").read_text(encoding="utf-8")
+    names = sorted(set(agentdocs._API_NAME_RE.findall(api_md)))
+    assert len(names) > 100
+    described = {}
+    for name in names:
+        text = agentdocs.api_description(empyrean, name)
+        assert not MARKUP.search(text), (name, text)
+        assert "->" not in text and "PEP 604" not in text, (name, text)
+        if text:
+            described.setdefault(text, []).append(name)
+    assert all(len(v) == 1 for v in described.values()), described
+    # Constants and type aliases report their type's docstring: no description.
+    for name in ("empyrean.SENSITIVITY_ROW_RA", "empyrean.STAGE_PRIOR", "empyrean.SteeringLaw"):
+        assert name in names and agentdocs.api_description(empyrean, name) == "", name
+
+
+def test_plain_text_drops_math_emphasis_roles_and_rust_paths():
+    plain = agentdocs._plain_text
+    assert plain("Thrust along the velocity: :math:`\\hat{d} = \\hat{v}`.") == (
+        "Thrust along the velocity."
+    )
+    assert plain("One row per **input** object, *always*.") == "One row per input object, always."
+    assert plain("Fit-quality verdict: mirrors scott::od::Report.") == "Fit-quality verdict."
+    assert plain("Config for :func:`empyrean.propagate` and ``x``.") == (
+        "Config for empyrean.propagate and x."
+    )
+    assert plain("Area $A$ of the plate") == "Area of the plate."
+    assert plain("Cost is $5 and $6 each.") == "Cost is $5 and $6 each."
+    assert plain("Hello (see crate::a::B).") == "Hello (see B)."
+    assert plain("See :ref:`the guide <guide>` and :func:`~empyrean.od.determine`.") == (
+        "See the guide and determine."
+    )
+
+
+def test_a_wrapped_line_that_opens_with_a_role_stays_in_the_sentence():
+    text = "Thrust arcs plus optional\n:math:`\\Delta v` targeting corrections.\n"
+    assert agentdocs.first_sentence(text).endswith("targeting corrections.")
+    assert agentdocs.first_sentence("Intro.\n\n:param x: the x.\n") == "Intro."
+    assert agentdocs.api_description(empyrean, "empyrean.ThrustParams").endswith(
+        "optional targeting corrections."
+    )
+
+
+def test_a_summary_that_introduces_code_ends_as_a_sentence():
+    assert agentdocs.first_sentence("Run this:\n\n```python\nx = 1\n```\n") == "Run this."
+    summaries = agentdocs.page_summaries(DOCS)
+    assert not [k for k, v in summaries.items() if v.endswith(":")]
+
+
+def _metatags(pagename, title, docstitle="empyrean 1.2.3"):
+    """Run the html-page-context hook for one page and return the tags it adds."""
+    app = SimpleNamespace(
+        builder=SimpleNamespace(name="html"),
+        srcdir=str(DOCS),
+        env=SimpleNamespace(),
+        config=SimpleNamespace(agentdocs_base_url=BASE),
+    )
+    context = {"title": title, "docstitle": docstitle}
+    agentdocs._on_page_context(app, pagename, "page.html", context, None)
+    return context.get("metatags", "")
+
+
+def test_page_hook_writes_the_tags_each_kind_of_page_should_carry():
+    description = agentdocs._sentence(agentdocs._meta(DOCS)[1])
+    summaries = agentdocs.page_summaries(DOCS)
+
+    home = _metatags("index", "Quickstart")
+    assert 'property="og:title" content="empyrean 1.2.3 documentation: Quickstart"' in home
+    assert '<meta name="description" content="' + description + '" />' in home
+    assert '<link rel="canonical" href="' + BASE + '/" />' in home
+
+    about = _metatags("about", "About <em>empyrean</em> &amp; more")
+    assert 'property="og:title" content="About empyrean &amp; more"' in about
+    assert "&amp;amp;" not in about and description not in about
+    assert summaries["about"].split(":")[0] in about
+
+    api = _metatags("_generated/empyrean.propagate", "empyrean.propagate")
+    assert '<meta name="description" content="empyrean.propagate: ' in api
+
+    source = _metatags("_modules/empyrean/api", "empyrean.api")
+    assert 'rel="canonical"' in source and 'name="description"' not in source
+
+    index_page = _metatags("genindex", "")
+    assert 'rel="canonical"' in index_page and "og:title" not in index_page
+
+    # The summaries are cached on the application, never on the pickled environment.
+    app = SimpleNamespace(
+        builder=SimpleNamespace(name="html"),
+        srcdir=str(DOCS),
+        env=SimpleNamespace(),
+        config=SimpleNamespace(agentdocs_base_url=BASE),
+    )
+    agentdocs._on_page_context(app, "about", "page.html", {"title": "About"}, None)
+    assert app._agentdocs_summaries == summaries and vars(app.env) == {}
+
+    # With no site name the template writes the bare title, and so does the hook.
+    assert 'property="og:title" content="Quickstart"' in _metatags("index", "Quickstart", "")
+    assert _metatags("search", "Search") == '\n<meta name="robots" content="noindex" />'
+    assert _metatags("404", "Page not found") == ""
+
+
+def test_meta_tags_leave_out_an_empty_title_or_description():
+    tags = agentdocs.meta_tags(BASE + "/genindex", "", "")
+    assert '<link rel="canonical" href="' + BASE + '/genindex" />' in tags
+    assert "description" not in tags and "og:title" not in tags
+    assert 'property="og:url"' in tags
 
 
 def test_home_page_title_leads_with_the_site_name():

@@ -58,17 +58,22 @@ wheel itself; it isn't on PyPI separately.
 
 ## Lazy-fetched extras
 
-A handful of smaller kernels not packaged on PyPI are downloaded on
-demand and cached under the same XDG data dir:
+A few files not packaged on PyPI are downloaded on demand and cached
+under the same XDG data dir. A fresh install downloads the first two on
+its first {func}`empyrean.initialize`: 23 MB over the network, 50 MB on
+disk.
 
-| File                              | When fetched                                          | Source                                                    |
-|-----------------------------------|-------------------------------------------------------|-----------------------------------------------------------|
-| `moon_pa_de440_*.bpc`             | First {func}`empyrean.initialize` (~30 MB)            | `https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/` |
-| Spacecraft SPK (JWST, Gaia, HST)  | Only when an observation cites that observatory code  | `https://naif.jpl.nasa.gov/pub/naif/…`                    |
+| File                             | When fetched                                                      | Source                                                    |
+|----------------------------------|-------------------------------------------------------------------|-----------------------------------------------------------|
+| `moon_pa_de440_*.bpc`            | First {func}`empyrean.initialize` (13 MB)                         | `https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/` |
+| `bias.dat`                       | First {func}`empyrean.initialize` (10 MB archive, 37 MB unpacked) | `https://ssd.jpl.nasa.gov/ftp/ssd/debias/`                |
+| Spacecraft SPK (JWST, Gaia, HST) | Only when an observation cites that observatory code              | `https://naif.jpl.nasa.gov/pub/naif/…`                    |
 
 The Moon-orientation file is named for its release date; whichever dated
 release is present is resolved by the loader's glob, so a mirror does not
 have to match one exact filename.
+`bias.dat` is the star-catalog debiasing table that orbit determination
+applies to astrometry reduced against pre-Gaia catalogs.
 
 ## Offline and air-gapped operation
 

@@ -24,7 +24,15 @@ request now builds the docs site and runs the agent-docs tests. The skill and th
 Context7 rules no longer say which force terms matter "beyond a few days",
 a claim no measurement backed; they state what the standard model includes. The `npx skills add` line in
 the README and the agents page installs from the `release` branch, so the
-installed skill documents the released version.
+installed skill documents the released version. The data-setup page, the skill
+and the Context7 rules said the first `empyrean.initialize()` downloads one
+file of about 30 MB; it downloads two (a 13 MB Moon-orientation kernel and a
+10 MB archive that unpacks to the 37 MB debiasing table), and they now say so. The
+PyPI README gave the two sizes in MiB under an MB heading and now agrees.
+Generated API pages carry a description of their own object (its name and
+the first sentence of its docstring, as plain text) instead of repeating the
+project's on every page; source listings, the general index, constants and
+type aliases carry none.
 
 ## [0.11.0] - 2026-12-02
 

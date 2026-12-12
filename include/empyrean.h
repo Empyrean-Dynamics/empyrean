@@ -1125,7 +1125,7 @@ typedef struct Session Session;
  * take nothing away from any existing layout; they ship under this
  * cycle's number, 1100.
  */
-#define EMPYREAN_ABI_VERSION 1100
+#define EMPYREAN_ABI_VERSION 1200
 
 /**
  * Auto: selects the central body (heliocentric vs Earth-centric)

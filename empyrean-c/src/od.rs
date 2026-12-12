@@ -960,7 +960,7 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// and [`EmpyreanErrorLocation`](crate::EmpyreanErrorLocation) — which
 /// take nothing away from any existing layout; they ship under this
 /// cycle's number, 1100.
-pub const EMPYREAN_ABI_VERSION: u32 = 1100;
+pub const EMPYREAN_ABI_VERSION: u32 = 1200;
 
 /// The constant above is the crate's own version, encoded — and this
 /// assertion is what keeps it that way. Under the retired counter the

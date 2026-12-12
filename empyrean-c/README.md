@@ -25,8 +25,9 @@ The C ABI carries the distribution's own version:
 `empyrean_abi_version()`, and it advances with every release whether or
 not any boundary type changed. **The scheme begins with 0.10.0**, which
 reports `1000`. Every release before it reported the retired independent
-counter instead; its last published value is 2, shipped by v0.9.0. This
-tree ships the 0.11.0 ABI, reporting `1100`.
+counter instead; its last published value is 2, shipped by v0.9.0. The
+0.11.0 release reports `1100`; this tree, in the 0.12.0 cycle, reports
+`1200`.
 
 **Only the base version is encoded** — the pre-release suffix is not, so
 `0.11.0-rc.1` and `0.11.0` both report `1100`. The number separates one

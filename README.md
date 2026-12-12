@@ -57,7 +57,8 @@ bodies like asteroids and comets, with plans to extend to cislunar space.
 | C      | download `libempyrean-<target>.tar.gz` from [Releases](https://github.com/Empyrean-Dynamics/empyrean/releases), ships the shared library, `empyrean.h`, and LICENSE |
 | Coding agents | `claude plugin marketplace add Empyrean-Dynamics/empyrean` then `claude plugin install empyrean@empyrean-dynamics` (Claude Code), or `npx skills add https://github.com/Empyrean-Dynamics/empyrean/tree/release/plugins/empyrean/skills/empyrean` (Codex, Cursor, Copilot, Gemini CLI), the skill that tells an agent when and how to use empyrean; see [Using empyrean with coding agents](https://docs.empyrean-dynamics.com/agents.html) |
 
-Current release: **0.11.0**, see the [CHANGELOG](CHANGELOG.md).
+Current release: **0.11.0**, see the [CHANGELOG](CHANGELOG.md). In
+development: **0.12.0rc0**, the 0.12.0 cycle.
 
 ## Documentation and verification
 

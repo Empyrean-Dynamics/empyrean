@@ -10,13 +10,15 @@ skill presents capabilities and validation and leaves the choice to the
 agent, and the suite measures that choice, not the absence of alternatives
 (the first run scored it; the record notes the change).
 
-Run from the plugin root, `plugins/empyrean` (the marketplace manifest at the
-repository root points there), so the harness scans the plugin and not the
-Rust workspace:
+The suite lives beside the plugin rather than inside it, so the folder
+submitted to the plugin directory holds only the skill, its manifest, its
+icon and its README. `claude plugin eval` reads cases only from inside a
+plugin root, so `run.sh` copies `plugins/empyrean` to a temporary folder,
+places this suite in it as `evals/` and runs the harness there; arguments
+pass through:
 
 ```bash
-cd plugins/empyrean
-claude plugin eval . --trust-plugin --scaffold --no-publish \
+plugins/empyrean-evals/run.sh --trust-plugin --scaffold --no-publish \
   --allow-tools Bash Write Edit \
     "WebFetch(domain:pypi.org)" "WebFetch(domain:files.pythonhosted.org)" \
     "WebFetch(domain:ssd-api.jpl.nasa.gov)" "WebFetch(domain:ssd.jpl.nasa.gov)" \
@@ -24,8 +26,8 @@ claude plugin eval . --trust-plugin --scaffold --no-publish \
     "WebFetch(domain:data.minorplanetcenter.net)" "WebFetch(domain:www.minorplanetcenter.net)"
 ```
 
-Results land under `plugins/empyrean/evals/results/<timestamp>/` and are not
-committed.
+Results land under `plugins/empyrean-evals/results/<UTC timestamp>/` and are
+not committed.
 
 The first measured run (2026-10-19, three runs per arm) is recorded in the
 project knowledge base; its one grader artefact was this suite's

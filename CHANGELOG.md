@@ -34,6 +34,15 @@ the first sentence of its docstring, as plain text) instead of repeating the
 project's on every page; source listings, the general index, constants and
 type aliases carry none.
 
+The coding-agent plugin is ready for the plugin directory, which reads the
+`plugins/empyrean` folder on the `release` branch and refuses scripts and data
+files from most publishers. The plugin's eval suite moves out of the folder
+to `plugins/empyrean-evals/`, with a `run.sh` that assembles the plugin and
+the suite in a temporary folder for `claude plugin eval`. The plugin gains
+its listing icon (`.claude-plugin/icon.png`, the Empyrean Dynamics orbit
+mark) and a one-step install line in its README, and a test holds the folder
+to the directory's file rules.
+
 ## [0.11.0] - 2026-12-02
 
 The 0.11.0 final. Identical in content to 0.11.0-rc.1, with no code change

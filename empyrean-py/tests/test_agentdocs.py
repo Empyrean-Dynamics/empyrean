@@ -5,8 +5,10 @@ extension module directly from ``empyrean-py/docs/_ext`` rather than through
 Sphinx, and they double as the docs-vs-package drift guard (``api_index``).
 """
 
+import json
 import re
 import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -491,3 +493,76 @@ def test_no_em_dash_in_page_titles():
     for page in sorted(built.rglob("*.html")) if built.exists() else []:
         for title in re.findall(r"<title>(.*?)</title>", page.read_text("utf-8"), re.DOTALL):
             assert EM_DASH not in title and "&#8212;" not in title, str(page)
+
+
+# ── (h) the plugin folder against the plugin directory's rules ───────────
+
+PLUGIN_DIR = REPO / "plugins" / "empyrean"
+# What the plugin directory accepts from a publisher that is not a verified
+# organization: Markdown, text, JSON, YAML and images, a license and a
+# .gitignore; nothing that starts with "#!"; text in UTF-8 without NUL bytes,
+# at most 500 KiB together. The eval suite, which holds a script and a data
+# file, lives beside the plugin in plugins/empyrean-evals for this reason.
+DIRECTORY_TEXT = {".md", ".txt", ".json", ".yaml", ".yml"}
+DIRECTORY_IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
+DIRECTORY_NAMES = {"LICENSE", ".gitignore"}
+
+
+def _committed_plugin_files():
+    """Return the plugin folder's files as git tracks them: what the directory reads."""
+    listing = subprocess.run(
+        ["git", "ls-files", "-s", "--", "plugins/empyrean"],
+        cwd=REPO,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    files = []
+    for line in listing.splitlines():
+        meta, path = line.split("\t", 1)
+        files.append((meta.split()[0], REPO / path))
+    assert files, "git lists no files under plugins/empyrean"
+    return files
+
+
+def _png_size(data):
+    """Return ``(width, height)`` from a PNG's IHDR chunk."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR", "not a PNG"
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def test_plugin_folder_holds_only_what_the_plugin_directory_accepts():
+    text_bytes = 0
+    for mode, path in _committed_plugin_files():
+        rel = path.relative_to(PLUGIN_DIR).as_posix()
+        assert mode != "120000", "symbolic link: " + rel
+        suffix = path.suffix.lower()
+        if suffix in DIRECTORY_IMAGES:
+            continue
+        assert suffix in DIRECTORY_TEXT or path.name in DIRECTORY_NAMES, "file type: " + rel
+        data = path.read_bytes()
+        assert not data.startswith(b"#!"), "starts with #!: " + rel
+        assert b"\x00" not in data, "NUL byte: " + rel
+        data.decode("utf-8")
+        text_bytes += len(data)
+    assert text_bytes <= 500 * 1024, text_bytes
+
+
+def test_plugin_icon_is_a_square_png_the_directory_accepts():
+    manifest = json.loads((PLUGIN_DIR / ".claude-plugin" / "plugin.json").read_text("utf-8"))
+    icon = (PLUGIN_DIR / manifest["icon"]).resolve()
+    assert icon.is_file() and PLUGIN_DIR.resolve() in icon.parents
+    data = icon.read_bytes()
+    width, height = _png_size(data)
+    assert width == height and 512 <= width <= 2048, (width, height)
+    assert len(data) < 2 * 1024 * 1024
+
+
+def test_eval_suite_runner_assembles_the_plugin_with_the_suite():
+    suite = REPO / "plugins" / "empyrean-evals"
+    runner = (suite / "run.sh").read_text("utf-8")
+    assert 'plugin="$(cd "$suite/../empyrean" && pwd)"' in runner
+    assert 'mkdir "$work/empyrean/evals"' in runner
+    assert 'claude plugin eval "$work/empyrean"' in runner
+    cases = sorted(p.parent.name for p in suite.glob("*/prompt.md"))
+    assert len(cases) == 10 and not (PLUGIN_DIR / "evals").exists(), cases

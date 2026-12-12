@@ -566,3 +566,13 @@ def test_eval_suite_runner_assembles_the_plugin_with_the_suite():
     assert 'claude plugin eval "$work/empyrean"' in runner
     cases = sorted(p.parent.name for p in suite.glob("*/prompt.md"))
     assert len(cases) == 10 and not (PLUGIN_DIR / "evals").exists(), cases
+
+
+def test_context7_rules_fit_its_documented_limits():
+    """Context7 takes at most 50 rules of at most 255 characters each, and drops
+    a longer rule without a word: on 2026-12-12 it served the five rules of 209
+    characters or fewer and none of the three of 325 or more."""
+    rules = json.loads((REPO / "context7.json").read_text("utf-8"))["rules"]
+    assert 0 < len(rules) <= 50
+    too_long = [(len(rule), rule[:60]) for rule in rules if len(rule) > 255]
+    assert not too_long, too_long

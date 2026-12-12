@@ -41,7 +41,12 @@ to `plugins/empyrean-evals/`, with a `run.sh` that assembles the plugin and
 the suite in a temporary folder for `claude plugin eval`. The plugin gains
 its listing icon (`.claude-plugin/icon.png`, the Empyrean Dynamics orbit
 mark) and a one-step install line in its README, and a test holds the folder
-to the directory's file rules.
+to the directory's file rules. Context7 drops any rule longer than 255
+characters, and it had dropped the three longest in `context7.json`: the
+validation-record rule, the first-call download rule and the rule to check
+an impact probability against JPL Horizons. The rules are now split into
+shorter ones with the same content, and a test holds them to Context7's
+limits.
 
 ## [0.11.0] - 2026-12-02
 

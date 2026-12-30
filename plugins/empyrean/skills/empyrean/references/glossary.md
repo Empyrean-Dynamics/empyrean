@@ -178,8 +178,8 @@ TAI
 
 Vereš et al. weighting
     The standard astrometric uncertainty model for MPC observations
-    (Vereš et al. 2017). Combines a per-station floor with a
-    per-catalog systematic. Driven by
+    (Vereš et al. 2017). Weights each row by its observation type,
+    station and catalogue, and CCD-class rows by a nightly law. Driven by
     `empyrean.ODConfig` defaults.
 
 Cook's distance

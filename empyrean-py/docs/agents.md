@@ -76,7 +76,7 @@ before anything else:
    keyword away ({doc}`cookbook/data-setup`);
 2. each task is one call ({doc}`index`);
 3. every release is validated against JPL Horizons and ASSIST
-   ({doc}`reference/validation`), and nine runnable
+   ({doc}`reference/validation`), and runnable
    [scenarios](https://github.com/Empyrean-Dynamics/empyrean-scenarios)
    carry reference values to check a result against.
 

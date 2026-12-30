@@ -53,33 +53,39 @@ bodies like asteroids and comets, with plans to extend to cislunar space.
 |---|---|
 | Python | `pip install empyrean` |
 | Rust   | `cargo add empyrean` |
-| CLI    | `cargo install empyrean-cli` (or grab a binary from [Releases](https://github.com/Empyrean-Dynamics/empyrean/releases)) |
+| CLI    | `cargo install empyrean-cli` (or download `empyrean-<target>.tar.gz` and `libempyrean-<target>.tar.gz` from [Releases](https://github.com/Empyrean-Dynamics/empyrean/releases) and put the library beside the binary or point `EMPYREAN_LIB` at it) |
 | C      | download `libempyrean-<target>.tar.gz` from [Releases](https://github.com/Empyrean-Dynamics/empyrean/releases), ships the shared library, `empyrean.h`, and LICENSE |
 | Coding agents | `claude plugin marketplace add Empyrean-Dynamics/empyrean` then `claude plugin install empyrean@empyrean-dynamics` (Claude Code), or `npx skills add https://github.com/Empyrean-Dynamics/empyrean/tree/release/plugins/empyrean/skills/empyrean` (Codex, Cursor, Copilot, Gemini CLI), the skill that tells an agent when and how to use empyrean; see [Using empyrean with coding agents](https://docs.empyrean-dynamics.com/agents.html) |
 
 Current release: **0.11.0**, see the [CHANGELOG](CHANGELOG.md). In
-development: **0.12.0rc0**, the 0.12.0 cycle.
+development: **0.12.0**, the 0.12.0 cycle.
+
+The commands above install the latest final release. A release candidate (a
+version that ends in `-rc.N`) is installed by asking for it: `pip install --pre
+empyrean`, `cargo add empyrean@<version>`, `cargo install empyrean-cli --version
+<version>`.
 
 ## Documentation and verification
 
 - Documentation: <https://docs.empyrean-dynamics.com> (plain text for coding agents: <https://docs.empyrean-dynamics.com/llms.txt>)
-- Validation report: <https://validation.empyrean-dynamics.com/latest/validation_report.html>, every release compared across its Python, Rust, C and CLI channels and against JPL Horizons and ASSIST
-- Scenarios: <https://github.com/Empyrean-Dynamics/empyrean-scenarios>, nine runnable walkthroughs (Python, Rust, notebooks) with reference-value tables
+- Validation report: <https://validation.empyrean-dynamics.com/latest/validation_report.html>, every release compared across its Python, Rust, C and CLI channels and against JPL Horizons, ASSIST, find_orb and GRSS
+- Scenarios: <https://github.com/Empyrean-Dynamics/empyrean-scenarios>, runnable walkthroughs (Python, Rust, notebooks) with reference-value tables
 
 Prebuilt binaries, the engine cdylib, the CLI, and the Python wheels,
 target four platforms: macOS arm64 (`macos-aarch64`), macOS x86_64
 (`macos-x86_64`), Linux x86_64 (`linux-x86_64`), and Linux aarch64
 (`linux-aarch64`). Python wheels are published as a single abi3
 stable-ABI wheel per architecture that installs on CPython 3.10 and
-every newer version (3.10–3.13), with no source distribution. `cargo add
+every newer version (3.10-3.13), with no source distribution. `cargo add
 empyrean` / `cargo install empyrean-cli` download the prebuilt engine
 for those targets and stop with an error elsewhere.
 
 All channels pull from the same published cdylib. Run `empyrean version`
 (CLI), `empyrean::version_string()` (Rust), or `empyrean.version_string()`
-(Python) to confirm the build provenance, every cdylib carries the
-`<tag>+<sha>` strings of the `villeneuve` / `scott` / `nolan` commits
-it was built against. For per-run reproducibility, a built system
+(Python) to confirm the build provenance; the output
+names the version of each engine component the build contains (villeneuve,
+scott, nolan and the engine core), with a commit suffix where the build is
+not at a tag. For per-run reproducibility, a built system
 handle's `describe()` additionally reports the force-model menu and the
 SHA-256 identity of every kernel that run loaded.
 
@@ -92,18 +98,41 @@ wherever you make it; what differs is reach.
 |---|:--:|:--:|:--:|:--:|
 | Propagation, ephemeris generation, orbit determination | ● | ● | ● | ● |
 | Multi-object `determine` keyed by ADES designation | ● | ● | ● | ● |
-| Iterative `Session` refit, mask / refine / diff | ● | ● | ● | ○ |
-| Impact probability + B-plane geometry | ● | ● | ● | ○ |
+| Refit an orbit with new observations (`refine`) | ● | ● | ● | ● |
+| Iterative `Session` refit, mask / unmask / diff history | ● | ● | ● | ○ |
+| Impact probability + B-plane geometry | ● | ● | ● | ● |
 | Reusable built-system handle, propagate / ephemeris / OD, `describe()` provenance | ● | ● | ● | ○ |
 | Solver stopping verdict on every fit | ● | ● | ● | ○ |
 | Gaussian-mixture read-back at close approach | ● | ● | ● | ○ |
 | Query APIs, SBDB / Horizons / MPC astrometry + radar | ● | ● | ● | ○ |
 | SBDB orbit input by id + Horizons state vectors | ● | ● | ● | ● |
 | Strict-offline context construction | ● | ● | ● | ● |
-| Ephemeris overlap policy, SB441-N16 self-perturbers | ● | ● | ● | ○ |
-| Observation planning, optical + radar candidates | ● | ● | ● | ○ |
-| Observability survey, night product (twilight, windows, Moon-aware anchors) | ● | ● | ● | ○ |
-| `empyrean show` output browser | ○ | ○ | ○ | ● |
+| Leave a perturber out of the force model (`excluded_perturbers`, `--exclude-perturber`) | ● | ● | ● | ● |
+| Ephemeris overlap policy for SB441-N16 self-perturbers | ● | ● | ● | ○ |
+| Observation planning, optical + radar candidates | ● | ● | ● | ● |
+| Observability survey, night product (twilight, windows, Moon-aware anchors) | ● | ● | ● | ● |
+| Coordinate and orbit transforms, body and observer states | ● | ● | ● | ○ |
+| Continuous-thrust arcs (`--thrust-arcs`) | ● | ● | ● | ● |
+| Daemon that loads the context once (`serve`, `stop`, `init --serve`) | ○ | ○ | ○ | ● |
+| `empyrean show` output browser, `empyrean cache` | ○ | ○ | ○ | ● |
+
+### Main operations by channel
+
+| Operation | Python | Rust | C | CLI |
+|---|---|---|---|---|
+| Propagate | `propagate` | `Context::propagate` | `empyrean_propagate` | `propagate` |
+| Ephemeris | `generate_ephemeris` | `Context::generate_ephemeris` | `empyrean_generate_ephemeris` | `ephemeris` |
+| Fit, refit, residuals only | `determine`, `refine`, `evaluate` | `Context::determine`, `refine`, `evaluate` | `empyrean_determine`, `empyrean_refine`, `empyrean_evaluate` | `determine`, `refine` |
+| Stateful refit | `Session` | `Session` | `empyrean_session_*` | none |
+| Impact probability, B-plane | `compute_impact_probabilities`, `compute_b_planes` | same names on `Context` | `empyrean_compute_impact_probabilities`, `empyrean_compute_b_planes` | `impacts`, `b-planes` |
+| Observability, planning | `compute_visibility`, `evaluate_plan` | same names on `Context` | `empyrean_compute_visibility`, `empyrean_evaluate_plan` | `visibility`, `plan` |
+| Transforms | `transform_orbits`, `transform_coordinates` | same names on `Context` | `empyrean_transform_orbits`, `empyrean_transform_coordinates` | none |
+| Body and observer states | `get_states`, `get_observer_states` | `Context::get_states`, `get_observers` | `empyrean_get_states`, `empyrean_get_observers` | none |
+| Reusable system handle | `build_system`, `od_system` | `Context::built_system`, `BuiltSystem::new_for_od` | `empyrean_builtsystem_*` | none (the daemon holds the context) |
+| Queries | `query_sbdb`, `query_horizons`, `query_horizons_vectors`, `query_observations`, `query_radar` | same names in the crate root | `empyrean_query_*` | `query horizons-vectors`, `--object-id` |
+| Uncertainty method | `uncertainty_method=` | `PropagationConfig::uncertainty_method` | `EmpyreanUncertaintyMethod` | `--uncertainty-method` (`first-order`, `second-order`, `sigma-point`, `monte-carlo`, `gaussian-mixture`, `auto`) |
+| Thrust arcs | `thrust_arcs=` | `ThrustParams` | `EmpyreanThrustArc` | `--thrust-arcs FILE` |
+| Engine library location | bundled in the wheel | `EMPYREAN_LIB`, `EMPYREAN_LIB_DIR` | `EMPYREAN_LIB` (see the `empyrean-sys` README) | `EMPYREAN_LIB` when the library is not beside the binary |
 
 ## Quickstart
 
@@ -180,7 +209,7 @@ println!("{} states, {} events", result.states.len(), result.events.len());
 empyrean init
 
 # On an air-gapped machine, --no-refresh never touches the network: it
-# loads what --data-dir already holds and fails naming every absent file
+# loads what --data-dir already holds and fails naming the absent files
 # rather than downloading or quietly loading less. Accepted on every
 # command; here it turns init into a pure verifier. See "Data and
 # offline operation" below.
@@ -188,30 +217,36 @@ empyrean --no-refresh init
 
 # Propagate Apophis 10 years past its SBDB epoch (epoch ≈ 61269 → 64922 MJD TDB).
 # --scale names the scale of every MJD argument; SBDB epochs are TDB. File
-# outputs are always written in TDB with *_mjd_tdb columns. The format is
-# spelled out because an SBDB orbit carries a covariance, and in this release
-# `propagate` writes a covariance-bearing orbit only as JSON: Parquet and CSV
-# refuse it and the command exits 1 without writing its tables.
-empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --format json --out-dir ./out
+# outputs are always written in TDB (`t` beside `time_scale` on state and orbit
+# tables, *_mjd_tdb columns on events, ephemeris and residuals). The default
+# format is Parquet; --format json and --format csv are also available, and
+# each carries the propagated covariance of every row.
+empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --out-dir ./out
 
 # When only the states are wanted, --no-events switches event detection
 # off entirely. The detectors otherwise run on every accepted integrator
 # substep whether or not anything reads them, and skipping them is worth
-# about 1.5x. The propagated states are unchanged.
-empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --format json --out-dir ./out --no-events
+# about 1.5x on a 64-orbit covariance-free batch. The propagated states
+# are unchanged.
+empyrean propagate --object-id 99942 --epoch 64922.0 --scale tdb --out-dir ./out --no-events
 
 # Inspect the result: states, events and status tables, with the same
 # orbit_id / object_id keys you can join in pandas / Polars / DuckDB.
-ls out/    # events.json  states.json  status.json
+ls out/    # auto.json  events.parquet  row_refusals.json  states.parquet  status.json  warnings.json
 
 # Or page through them without leaving the terminal.
 empyrean show ./out
+
+# The same engine, command by command: init, propagate, ephemeris, determine,
+# refine, impacts, b-planes, visibility, plan, show, query, cache, serve, stop, version.
+# `empyrean <command> --help` lists the options of each.
 ```
 
 ### Ephemeris
 
 Predict Apophis's on-sky position (RA / Dec / range / light-time) at
-Mauna Kea (MPC observatory code 568) for the next three months.
+Mauna Kea (MPC observatory code 568) at the SBDB epoch and 30 and 60 days
+later.
 
 #### Python
 
@@ -229,7 +264,7 @@ times = empyrean.Epochs.from_mjd([t0, t0 + 30.0, t0 + 60.0], scale="tdb")
 observers = empyrean.get_observer_states(["568"], times)
 result = empyrean.generate_ephemeris(orbits, observers)
 
-# Ephemeris is a quivr table, RA, Dec (deg), range (AU), light-time (days),
+# Ephemeris is a quivr table, RA, Dec (deg), range (au), light-time (days),
 # orbit_id / object_id / obs_code keys for joining.
 print(result.ephemeris.to_dataframe())
 ```
@@ -259,7 +294,7 @@ let result = ctx.generate_ephemeris(
 
 for entry in &result.entries {
     println!(
-        "{} @ {:.3}: RA={:.5} Dec={:.5} ρ={:.4} AU",
+        "{} @ {:.3}: RA={:.5} Dec={:.5} ρ={:.4} au",
         entry.orbit_id, entry.epoch.mjd_tdb()?,
         entry.ra_deg, entry.dec_deg, entry.rho_au,
     );
@@ -271,13 +306,13 @@ for entry in &result.entries {
 
 ```sh
 empyrean ephemeris --object-id 99942 --observers 568 --epoch 64922.0 --scale tdb --out-dir ./out
-ls out/    # ephemeris.parquet
+ls out/    # ephemeris.parquet  status.json  warnings.json
 ```
 
 Each ephemeris row also carries its uncertainty: the 6×6 sky-plane
-covariance over (ρ, RA, Dec) and their rates (AU / degree units),
+covariance over (ρ, RA, Dec) and their rates (au / degree units),
 mapped from the orbit's state covariance, absent when the input orbit
-carries none, never zero-filled, plus the aberrated (light-time
+carries none, never zero-filled, plus, in Python, Rust and C, the aberrated (light-time
 corrected) barycentric ICRF Cartesian state at the photon-emission
 epoch, with its own 6×6 covariance. The sky covariance is the
 **marginal** over whatever force-model parameter uncertainty the orbit
@@ -299,8 +334,10 @@ result's warnings. Set the policy to `exclude_and_integrate` (or name
 the body in `excluded_perturbers`) and the overlapped perturber is
 dropped from the force model, your initial conditions and their
 covariance are integrated, and the overlap is reported. It lives on the
-propagation config, so Python, Rust, and C all reach it; the CLI
-exposes no flag for it.
+propagation config, so Python, Rust, and C all reach it. The CLI has no
+flag for the policy itself; `--exclude-perturber asteroid_<n>` on
+`propagate` and `ephemeris` drops the body from the force model, which is
+the `exclude_and_integrate` behaviour.
 
 ### Observability (the night product)
 
@@ -389,8 +426,11 @@ println!("{} site(s) surveyed", vis.observatory_visibility.len());
 The C ABI exposes the same survey as `empyrean_compute_visibility`, which
 fills an `EmpyreanVisibilityBatch`, one `EmpyreanVisibilityResult` per
 orbit, each carrying the per-night, window and anchor arrays, freed with
-`empyrean_visibility_result_free`. The CLI has no visibility subcommand;
-the night product is a Python, Rust, and C capability.
+`empyrean_visibility_result_free`. The CLI runs the same survey as
+`empyrean visibility`, which takes an orbits file (`--input`), a JSON file of
+sites (`--sites`), a window (`--start`, `--end`, `--scale`) and a grid step
+(`--step-minutes`), and writes the tables `compute_visibility` returns;
+`empyrean visibility --help` describes the sites file.
 
 ### Orbit determination (with `Session`)
 
@@ -398,8 +438,9 @@ Fit Apophis's orbit from its full MPC astrometric arc (with JPL's radar
 astrometry in Python), then iterate with `Session` to mask a noisy night and
 compare χ² / DOF before vs after. `determine` is multi-object at every
 layer: hand it an ADES set covering many designations and it returns one
-result per object, keyed by designation. The CLI exposes the one-shot
-pipeline; the `Session` workflow is Python, Rust, and C.
+result per object, keyed by designation. The CLI exposes
+`determine` and `refine`; the `Session` history (mask, unmask, diff) is
+Python, Rust, and C.
 
 #### Python
 
@@ -495,7 +536,8 @@ println!(
 # Apophis's optical arc as an ADES PSV file ships in this repository's
 # Python test fixtures; any ADES PSV (or MPC 80-column) file works.
 empyrean determine empyrean-py/tests/fixtures/99942_apophis_multiapp.psv --out-dir ./out
-ls out/    # fit_summary.csv  fit_summary.parquet  fitted_orbits.parquet  residuals.parquet
+ls out/    # fit_summary.csv  fit_summary.parquet  fitted_orbits.parquet  nuisance_covariance.csv
+           # nuisance_covariance.parquet  residuals.parquet  tt_minus_ut1_offsets.csv  tt_minus_ut1_offsets.parquet
 
 # stderr carries a per-object table, converged, iterations, RA / Dec RMS,
 # observations contributed and kept, and both acceptability verdicts,
@@ -518,7 +560,7 @@ a terminal without a parquet tool. Join them in pandas / Polars / DuckDB
 the same way you would the propagation / ephemeris outputs.
 
 Every table is written whole. The residual file carries the complete
-36-column per-observation surface, the `obs_id` / `object_id` join keys,
+54-column per-observation surface, the `obs_id` / `object_id` join keys,
 observatory code, catalog and epoch, the effective residual covariances,
 the entire typed rejection block (reason, criterion, threshold, effective
 threshold, information loss), the influence diagnostics, the
@@ -533,15 +575,18 @@ covariance kind, quality, rank, null axes, functional, and provenance.
 Parquet and JSON both carry the whole joint, the packed triangle at the
 solved width together with its layout tags, so a fitted orbit round-trips
 through either with exactly the covariance the fit computed. The parquet
-orbits schema is 73 columns (it additionally carries the sampling and
-mixture accounting); the JSON record carries the joint in its own `cov_*`
-fields (`cov_tri` plus the tags), the flat `covariance` field is gone, and
-a file written in the old shape is refused by name on read. CSV is the
-flat, human-readable projection: 66 columns carrying the 6×6 state block
-as an explicit lower triangle plus the covariance's scalar tags, so the
-state uncertainty reads at a terminal, while a joint carrying
-solved-parameter axes beyond the state is refused by name rather than
-written short, pointing at parquet or JSON, which round-trip it in full.
+orbits schema is 80 columns (it additionally carries the sampling and
+mixture accounting), the same 80 whichever uncertainty method produced the
+rows; a column the row has no value for is null. Each row also carries the
+joint's expansion index (`cov_nonlin_*`, `cov_expansion_*`), so a state read
+back from a file has the index it was written with. The JSON record carries
+the joint in its own `cov_*` fields (`cov_tri` plus the tags), and the model
+values parquet carries (the non-grav delay, the SRP slot, the photometric
+block). CSV is the flat, human-readable projection: 77 columns (the 73 of
+the state, covariance and model block and the five expansion-index columns,
+then `cov_tri` and the three `cov_layout_*` columns) carrying the 6×6 state
+block as an explicit lower triangle plus the covariance's scalar tags, so
+the state uncertainty reads at a terminal.
 
 Residual rows are typed by observable. Optical rows carry the RA / Dec
 and along / cross-track residuals with the track-frame pair's full
@@ -553,7 +598,7 @@ observation the fit cannot do without.
 
 No observation is ever dropped without saying why. Every row carries a
 typed `rejection_reason`, `accepted`, `chi_squared`, `sigma_clip`,
-`cooks_distance`, `adaptive`, `cmc2003`, `unsupported_observatory`,
+`adaptive`, `cmc2003`, `unsupported_observatory`,
 `outside_arc`, `non_finite_chi2`, `missing_jacobian`, and the rest,
 written as a name rather than an integer code, alongside the criterion
 value that was tested, the threshold it was tested against, and the
@@ -578,8 +623,8 @@ out of damping, exhausted its iteration budget, was delivered by the
 stable-stall acceptance, …), and `gn_step_qnorm` is the undamped
 Gauss-Newton step's quadratic form at the delivered iterate, the one
 step norm comparable to `convergence_tol`. A fit that converged and a
-fit the solver merely stopped producing steps for used to arrive
-through the same success path, indistinguishable; now they are not.
+fit the solver merely stopped producing steps for are told apart by
+`termination`.
 `accepted_steps`, `final_solve_iterations`, `mu_final` and the
 stall-delivery block travel alongside.
 
@@ -595,9 +640,13 @@ outward-expansion pipeline escalates across the dynamical discontinuities
 that break a long comet arc, delivering the full arc where it can and
 tagging what it could not reconcile `outside_arc` where it cannot, set
 `allow_arc_truncation` to false and that fallback becomes a loud failure
-instead of a partial fit. Observation weights default to the VFCC2017
-station floors (Vereš, Farnocchia, Chesley & Chamberlin 2017) with
-nightly de-weighting.
+instead of a partial fit. Observation weights default to the empyrean
+weighting: the VFCC2017 scheme (Vereš, Farnocchia, Chesley & Chamberlin
+2017) as the paper states it, with a stated-sigma rule for the James Webb
+Space Telescope ahead of it. Each optical row is weighted by its observation type, station and
+catalogue, and CCD-class rows by the paper's nightly law. Every row must
+state its observation type (ADES `mode`); a row that states none is
+refused by name.
 
 Beyond the six-element state, `determine` and `refine` solve a wider
 parameter set, the Marsden A1/A2/A3 non-gravitational coefficients,
@@ -703,6 +752,12 @@ A context can then be built with the network switched off. Strict
 offline resolves the tier's kernel set from the data directory alone and
 fails, **naming every absent file**, if any is missing, there is no
 try-the-network-and-tolerate path and no quiet degrade to a lower tier.
+The exception is the pair `eopc04.1962-now` and `finals2000A.all`, which
+only fits read: a directory with neither loads and propagates, and each fit of
+ground observations is then refused, naming both. A data directory made by
+0.11.0 has neither: run `empyrean init` once with the network on, or copy the
+two files in, before fitting offline. `empyrean init` says when they are absent.
+
 The absent names come back as a list rather than as prose:
 `Error::missing_data_files()` in Rust, a `missing_data_files` attribute
 on the `FileNotFoundError` Python raises, `empyrean_missing_data_files()`
@@ -721,7 +776,7 @@ the connectivity problem it is, not as a local disk to repair.
 `EMPYREAN_OFFLINE=1` in the environment is a floor, not a switch: it
 downgrades a requested refresh to off and announces it on stderr, and it
 can only ever remove network access, never restore it. It binds **data
-provisioning** on every channel that reads the environment, both Rust
+provisioning** on every channel, both Rust
 constructors (`Context::from_data_dir` and `Context::from_data_dir_with`),
 `initialize()` in Python, and the CLI's data-acquiring commands. The
 provisioning calls that have no offline form (`empyrean::download_data`,
@@ -734,47 +789,23 @@ assertion is never mistaken for more than it is. The catalog query
 helpers, `query_sbdb`, `query_horizons`, `query_horizons_vectors`,
 `query_observations`, `query_radar`, and the CLI's `query` command and
 `--object-id` inputs, call JPL and the MPC directly and are not gated
-by the variable. Neither is the C ABI, which reads no environment
-variable at all by design: a C caller states the policy in the
-`EmpyreanDataDirOptions` it passes.
+by the variable. The C ABI applies the variable
+through the engine's data manager, which reads `EMPYREAN_OFFLINE` and
+resolves a null data directory through `EMPYREAN_DATA_DIR`;
+`EmpyreanDataDirOptions.refresh` can switch the network off but not back
+on under the variable.
 
-### Registered kernel set (organisation members and CI)
+## Known issues
 
-Every kernel set the engine runs against is registered in the knowledge base and
-published to the private bucket `gs://empyrean-data`, where each file is stored
-once and a set is a manifest. CI syncs the pinned set with:
+The [CHANGELOG](CHANGELOG.md) lists every defect known in this release. The
+one a reader of this page is most likely to meet:
 
-```text
-gcloud storage cp gs://empyrean-data/tools/empyrean-data.py .
-python3 empyrean-data.py sync kernels-full-2026-10-13 "$EMPYREAN_DATA_DIR"
-export EMPYREAN_OFFLINE=1   # a floor: nothing downloads, missing files fail loudly
-```
-
-Files already present with the right hash are kept, so a refresh moves only what
-changed. The bucket is private; `empyrean init` and the B612 data packages remain
-the path for everyone else.
-
-## Known issues in 0.11.0
-
-The [CHANGELOG](CHANGELOG.md) lists every defect known in this release;
-most are fixed in 0.12.0. The ones a reader of this page is most likely to
-meet:
-
-- `empyrean propagate` cannot write an orbit that carries a covariance as
-  Parquet or CSV (it exits 1 without writing); `--format json` can. SBDB
-  orbits carry one.
-- A fit that combines optical and radar observations and solves for
-  parameters beyond the orbital state publishes the optical-only covariance,
-  which is far too wide; the orbit, residuals and fit statistics are correct.
-- Impact latitude and longitude are wrong.
-- One-way light time carries an error that moves near-Earth optical
-  ephemerides by up to about 2 mas.
-- Python `PropagationResult.states` is six wide for an orbit with solved
-  parameters, and `transform_orbits` returns positional ids in place of each
-  orbit's own.
-- `determine` with an initial orbit can stop with an internal error on some
-  observation sets when the seed is not in ICRF about the solar-system
-  barycentre; hand the seed in that frame and about that origin.
+- An orbit fit that combines optical and radar observations can stop without
+  declaring convergence although it has reached its solution, and whether it
+  does can turn on a change of tens of metres in one observatory's
+  coordinates. It was seen in the combined fit of Apophis with some
+  observatory tables and has not been re-measured with real radar astrometry,
+  which the tests here cannot read. Its optical-only fit is unaffected.
 
 ## Validation
 
@@ -789,9 +820,9 @@ at the sub-meter level on bounded timescales; orbit determination
 results are cross-checked against `find_orb` fits and JPL SBDB
 solutions, and radar delay / Doppler residuals against GRSS; ASSIST
 serves as an additional propagation reference on 35 of the 50 objects. The
-report for
-each release is linked from its [CHANGELOG](CHANGELOG.md) entry, which also
-tracks the per-release changes.
+report for a release is linked from its [CHANGELOG](CHANGELOG.md) entry once
+it is published; the latest report is the link under "Documentation and
+verification" above.
 
 ## Citing
 
@@ -841,4 +872,4 @@ grant. Use the published binary distribution (`pip install
 empyrean`, the C dylib, the CLI binary) and treat it as the unit of
 deployment.
 
-Copyright © 2024–2026 Joachim Moeyens. All rights reserved.
+Copyright © 2024-2026 Joachim Moeyens. All rights reserved.

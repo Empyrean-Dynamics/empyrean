@@ -18,6 +18,9 @@ between this page and a rendered trajectory.
 
 ## Apophis through 2029
 
+The first example below took about six minutes on a laptop (the 100,000-sample
+Monte Carlo run is most of it); lower `n_samples` to try it quickly.
+
 ```python
 import empyrean
 from empyrean import UncertaintyMethod, MonteCarlo
@@ -31,7 +34,7 @@ end_epoch = empyrean.Epochs.from_mjd([63000.0], scale="tdb")   # 2031-05, past t
 
 # One full propagation per method: the result tables tag every row
 # with which method produced it, so you can compare in one query.
-ips = empyrean.compute_impact_probabilities(
+result = empyrean.compute_impact_probabilities(
     orbits,
     end_epoch,
     methods=[
@@ -43,14 +46,23 @@ ips = empyrean.compute_impact_probabilities(
                                                     # gravitational influence, include it
                                                     # for accurate IP.
 )
+ips = result.probabilities        # the table; result.warnings is the typed
+                                  # warnings the runs raised (one row each,
+                                  # raised_by_method names the run)
 
-bps = empyrean.compute_b_planes(
+bp_result = empyrean.compute_b_planes(
     orbits,
     end_epoch,
     methods=[UncertaintyMethod.FIRST_ORDER, UncertaintyMethod.SECOND_ORDER],
     body_filter=["Earth"],
 )
+bps = bp_result.b_planes
 ```
+
+An orbit that declares no covariance still gets its nominal B-plane: its
+rows carry `uncertainty_status == "no_covariance_declared"` and every
+covariance, ellipse and probability column is null (never zero).
+`plane_refusal` names why a row's uncertainty is withheld.
 
 Both calls dispatch one full propagation per method internally; the
 cost scales linearly with `len(methods)`. For risk-list operations
@@ -80,8 +92,8 @@ print(f"non-linearity κ      {ap_2029.nonlinearity[0].as_py():.3f}")
 |-----------------------|----------------------------------------------------------------------------|
 | `miss_distance_km`    | Closest-approach geocentric distance at the nominal trajectory             |
 | `sigma_distance_km`   | 1σ uncertainty along the miss-distance direction (linearized)              |
-| `effective_radius_km` | The radius the impact test compares the B-plane miss against; equals `body_radius_km` in this release |
-| `ip_linear`           | Linear (Φ Σ Φᵀ-mapped) impact probability                                  |
+| `effective_radius_km` | The body's physical radius; the impact probability is computed against the focused radius that `BPlanes.effective_radius_km` reports |
+| `ip_linear`           | Linear (Φ Σ Φᵀ-mapped) impact probability; NaN on Monte Carlo rows         |
 | `ip_second_order`     | Park-Scheeres second-order Gaussian IP (populated when method ≥ Jet2)      |
 | `ip_mc`               | Monte-Carlo fraction `mc_n_impacts / mc_n_samples`                         |
 | `nonlinearity`        | Local nonlinearity diagnostic at the close-approach epoch; included for completeness, do not use for method selection |
@@ -124,26 +136,29 @@ $B \cdot T$ is the *along-track / timing* coordinate and carries the
 resonant-return / keyhole structure; $B \cdot R$ is the *cross-track*
 coordinate and sets the minimum-distance miss.
 
-Impact requires $|B| <$ `effective_radius_km`, the radius the impact test
-compares the miss against. The `BPlanes` row reports both `body_radius_km`
-and `effective_radius_km`, and `ImpactProbabilities` carries the same
-`effective_radius_km`. In this release `effective_radius_km` equals the
-body radius, so for the Apophis 2029 encounter both columns read Earth's
-radius, 6,378.1 km (the Moon's is 1,737.4 km).
+Impact requires $|B| <$ `BPlanes.effective_radius_km`, the focused radius
+$R_\mathrm{eff}^2 = R^2 (1 + v_\mathrm{esc}^2 / v_\infty^2)$ on the
+asymptotic plane (the physical radius on a periapsis plane). The impact
+probabilities are computed against that focused radius. The `BPlanes` row
+reports both `body_radius_km` (the physical radius, 6,378.1 km for Earth)
+and `effective_radius_km`. The `effective_radius_km` of an
+`ImpactProbabilities` row (and of a `propagate` possible-impact event) is
+the physical radius, not the focused one.
 
 ## Method comparison in one query
 
 ```python
-# Side-by-side IP per method on the Apophis 2029 row.
+# Side-by-side IP per method and body: each method has its own column.
 ap = ips.select("object_id", apophis)
-for row_method, row_linear, row_so, row_mc in zip(
-    ap.method.to_pylist(),
-    ap.ip_linear.to_pylist(),
-    ap.ip_second_order.to_pylist(),
-    ap.ip_mc.to_pylist(),
-):
-    populated = row_so or row_mc or row_linear
-    print(f"{row_method:14s}  IP = {populated:.3e}")
+own_column = {
+    "first_order": "ip_linear",
+    "second_order": "ip_second_order",
+    "monte_carlo": "ip_mc",
+}
+for method, column in own_column.items():
+    rows = ap.select("method", method)
+    for body, ip in zip(rows.body.to_pylist(), getattr(rows, column).to_pylist()):
+        print(f"{method:14s}  {body:6s}  IP = {ip:.3e}")
 ```
 
 For a screened-in object, the typical sanity-check pattern is:
@@ -159,7 +174,8 @@ For a screened-in object, the typical sanity-check pattern is:
 
 The `MonteCarlo(n_samples=...)` method handles VA sampling
 internally: it draws from the input covariance, propagates each sample,
-counts impacts:
+counts impacts. A million samples is a long run: this block took about an
+hour and ten minutes on the same laptop, so lower `n_samples` to try it:
 
 ```python
 mc = empyrean.compute_impact_probabilities(
@@ -167,7 +183,7 @@ mc = empyrean.compute_impact_probabilities(
     end_epoch,
     methods=[MonteCarlo(n_samples=1_000_000, seed=42)],
     body_filter=["Earth"],
-)
+).probabilities
 
 ap_mc = mc.select("object_id", apophis)
 print(f"sampled {ap_mc.mc_n_samples[0].as_py():,d} virtual asteroids")

@@ -296,6 +296,30 @@ blocks alongside the 6×6 state block.
    empyrean.CovarianceTrust
    empyrean.TrustGateEvent
    empyrean.StationBiases
+   empyrean.ExpansionIndex
+   empyrean.NonGravSignificance
+   empyrean.NonGravSignificanceTest
+   empyrean.GeodesicDeclines
+   empyrean.GeodesicDecline
+   empyrean.RejectionScheduleRun
+   empyrean.PriorOutcome
+   empyrean.NonGravModelSource
+   empyrean.NonGravModelComparison
+   empyrean.NonGravModelFamilyScore
+   empyrean.NonGravModelVerdict
+   empyrean.ObservationFamily
+   empyrean.LadderMerge
+   empyrean.LadderMergeKind
+   empyrean.ArcTruncationEscalation
+   empyrean.ArcTruncationOutcome
+   empyrean.NuisanceCovariance
+   empyrean.NuisanceCovarianceRows
+   empyrean.NuisanceColumn
+   empyrean.NuisanceColumnKind
+   empyrean.NuisanceUnit
+   empyrean.TTMinusUT1Offset
+   empyrean.TTMinusUT1Offsets
+   empyrean.OffsetConditioning
    empyrean.OutputEpoch
    empyrean.OutputEpochMode
    empyrean.Session
@@ -324,6 +348,7 @@ blocks alongside the 6×6 state block.
    empyrean.WeightingConfig
    empyrean.WeightingLayer
    empyrean.WeightingLayerKind
+   empyrean.NightlyScope
    empyrean.WeightingPreset
    empyrean.SigmaPolicy
    empyrean.DebiasingConfig

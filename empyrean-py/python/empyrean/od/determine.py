@@ -1522,6 +1522,11 @@ def refine(
     ``empyrean_refine`` C ABI entry point. (Unlike ``determine``, there
     is no opt-out, calling ``refine`` IS the prior-based path.)
 
+    A default ``refine`` solves the state only. An orbit that declares a
+    covariance on a non-gravitational parameter (A1, A2, A3, DT, AMRAT or a
+    burn), as a fit that solved one does, is refused by name until
+    ``config`` names each of them solved or considered.
+
     Parameters
     ----------
     orbit : CartesianOrbits

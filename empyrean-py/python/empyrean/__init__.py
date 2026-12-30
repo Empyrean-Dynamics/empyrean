@@ -677,7 +677,9 @@ def initialize(
         **strict offline**: kernels are resolved from the data directory
         alone and initialization fails, naming every absent file, if any
         is missing. There is no try-the-network-and-tolerate path and no
-        degrade-to-a-lower-tier path.
+        degrade-to-a-lower-tier path. The pair ``eopc04.1962-now`` and
+        ``finals2000A.all`` is the exception: a directory with neither
+        loads, and each fit of ground observations is refused naming both.
 
         Passing both ``de440_path`` and ``gm_path`` loads exactly those
         two files and never reaches the network on either value, so

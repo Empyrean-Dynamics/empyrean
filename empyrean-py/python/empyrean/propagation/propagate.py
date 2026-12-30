@@ -289,7 +289,7 @@ def propagate(
     >>> cfg = PropagationConfig(
     ...     force_model=ForceModelTier.STANDARD,
     ...     uncertainty_method=SigmaPoint(),
-    ...     num_threads=8,
+    ...     num_threads=4,
     ... )
     >>> result = empyrean.propagate(orbits, times, cfg)
 

@@ -23,7 +23,8 @@ using the package rather than changing it, you want the skill instead:
 - Build the C ABI first; everything else links against it:
   `cargo build -p empyrean-c --release`.
 - Rust: `cargo fmt`, then `cargo clippy --all-targets -- -D warnings`,
-  then `cargo test`. Rustdoc builds with warnings denied in CI.
+  then `cargo test --profile ci` (the optimised test profile CI runs; a plain
+  `cargo test` is many times slower). Rustdoc builds with warnings denied in CI.
 - Python (`empyrean-py`): build the wheel into a virtual environment with
   maturin, then `ruff check` and `pytest` (`-m "not slow"` for the quick
   set; tests marked `validation` need the kernels and the compiled engine).
@@ -47,5 +48,5 @@ using the package rather than changing it, you want the skill instead:
   (plain text for agents: `/llms.txt`, everything in one file: `/llms-full.txt`).
 - Validation against JPL Horizons, ASSIST and the other channels:
   <https://validation.empyrean-dynamics.com/latest/validation_report.html>.
-- Nine runnable scenarios with reference values:
+- Runnable scenarios with reference values:
   <https://github.com/Empyrean-Dynamics/empyrean-scenarios>.

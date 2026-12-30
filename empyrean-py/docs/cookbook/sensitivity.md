@@ -5,6 +5,31 @@ The {class}`~empyrean.StateSensitivities` and
 transition matrices (and their second-order tensors) for use in
 covariance propagation, nonlinearity diagnostics, and Bayesian updates.
 
+The examples below run in order, in one session. This block builds what the
+later ones use (`orbits`, `epochs`, `observers`, `cov_0`, `cov_full` and `i`); it needs
+the network the first time, because `query_sbdb` fetches Apophis from JPL SBDB
+and caches it.
+
+```python
+import empyrean
+import numpy as np
+
+empyrean.initialize()
+
+orbits = empyrean.transform_orbits(
+    empyrean.query_sbdb(["99942"]), empyrean.CartesianOrbits
+).orbits
+joint = orbits.covariance.joint(0)
+cov_0 = joint.state_block()                         # (6, 6) at the orbit's epoch
+n = joint.width                                     # the state and the orbit's solved parameters
+cov_full = np.zeros((n, n))
+cov_full[np.tril_indices(n)] = joint.tri
+cov_full = cov_full + cov_full.T - np.diag(np.diag(cov_full))
+epochs = empyrean.Epochs.from_mjd([60750.0, 61000.0, 61500.0, 62000.0], scale="tdb")
+observers = empyrean.Observers.from_codes(["F51"], epochs)
+i = 0                                               # the row of an observation chain used below
+```
+
 ## Getting a table in the first place
 
 Partials exist whenever the propagation **traced the STM**. An input
@@ -108,7 +133,10 @@ second-order STT contribution would shift the propagated mean
 relative to the linear map:
 
 ```python
-kappas = chain.kappa(cov_0)        # array of length n_t
+second = empyrean.propagate(
+    orbits, epochs, uncertainty_method=empyrean.UncertaintyMethod.SECOND_ORDER
+)
+kappas = second.sensitivity.select("object_id", apophis).kappa(cov_0)   # array of length n_t
 ```
 
 The diagnostic is per-row, not a single number: the same orbit can
@@ -128,11 +156,11 @@ SECOND_ORDER):
 
 ```python
 chain = eph.sensitivity \
-    .select("orbit_id", "2020 CD3") \
+    .select("orbit_id", orbits.orbit_id[0].as_py()) \
     .select("obs_code", "F51")
 
 H             = chain.jacobians_array()       # (n_t, 6, n_params)
-sigma_h, dmu_h = chain.propagate_covariance(cov_0)   # returns (cov, mean-shift)
+sigma_h, dmu_h = chain.propagate_covariance(cov_full)   # returns (cov, mean-shift)
 ```
 
 `n_params` is 6 for state-only DC, 9 when fitting non-grav A1/A2/A3.
@@ -142,16 +170,16 @@ topocentric spherical observable, in this order:
 
 | row | constant                   | observable | unit per input unit |
 |-----|----------------------------|------------|---------------------|
-| 0   | `SENSITIVITY_ROW_RANGE`    | range      | AU                  |
+| 0   | `SENSITIVITY_ROW_RANGE`    | range      | au                  |
 | 1   | `SENSITIVITY_ROW_RA`       | RA         | deg                 |
 | 2   | `SENSITIVITY_ROW_DEC`      | Dec        | deg                 |
-| 3   | `SENSITIVITY_ROW_VRANGE`   | range rate | AU/day              |
+| 3   | `SENSITIVITY_ROW_VRANGE`   | range rate | au/day              |
 | 4   | `SENSITIVITY_ROW_VRA`      | RA rate    | deg/day             |
 | 5   | `SENSITIVITY_ROW_VDEC`     | Dec rate   | deg/day             |
 
 Range comes first, so row 0 is *not* RA. Index with the constants
 rather than with literals: a hand-written `0` reads a range partial in
-AU where an RA partial in degrees was meant, and the result is finite
+au where an RA partial in degrees was meant, and the result is finite
 and plausible-looking either way. To get the sky-plane 2×2 in deg²,
 take the RA/Dec submatrix (multiply the RA row and column by
 $\cos\delta$ if you want it in the RA·cos δ convention that on-sky

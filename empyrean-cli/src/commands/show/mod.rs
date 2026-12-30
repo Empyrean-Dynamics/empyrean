@@ -54,7 +54,7 @@ pub struct ShowArgs {
 
     /// Show only these columns, in this order (comma separated).
     ///
-    /// The way to read a wide table: an orbits Parquet carries 82
+    /// The way to read a wide table: an orbits Parquet carries 80
     /// columns, most of them a covariance block.
     #[arg(long, value_name = "A,B,C", value_delimiter = ',')]
     columns: Option<Vec<String>>,

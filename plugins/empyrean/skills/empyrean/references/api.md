@@ -3,9 +3,9 @@
 ## Pipeline entry points
 `propagate(orbits, epochs, config=…, *, force_model=…, uncertainty_method=…, num_threads=…, events=…, tagged_covariance=…, thrust_arcs=…)`
 `generate_ephemeris(orbits, observers, config=…, *, force_model=…, uncertainty_method=…)`
-`determine(observations, initial_orbits=…, *, radar=…, config=…)`
-`evaluate(orbit, observations, *, config=…)`
-`refine(orbit, observations, *, config=…)`
+`determine(observations, initial_orbits=…, *, radar=…, config=…, thrust_arcs=…)`
+`evaluate(orbit, observations, *, radar=…, config=…, thrust_arcs=…)`
+`refine(orbit, observations, *, radar=…, config=…, thrust_arcs=…)`
 `transform_coordinates(coordinates, target, frame=…, origin=…)`
 `transform_orbits(orbits, target, frame=…, origin=…)`
 `get_states(target, center, epochs, frame=…)`
@@ -20,7 +20,7 @@
 `query_observations(designations, cache_dir=…)`
 `query_radar(designations, cache_dir=…)`
 `read_ades(path_or_string)`
-`initialize(*, data_dir=…, de440_path=…, gm_path=…, refresh=…)`
+`initialize(*, data_dir=…, de440_path=…, gm_path=…, refresh=…, spk=…)`
 `download_data(*, data_dir=…)`
 `default_data_dir()`
 `versions()`
@@ -43,7 +43,7 @@
 `PhotometricParams` (covariance, g, g1, g12, g2, h, model): Photometric parameters for apparent magnitude computation.
 `SRPParams` (amrat, cr): Solar-radiation-pressure force slot.
 `PackedJoint` (from_wire, state_block, to_wire): One packed joint covariance at a single ``(orbit, epoch)``.
-`PackedJoints` (18 methods): Row-aligned packed joint covariances: the orbit covariance column.
+`PackedJoints` (24 methods): Row-aligned packed joint covariances: the orbit covariance column.
 `Epochs` (19 methods): Epochs as Modified Julian Dates with an explicit time scale.
 `TimeScale`: Time scale for epoch values.
 `Frame`: Reference frame for coordinate states.
@@ -55,17 +55,17 @@
 `SteeringLaw`
 `ConstantRTN`: Constant RTN steering angles relative to the arc's central body.
 `VelocityTangent`: Thrust aligned with the velocity vector relative to the central
-`InertialFixed`: Fixed direction in the inertial frame (normalized internally).
+`InertialFixed`: Fixed direction in an inertial frame (normalized internally).
 
 ## Observers
-`Observers` (coordinates, from_code, from_codes, obs_code, observing_night): Precomputed observer states as Cartesian coordinates.
+`Observers` (coordinates, from_code, from_codes, from_stamps, obs_code, observing_night, stamp_mjd, stamp_scale): Precomputed observer states as Cartesian coordinates.
 
 ## Propagation
 `PropagationConfig`: Configuration for orbit propagation.
 `PropagationResult` (from_dir, mixture_chains, rows_for, tagged_covariance_series, to_dir): Result of orbit propagation.
 `OrbitStatuses` (error_code, error_message, first_row, num_rows, orbit_id, orbit_index, outcome): One row per input orbit, in input order: a batch's delivery table.
 `OrbitOutcome`: Delivery outcome of one input orbit in a batch.
-`MixtureChains` (21 methods): Flat per-``(orbit, CA epoch, component)`` AGM component readback.
+`MixtureChains` (29 methods): Flat per-``(orbit, CA epoch, component)`` AGM component readback.
 `ComponentStatus`: How one adaptive-Gaussian-mixture component resolved at a close approach.
 `DiagnosticsConfig`: Per-trajectory diagnostic outputs (sensitivity, nonlinearity,
 `AdvancedIntegratorConfig`: Integrator-tuning knobs.
@@ -74,7 +74,7 @@
 `EphemerisOverlapPolicy`: What to do when the propagated state coincides with an SB441-N16
 `ForceModelTier`: Force model tier for propagation.
 `UncertaintyMethod`: Uncertainty propagation method: shortcut identifiers for the
-`Auto`: Adaptive per-close-approach uncertainty-method selection.
+`Auto`: Adaptive uncertainty-method selection per row, up to Monte Carlo.
 `SigmaPoint`: Sigma-point (unscented) transform.
 `MonteCarlo`: Monte Carlo sampling.
 `EventConfig`: Configuration for event detection during propagation.
@@ -115,17 +115,17 @@
 ## Ephemeris
 `Ephemeris` (25 methods): Predicted astrometric ephemeris for observed objects.
 `EphemerisConfig`: Configuration for :func:`empyrean.generate_ephemeris`.
-`EphemerisResult` (from_dir, rows_for, to_dir): Result of :func:`empyrean.generate_ephemeris`.
+`EphemerisResult` (failure, from_dir, rows_for, to_dir): Result of :func:`empyrean.generate_ephemeris`.
 
 ## Impact probability and B-plane
-`ImpactProbabilities` (29 methods): Probabilistic impact assessments tagged by uncertainty method.
-`BPlanes` (16 methods): B-plane geometry breakdowns tagged by uncertainty method.
+`ImpactProbabilities` (31 methods): Probabilistic impact assessments tagged by uncertainty method.
+`BPlanes` (21 methods): B-plane geometry breakdowns tagged by uncertainty method.
 
 ## Observation planning
 `evaluate_plan(orbit, planned, config=…, orbit_id=…)`
 `PlanResult`: The result of evaluating an observation plan.
 `PlanMetrics` (10 methods): Covariance summary metrics bracketing the campaign: two rows.
-`PlanCandidates` (26 methods): Per-candidate information gain: one row per planned observation.
+`PlanCandidates` (40 methods): Per-candidate information gain: one row per planned observation.
 `PlanEphemeris` (dec_deg, epochs, ra_deg): Predicted sky position at each optical candidate's epoch.
 
 ### Planning configuration
@@ -142,7 +142,7 @@
 ## Visibility
 `compute_visibility(orbits, start, end, step_days, config=…)`
 `VisibilityResult`: The result of :func:`empyrean.compute_visibility`: four quivr tables
-`VisibilityPoints` (16 methods): Per-epoch observability: one row per orbit × observatory × grid
+`VisibilityPoints` (21 methods): Per-epoch observability: one row per orbit × observatory × grid
 `VisibilityWindows` (11 methods): Contiguous observable windows. Mirrors ``empyrean::VisibilityWindow``.
 `Nights` (18 methods): The structure of one local night at one observatory: one row per
 `VisibilityAnchors` (21 methods): Night anchors: one row per (night, policy). Mirrors ``empyrean::Anchor``
@@ -164,24 +164,48 @@
 `SENSITIVITY_ROW_VDEC`
 
 ## Orbit determination
-`ADESObservations` (35 methods): ADES optical observations: full schema.
+`ADESObservations` (46 methods): ADES optical observations: full schema.
 `ADESRadarObservations` (18 methods): ADES radar observations: full schema.
 `ODConfig`: Unified orbit-determination configuration.
 `DetermineResult`: Result of orbit determination: returned by both
 `DetermineResults` (single): The result of a batch orbit determination: every object the
 `DetermineFailure`: Why one object in a batch produced no orbit.
 `EvaluateResult`: Result of orbit evaluation (residuals only, no fitting).
-`ObservationResults` (39 methods): Per-observation OD results: full upstream surface.
+`ObservationResults` (57 methods): Per-observation OD results: full upstream surface.
 `ResidualSummary`: Aggregate residual statistics over a set of observations.
-`FitSummary` (26 methods): One row per **input** object of a batch orbit determination:
+`FitSummary` (60 methods): One row per **input** object of a batch orbit determination:
 `BandStat`: Per-band photometric fit statistics. Mirrors ``empyrean::BandStat``.
-`AcceptabilityReport`: Structured fit-quality verdict: mirrors
+`AcceptabilityReport` (why_not_acceptable): Structured fit-quality verdict: mirrors
 `GateRecord`: One model-ladder gate decision from the photometric fit. Mirrors
 `SolvedCovariance`: Full tagged solved-parameter covariance from a wide OD fit.
 `StallDelivery`: The numbers behind a fit delivered by the stable-stall acceptance:
 `CovarianceTrust`: Event-aware trust verdict on the delivered covariance, evaluated
 `TrustGateEvent`: The intervening event named by an ``encounter_intervenes``
 `StationBiases` (10 methods): Per-station fitted nuisance biases.
+`ExpansionIndex` (from_wire, to_wire): An expansion or validity index: a value with its kind, or the named
+`NonGravSignificance`: The fit's judgement of whether a wider (non-gravitational) fit was
+`NonGravSignificanceTest`: Which test judged a wider (non-gravitational) fit.
+`GeodesicDeclines`: How often the geodesic-acceleration correction was declined, and why last.
+`GeodesicDecline`: One reason the geodesic-acceleration correction was declined. ``kind``
+`RejectionScheduleRun`: Which removal schedule the fit's rejection ran.
+`PriorOutcome`: What the fit did with the prior it was handed.
+`NonGravModelSource`: Where the delivered non-gravitational law of a fit came from.
+`NonGravModelComparison`: The two-law :math:`g(r)` comparison an ``Auto`` fit ran: per-family
+`NonGravModelFamilyScore`: One observation family's scores in the two-law comparison.
+`NonGravModelVerdict`: What a two-law comparison decided, and the law it delivers.
+`ObservationFamily`: An observation family a comparison scored.
+`LadderMerge`: One merge of the outward ladder's first set: the set held
+`LadderMergeKind`: What kind of group the outward ladder merged into an undetermined
+`ArcTruncationEscalation`: What the arc-truncation policy read, tried and delivered. Present on a
+`ArcTruncationOutcome`: What came of the arc-truncation escalation.
+`NuisanceCovariance` (cross, matrix): The joint covariance of a fit's nuisance parameters.
+`NuisanceCovarianceRows` (column, cov_row, cov_solved, kind, obs_code, orbit_id, unit, window_index): The joint covariance of the nuisance parameters of a fit, one row per
+`NuisanceColumn`: One nuisance parameter of a fit.
+`NuisanceColumnKind`: What a nuisance column is.
+`NuisanceUnit`: The unit of a nuisance column.
+`TTMinusUT1Offset`: The TT minus UT1 offset a fit solved for one window.
+`TTMinusUT1Offsets` (17 methods): The TT minus UT1 window offsets a fit solved, one row per window.
+`OffsetConditioning`: How the orbit fit treated a TT minus UT1 offset.
 `OutputEpoch`: Output epoch for the fitted orbit. Mirrors
 `OutputEpochMode`: How :class:`OutputEpoch` selects the fitted-orbit epoch.
 `Session` (9 methods): Stateful orbit-determination handle.
@@ -196,6 +220,7 @@
 `WeightingConfig`: Observation weighting pipeline. Mirrors
 `WeightingLayer`: One element of the weighting pipeline. Tagged-union shape:
 `WeightingLayerKind`: Discriminator for :class:`WeightingLayer` variants.
+`NightlyScope`: Which rows a ``NIGHTLY_DEWEIGHTING`` layer batches and deweights.
 `WeightingPreset`: Preset selector for :class:`WeightingConfig`.
 `SigmaPolicy`: How a weighting layer's σ combines with the per-observation
 `DebiasingConfig`: Catalog-bias-correction configuration. Mirrors scott's

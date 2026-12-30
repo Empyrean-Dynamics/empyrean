@@ -439,7 +439,7 @@ def llms_index(pages, titles, summaries, base_url, version, description):
         ),
         (
             "- [Scenarios](https://github.com/Empyrean-Dynamics/empyrean-scenarios): "
-            "nine runnable walkthroughs (Python, Rust, notebooks) with "
+            "runnable walkthroughs (Python, Rust, notebooks) with "
             "reference-value tables"
         ),
         "",

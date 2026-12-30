@@ -1863,9 +1863,9 @@ typedef struct Session Session;
  * [`EmpyreanEventConfig`](crate::propagate::EmpyreanEventConfig) grew
  * 40 → 56 bytes by value, shifting every field after `events` in
  * [`EmpyreanPropagationConfig`](crate::propagate::EmpyreanPropagationConfig)
- * (296 → 312) and
+ * (256 → 272) and
  * [`EmpyreanEphemerisConfig`](crate::ephemeris::EmpyreanEphemerisConfig)
- * (320 → 336); this is a layout break and `EMPYREAN_ABI_VERSION` must
+ * (264 → 280); this is a layout break and `EMPYREAN_ABI_VERSION` must
  * move with the next version bump.
  *
  * The shifted offsets, for a consumer re-deriving a hand-mirrored
@@ -14868,10 +14868,11 @@ struct EmpyreanStateResult {
  * silently missing part of its data. No lower-tier fallback, no
  * download-just-this-one, no partially-loaded context.
  *
- * This entry point reads **no environment variable** to decide
- * `refresh`. `EMPYREAN_OFFLINE` is a *channel*-level floor applied by
- * the layers above (the Rust wrapper, the CLI, the Python package); the
- * C ABI honours exactly what the caller passed.
+ * The engine's data manager reads two environment variables here.
+ * `EMPYREAN_OFFLINE=1` is a floor: it switches the network off whatever
+ * `refresh` says, and nothing switches it back on, so `refresh` can turn
+ * the network off but not on under the variable. A null `data_dir`
+ * resolves through `EMPYREAN_DATA_DIR`, then the platform data directory.
  *
  * Returns a heap-allocated pointer on success, or null on error. Call
  * `empyrean_last_error()` for the message, and

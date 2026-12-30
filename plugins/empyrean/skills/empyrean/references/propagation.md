@@ -12,9 +12,12 @@ Forward-integrate one or more orbits to a list of target epochs.
 plus a target time grid and returns a `empyrean.PropagationResult`:
 
 ```python
+# Needs `orbits`, `epochs` and `cfg`, built as in the example below.
+import empyrean
+
 result = empyrean.propagate(orbits, epochs, config=cfg)
 result.states             # CartesianOrbits with optional covariance
-result.events             # Events: summary + 12 typed event sub-tables (CAs, impacts, …)
+result.events             # Events: summary + 25 typed event sub-tables (CAs, impacts, …)
 result.sensitivity        # StateSensitivities | None: STMs (STTs under SECOND_ORDER)
 result.status             # OrbitStatuses: one row per input orbit, delivered or failed
 result.mixtures           # MixtureChains: adaptive Gaussian-mixture components
@@ -35,9 +38,12 @@ resolved `empyrean.CovarianceKind` and a quality rank.
 
 | Tier          | What's included                                                                  |
 |---------------|----------------------------------------------------------------------------------|
-| `APPROXIMATE` | Point-mass planets + Moon + Pluto                                                |
+| `APPROXIMATE` | Point-mass planets, Moon and Pluto, and the Sun's relativistic term              |
 | `BASIC`       | + EIH (Einstein-Infeld-Hoffmann) general relativity + Sun $J_2$              |
-| `STANDARD`    | + 16 SB441 small-body perturbers (paired with DE440 planets) + Earth $J_2$–$J_4$ + Marsden non-grav |
+| `STANDARD`    | + 16 SB441 small-body perturbers (paired with DE440 planets) + Earth $J_2$-$J_4$ |
+
+Every tier applies non-gravitational forces, radiation pressure and thrust
+when the orbit carries them.
 
 `STANDARD` is the default and matches ASSIST's standard NEO force
 model. SB441 is the small-body kernel family JPL ships paired with
@@ -61,9 +67,15 @@ Pass an `UncertaintyMethod` enum (default parameters) or one of the
 parameterized dataclasses (`empyrean.GaussianMixture`,
 `empyrean.SigmaPoint`, `empyrean.MonteCarlo`).
 `UncertaintyMethod.AUTO` escalates on measured curvature, climbing to a
-richer method only where the dynamics demand it; an explicit method is
-pure, and where it has no honest implementation on a seam it is refused
-by name rather than silently downgraded.
+richer method only where the dynamics demand it: first order where the
+linear covariance holds, second order or the Gaussian mixture inside a
+close-approach window, and Monte Carlo for a row whose expansion cannot be
+trusted. That run starts at 1,000 members and at least doubles until its
+moments settle to 0.1 in natural-log variance, or stops at 16,000 members,
+so such a row can take hundreds or thousands of times longer than a
+first-order one (see `empyrean.Auto`). An explicit method is pure
+and keeps the cost fixed, and where it has no honest implementation on a
+seam it is refused by name rather than silently downgraded.
 
 `FIRST_ORDER` is the default and is adequate for the bulk of NEO
 work: STM-mapped covariance agrees with sample-based estimates to
@@ -102,7 +114,8 @@ scenarios = empyrean.query_sbdb([
     "2008 TC3",             # first asteroid predicted to impact Earth, Almahata Sitta airburst (MJD 54746.12, 2008-10-07 02:46 UTC)
 ])
 
-cfg = PropagationConfig(num_threads=8)             # 1 core per orbit, up to 8
+# One core per orbit, up to four. A number above the machine's core count is refused.
+cfg = PropagationConfig(num_threads=4)
 result = empyrean.propagate(
     scenarios,
     empyrean.Epochs.linspace(54000.0, 64000.0, 41, scale="tdb"),  # ~27 yr span
@@ -118,7 +131,7 @@ apophis_id = scenarios.object_id[0].as_py()
 apophis = result.states.select("object_id", apophis_id)
 ```
 
-The `orbit_id` column on every output table (`states`, the 12 event
+The `orbit_id` column on every output table (`states`, the 25 event
 sub-tables, `sensitivity`) preserves the input identifier, which is
 your join key for risk-list operations. The four scenarios above are
 the same fixtures bundled with the empyrean 3D viewer, so any state
@@ -134,7 +147,7 @@ outgassing, attach Marsden $(A_1, A_2, A_3)$ coefficients via
 ```python
 from empyrean import NonGravParams
 
-# Apophis Yarkovsky: A2 ≈ -2.9e-14 AU/day², radial / normal terms
+# Apophis Yarkovsky: A2 ≈ -2.9e-14 au/day², radial / normal terms
 # negligible. Values from JPL SBDB.
 yarkovsky = NonGravParams.from_kwargs(
     model=["inverse_square"],   # g(r) ∝ 1/r², the standard Yarkovsky form (required)
@@ -153,8 +166,8 @@ result = empyrean.propagate(apophis_with_yark, epochs)
 
 SBDB's `query_sbdb` already attaches non-grav parameters when JPL has
 fitted them, so the manual construction above is only needed when
-overriding or for objects without a SBDB non-grav fit. Standard force
-model honors non-grav by default; Approximate / Basic ignore it.
+overriding or for objects without a SBDB non-grav fit. Every force-model
+tier applies it.
 
 ### Cometary outgassing: `model`, `g(r)`, and `dt`
 
@@ -168,9 +181,10 @@ g(r) = \alpha\,(r/r_0)^{-m}\,\left[1 + (r/r_0)^n\right]^{-k}
 $$
 
 with the standard $H_2O$ sublimation parameters
-$(\alpha, r_0, m, n, k) = (0.1113,\ 2.808,\ 2.15,\ 5.093,\ 4.6142)$.
+$(\alpha, r_0, m, n, k) = (0.1112620426,\ 2.808,\ 2.15,\ 5.093,\ 4.6142)$.
 For non-water-ice volatiles or custom fits, use ``model="marsden"``
-and set ``alpha``/``r0``/``m``/``n``/``k`` explicitly.
+and set all five of ``alpha``/``r0``/``m``/``n``/``k``; a ``"marsden"``
+row without them is refused.
 
 Some Jupiter-family comets and 2I/Borisov also fit a peak-outgassing
 **time delay** $\Delta t$ relative to perihelion; SBDB exposes this

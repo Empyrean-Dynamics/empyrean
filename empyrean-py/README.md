@@ -25,17 +25,18 @@ Current release: **0.11.0**.
 
 A plain install pulls empyrean
 together with the B612 Foundation's
-pre-packaged SPICE kernels (~740 MB; see the table below). After
+pre-packaged SPICE kernels (about 800 MB; see the table below). After
 installation, the first call to `empyrean.initialize()` downloads the
-two files that are not available on PyPI: the `moon_pa`
-Moon-orientation kernel and the `bias.dat` star-catalog debiasing
-table, 23 MB over the network and 50 MB on disk.
+four files that are not available on PyPI: the `moon_pa`
+Moon-orientation kernel, the `bias.dat` star-catalog debiasing
+table, and the two tables of Earth-orientation errors that fits read,
+about 32 MB over the network and 59 MB on disk.
 
 Wheels are published for CPython >= 3.10 as a single abi3 stable-ABI
-wheel per architecture — one wheel covers CPython 3.10 and every newer
-version — across four platforms: macOS arm64, macOS x86_64,
+wheel per architecture (one wheel covers CPython 3.10 and every newer
+version) across four platforms: macOS arm64, macOS x86_64,
 manylinux_2_28 x86_64, and manylinux_2_28 aarch64. There is no source
-distribution, so the install will not resolve on other platforms — use
+distribution, so the install will not resolve on other platforms; use
 the
 [other distribution channels](https://github.com/Empyrean-Dynamics/empyrean#install)
 in the meantime.
@@ -43,7 +44,7 @@ in the meantime.
 Each wheel bundles the `libempyrean` engine built for its own release,
 and the binding checks that pairing when the library opens: it reads the
 engine's ABI version and compares it against the one the wheel was built
-against, failing immediately — naming both numbers — if they differ. The
+against, failing immediately, naming both numbers, if they differ. The
 version is per release, so an engine from a different release is rejected
 rather than used through a layout that may have moved. Nothing to
 configure; the bundled engine always matches. It matters only if you
@@ -54,17 +55,17 @@ index for coding agents at `/llms.txt`, everything in one file at
 `/llms-full.txt`). Every release is compared across its Python, Rust, C
 and CLI channels and against JPL Horizons and ASSIST in the
 [validation report](https://validation.empyrean-dynamics.com/latest/validation_report.html),
-and nine runnable [scenarios](https://github.com/Empyrean-Dynamics/empyrean-scenarios)
+and runnable [scenarios](https://github.com/Empyrean-Dynamics/empyrean-scenarios)
 carry reference values to check a result against.
 
 ## What it does
 
-- **Propagation** — N-body (Sun, planets, Moon, Pluto) with EIH general relativity, Sun J2 and Earth J2–J4 zonal harmonics, 16 asteroid perturbers, and the Marsden non-gravitational model — selectable across Approximate / Basic / Standard force-model tiers (Standard is the default). GR15 and DOP853 integrators. Optional finite-burn thrust arcs — constant-RTN, velocity-tangent, or inertial-fixed steering, with per-arc Δv targeting corrections — layer on as a continuous-thrust force input.
+- **Propagation**: N-body (Sun, planets, Moon, Pluto) with EIH general relativity, Sun J2 and Earth J2-J4 zonal harmonics, 16 asteroid perturbers, and the Marsden non-gravitational model, selectable across Approximate / Basic / Standard force-model tiers (Standard is the default). GR15 and DOP853 integrators. Optional finite-burn thrust arcs (constant-RTN, velocity-tangent, or inertial-fixed steering, with per-arc Δv targeting corrections) layer on as a continuous-thrust force input.
 - **Uncertainty**: First-order (Jet1) state transition matrices; second-order (Jet2) state transition tensors; unscented sigma-point and Monte Carlo sampling; Gaussian-mixture splitting at close approaches; an adaptive Auto mode that escalates the method automatically through close approaches and relaxes it elsewhere. Every method propagates at every solved-parameter width from 6 to 17, and a method with no honest implementation on a path is refused by name, never substituted (a fit's covariance is first order, and a fit asked for any other method refuses). Optional per-epoch tagged-covariance readback.
-- **Ephemeris** — RA/Dec, rates, photometry (H–G, H–G₁G₂, H–G₁₂), light time, phase angle, solar elongation, local horizon, and the aberrated (light-time corrected) barycentric state per row — with sky-plane and aberrated-state covariances when the input orbit carries one.
-- **Orbit determination** — batch-first: one `determine()` call fits every object in an ADES set and returns per-object results. Gauss, Herget, and systematic-ranging (admissible region + Manifold of Variations) IOD, plus a co-orbital lane that recovers Earth co-orbitals of the 2010 TK7 / 2020 XL5 class → N-body differential correction over optical and radar (delay / Doppler) observations solved jointly rather than in sequence, with span-grouped Jacobian reuse and outlier rejection. Long comet arcs deliver as full-arc fits. Solves the state — escalating to the Marsden A1/A2/A3 non-gravitational coefficients on a poor fit — plus, on the refine path, the cometary outgassing time delay DT, SRP area-to-mass, and continuous-thrust Δv corrections, all differentiated analytically, returned in a tagged solved covariance. Every deselected observation carries a typed reason. Optional post-OD H–G photometry fit recovers absolute magnitude H with an honest σ. Validated against `find_orb` and JPL SBDB.
+- **Ephemeris**: RA/Dec, rates, photometry (H-G, H-G₁G₂, H-G₁₂), light time, phase angle, solar elongation, local horizon, and the aberrated (light-time corrected) barycentric state per row, with sky-plane and aberrated-state covariances when the input orbit carries one.
+- **Orbit determination** (batch-first): one `determine()` call fits every object in an ADES set and returns per-object results. Gauss, Herget, and systematic-ranging (admissible region + Manifold of Variations) IOD, plus a co-orbital lane that recovers Earth co-orbitals of the 2010 TK7 / 2020 XL5 class → N-body differential correction over optical and radar (delay / Doppler) observations solved jointly rather than in sequence, with span-grouped Jacobian reuse and outlier rejection. Long comet arcs deliver as full-arc fits. Solves the state (escalating to the Marsden A1/A2/A3 non-gravitational coefficients on a poor fit) plus, on the refine path, the cometary outgassing time delay DT, SRP area-to-mass, and continuous-thrust Δv corrections, all differentiated analytically, returned in a tagged solved covariance. Every deselected observation carries a typed reason. Optional post-OD H-G photometry fit recovers absolute magnitude H with an honest σ. Validated against `find_orb` and JPL SBDB.
 - **Observability**: `compute_visibility` delivers the night product per site: twilight epochs, local solar midnight, observable intervals and a Moon-aware anchor with its circumstances and sky covariance.
-- **Events** — Close approach (start/end), periapsis, gravitational capture (start/end), shadow entry/exit, atmospheric entry/exit, impact, and possible impact.
+- **Events**: close approach (start/end), periapsis, central periapse, impact, possible impact, surface exit, atmospheric entry/exit, gravitational capture (start/end, episode, periapsis, captured at epoch), shadow entry/exit, covariance regime change, high sensitivity, high nonlinearity, chaotic region, keyhole, bifurcation, nominal encounter, ephemeris overlap, and sampled contact outside encounters.
 
 ## Quick start
 
@@ -104,8 +105,9 @@ come back as your own values, and instants the engine found (close
 approaches, impacts, events, rise and set) are converted into your scale
 on the way out. Orbit-determination results follow the observations and
 come back in UTC. Two things keep a scale fixed by name instead: files
-written by the `io` writers and the CLI carry `epoch_mjd_tdb` columns in
-TDB, and the error-location diagnostic reports `epoch_mjd_tdb`.
+written by the `io` writers and the CLI are in TDB (a `time_scale` column beside
+`t` on orbit tables, `epoch_mjd_tdb` columns on events, ephemeris and
+residuals), and the error-location diagnostic reports `epoch_mjd_tdb`.
 
 ## Orbit determination
 
@@ -140,37 +142,30 @@ print(
 A failed object never aborts the batch and never disappears: it gets a
 `.summary` row with `status="failed"`, NaN measurements (never `0.0`,
 which would read as a value at the floor), the reason in `error`, and a
-typed `DetermineFailure` in `.failures` — branch on its `kind`
+typed `DetermineFailure` in `.failures`; branch on its `kind`
 (`"iod"` / `"od"` / `"radar_only"` / `"observer_construction"` /
 `"earth_orientation_coverage"` / …), not on the message text. Seed orbits
 passed as `initial_orbits` that matched no observation group come back in
 `.unmatched_orbit_ids` rather than being dropped.
 
 Fitting one object is the one-entry case of the same call, not a
-different call: `fits.single()` unwraps it and refuses — naming the
-objects — rather than choosing among several.
+different call: `fits.single()` unwraps it and refuses, naming the
+objects, rather than choosing among several.
 
 ```python
 result = empyrean.determine(obs).single()              # one object in, one fit out
 ```
 
 `fits.orbits` is a `CartesianOrbits` table carrying `object_id`,
-covariance, and the fitted non-grav / SRP slots — feed it straight back
+covariance, and the fitted non-grav / SRP slots: feed it straight back
 into `propagate`, `generate_ephemeris`, or `compute_impact_probabilities`.
-
-Known issue in this release: a fit that combines optical and radar
-observations and also solves for parameters beyond the orbital state (for
-example the Marsden coefficients the default `auto` escalates to) publishes
-the optical-only covariance, which is far too wide. The fitted orbit, the
-residuals and the fit statistics are correct. A state-only fit is
-unaffected.
 
 Underneath, the fit is the engine's: optical and radar are solved jointly
 rather than in sequence, so a hard object's delay and Doppler tighten the
 same covariance the astrometry does; the co-orbital IOD lane recovers
 Earth co-orbitals of the 2010 TK7 / 2020 XL5 class; and long comet arcs
-deliver as full-arc fits. Two `ODConfig` switches turn those lanes off
-when you want the historical behaviour: `coorbital_enabled=False`
+deliver as full-arc fits. Two `ODConfig` switches turn those lanes off:
+`coorbital_enabled=False`
 (leaving it on does not route ordinary objects through the lane), and
 `allow_arc_truncation=False`, which makes an arc that genuinely cannot be
 fitted as one piece **fail** rather than deliver its reconcilable part
@@ -182,12 +177,17 @@ orthogonal and still runs.
 `fits.summary` is a `FitSummary` quivr table with one row per **input**
 object, so a partially successful batch is readable rather than silently
 shorter than its input. The column names match the `fit_summary.parquet`
-/ `fit_summary.csv` files the CLI writes, so a table read back off disk
-and this one describe a fit identically.
+/ `fit_summary.csv` files the CLI writes, with nine exceptions: the file
+carries nine delivery columns (`delivery`, `fit_epoch_mjd_tdb`,
+`transport_kind`, `transport_auto_basis`, `transport_climb`,
+`destruction_bodies`, `destruction_epochs_mjd_tdb`,
+`destruction_probabilities`, `destruction_probabilities_upper`) that the
+table does not. The table has 60 columns and the file 69. Those values are on
+`DetermineResult.delivery`; every other column reads the same on both.
 
 Both acceptability verdicts are columns on it, and every extrapolation
 gate sits beside the value it measured and the threshold it was compared
-against — so a `False` says which axis failed and by how much:
+against, so a `False` says which axis failed and by how much:
 
 ```python
 s = fits.summary
@@ -196,7 +196,7 @@ print(s.object_id.to_pylist(), s.status.to_pylist())   # "delivered" / "failed"
 print(s.fit_acceptable.to_pylist())
 print(s.extrapolation_acceptable.to_pylist())
 
-def col(name):     # value columns are nullable — NaN where not computable
+def col(name):     # value columns are nullable: NaN where not computable
     return s.column(name).to_numpy(zero_copy_only=False)
 
 print(col("selection_fraction"),    col("selection_fraction_threshold"))
@@ -207,14 +207,14 @@ print(col("fractional_sigma_a"),    col("fractional_sigma_a_threshold"))
 
 The same verdict in full structured form is `result.acceptability`, an
 `AcceptabilityReport` whose every `*_ok` flag is paired with its
-`*_value` and `*_threshold` — plus `radar_fit_ok`, a tri-state that is
+`*_value` and `*_threshold`, plus `radar_fit_ok`, a tri-state that is
 `None` when no radar contributed, which is never the same as `False`.
 Tune the bounds with `AcceptabilityThresholds` on `ODConfig`.
 
 ### Per-observation residuals
 
 `result.observations` (and, batch-wide, `fits.residuals`) is an
-`ObservationResults` table carrying the whole 35-column residual surface,
+`ObservationResults` table carrying the whole 53-column residual surface,
 not a projection of it: the `obs_id` / `object_id` join keys, observatory
 code, catalog and epoch; the RA/Dec residuals with their effective
 combined covariance (`residual_cov_ra` / `residual_cov_dec` /
@@ -224,8 +224,8 @@ covariance; and the radar block. Radar rows carry the delay / Doppler
 residual (observed − predicted in seconds / hertz) with its χ², dof,
 survival probability, and combined variance instead of RA/Dec.
 
-Nothing is deselected silently — `rejection_reason` names the layer that
-dropped each row (`chi_squared`, `sigma_clip`, `cooks_distance`,
+Nothing is deselected silently: `rejection_reason` names the layer that
+dropped each row (`chi_squared`, `sigma_clip`,
 `adaptive`, `cmc2003`, `unsupported_observatory`, `outside_arc`,
 `non_finite_chi2`, `missing_jacobian`, …) alongside the criterion value,
 the static threshold, and the effective threshold it was tested against.
@@ -243,13 +243,12 @@ event-aware verdict on the delivered covariance: `trusted`,
 `encounter_intervenes` (naming the intervening close-approach or
 high-nonlinearity event and whether a second-order state-only
 correction can recover it), or `weakly_determined_high_n`. It is
-`None` when no trust gate ran — absence of a verdict is not trust.
+`None` when no trust gate ran; absence of a verdict is not trust.
 
 ### How the solver stopped
 
 Every fit says how its solve ended, so a converged orbit and one the
-solver merely stopped producing steps for are no longer the same
-success:
+solver merely stopped producing steps for are different outcomes:
 
 ```python
 print(result.termination)            # "gradient_tolerance", "stalled_delivered", ...
@@ -259,30 +258,29 @@ print(result.final_solve_iterations, result.mu_final)
 print(result.stall_delivery)         # StallDelivery, or None
 ```
 
-`termination` is a stable lowercase tag — `"gradient_tolerance"`,
+`termination` is a stable lowercase tag: `"gradient_tolerance"`,
 `"step_tolerance"`, `"cost_tolerance"`, `"max_iterations"`,
 `"damping_exhausted"`, `"inner_trials_exhausted"`,
-`"stalled_delivered"`, `"schur_step_tolerance"` — or `"unrecognized"`
+`"stalled_delivered"`, `"noise_floor"`, or `"unrecognized"`
 for a stop this engine build cannot name. `None` means nothing was
 reported, which is never the same claim as `"unrecognized"`: a stop
 that fired but cannot be named is not no stop at all.
 
 `gn_step_qnorm` is the **undamped** Gauss-Newton step's quadratic form
-at the delivered iterate — the quantity `convergence_tol` bounds, and
+at the delivered iterate, the quantity `convergence_tol` bounds, and
 the only step norm comparable to it. `update_norm` is the μ-*damped*
 last accepted step and is **not** comparable to `convergence_tol`;
 read `termination` and `gn_step_qnorm` for convergence. `update_norm`
 of exactly `0.0` beside `accepted_steps == 0` means the solver latched
-a criterion at its starting point and never moved — the ordinary
-outcome of refitting an already-stationary orbit, and previously
-indistinguishable from a step of size zero having been taken.
+a criterion at its starting point and never moved, the ordinary
+outcome of refitting an already-stationary orbit.
 `stall_delivery` is populated exactly when `termination` is
 `"stalled_delivered"`, carrying the solver's own verdict underneath
 and the numbers that earned the delivery.
 
 ### Iterating on one arc: `Session`
 
-`Session` is the stateful counterpart to the one-shot call — it owns one
+`Session` is the stateful counterpart to the one-shot call: it owns one
 observation set, its mask state, and the fit history, so "mask a night,
 refit, compare" is three calls rather than three rebuilds. Construct it
 from a path, PSV text, or an `ADESObservations` table (no PSV round
@@ -314,19 +312,22 @@ print(f"stopped on {refit.termination}")
 properties; `history(i)` reads any earlier `DetermineResult` back whole.
 `diff(prior_idx)` returns a `SessionDiff` carrying
 `reduced_chi2_delta`, `iterations_delta`, `n_observations_delta`, and
-the two `update_norm_*` values — read those last two as a
+the two `update_norm_*` values; read those last two as a
 damping-trajectory diagnostic only, never as convergence, for the
 reason above.
 
 ### Weighting
 
-`ODConfig` ships production defaults: the `VFCC2017` weighting preset
-(Vereš, Farnocchia, Chesley & Chamberlin 2017 station floors) plus
-per-night 1/√N de-weighting, and EFCC2020 catalog debiasing (Eggl,
-Farnocchia, Chamberlin & Chesley 2020). `WeightingConfig` replaces or
-extends the layer chain — first-match-wins, so an entry in
+`ODConfig` ships production defaults: the `EMPYREAN` weighting preset
+(the VFCC2017 rules of Vereš, Farnocchia, Chesley & Chamberlin 2017 with a
+stated-sigma rule for the James Webb Space Telescope ahead of them), its
+nightly law for CCD-class rows included, and EFCC2020 catalog debiasing
+(Eggl, Farnocchia, Chamberlin & Chesley 2020). Every row must state its
+observation type (ADES `mode`): a row that states none is refused by name.
+`WeightingConfig` extends the layer chain: first-match-wins, so an entry in
 `additional_layers` overrides the preset for its stations and the preset
-is the fallback.
+is the fallback. A nightly layer of your own takes the place of the
+preset's, in gap and scope; the two never both apply.
 
 ```python
 from empyrean import (
@@ -342,9 +343,13 @@ config = ODConfig(
                 obs_code="F51",
                 sigma=(0.1, 0.1),
             ),
-            # additional_layers REPLACES the default list — re-include the
-            # nightly layer to keep production behavior.
-            WeightingLayer(kind=WeightingLayerKind.NIGHTLY_DEWEIGHTING),
+            # A nightly layer takes the place of the preset's own (here:
+            # a 0.3-day night, every row); a station rule alone would
+            # leave the preset's nightly law in place.
+            WeightingLayer(
+                kind=WeightingLayerKind.NIGHTLY_DEWEIGHTING,
+                max_gap_days=0.3,
+            ),
         ],
     )
 )
@@ -358,7 +363,7 @@ A1/A2/A3 non-gravitational coefficients on a poor fit. `SolveFor` on
 state + Marsden, `determine` and `refine` can also solve for the
 cometary outgassing time delay `dt`, the solar-radiation-pressure
 area-to-mass ratio `amrat`, and per-segment thrust Δv corrections
-(`thrust`) — each differentiated analytically by the same hyperdual
+(`thrust`), each differentiated analytically by the same hyperdual
 integrator that drives the dynamics.
 
 Each axis takes a **disposition**, not a flag, because "not solved" is
@@ -373,16 +378,16 @@ two different answers:
 A considered axis is not a safety margin. Under an uncorrelated prior the
 consider correction strictly widens the posterior, but the fits that need
 it are the ones with cross terms between the considered axis and the
-solved ones — and there the correction is sign-indefinite, so the
+solved ones, and there the correction is sign-indefinite, so the
 posterior can come back *tighter*. Report it as an unestimated error
 source folded through its measurement partials, never as conservatism
-(Schmidt–Kalman consider analysis; Tapley, Byron D., Schutz, Bob E., and
+(Schmidt-Kalman consider analysis; Tapley, Byron D., Schutz, Bob E., and
 Born, George H., *Statistical Orbit Determination*, Elsevier Academic
 Press, 2004, ch. 6).
 
 `False` cannot say which of the last two was meant, so a bool is refused
 by name rather than coerced. `result.dispositions` reports the partition
-the fit actually ran — the partition resolved against the orbit, not the
+the fit actually ran, the partition resolved against the orbit, not the
 one requested, so an `AUTO` escalation is readable after the fact. It is
 also the only place a considered axis appears, since a solved
 covariance's slot tags record what occupied a column and a considered
@@ -400,18 +405,21 @@ it was given, which is the common case.
 `dt`, `amrat`, and thrust are refine-path solves: the seed orbit must
 carry the prior that opens each axis, so run them through `refine`. Each
 prior rides the orbit's packed covariance joint (`orbit.covariance`) on
-the axis it opens — the DT axis for DT (days²), the Marsden block for the
-non-gravitational coefficients, the AMRAT axis for AMRAT — so a fitted
+the axis it opens, the DT axis for DT (days²), the Marsden block for the
+non-gravitational coefficients, the AMRAT axis for AMRAT, so a fitted
 orbit already carries what reopens the same axis on a refit. Requesting an
-axis whose prior is absent is rejected loudly — the fit never returns a
-zeroed or defaulted column.
+axis whose prior is absent is rejected loudly, the fit never returns a
+zeroed or defaulted column. The reverse is refused too: a default `refine`
+solves the state only, so an orbit that declares a covariance on any other
+axis needs that axis named `"solved"` or `"considered"`.
 
 ```python
 from empyrean import ODConfig, ParamDisposition, SolveFor
 
 # Solve state + Marsden A1/A2/A3 + the outgassing time delay DT. The
 # seed orbit's packed covariance joint carries the priors that open each
-# axis — a Marsden block (opens Marsden) and a DT-axis variance (opens DT).
+# axis: a Marsden block (opens Marsden) and a DT-axis variance (opens DT).
+# Solving DT also needs a DT value on the orbit to start from (0.0 will do).
 # `orbit` is the seed orbit, one whose covariance joint declares those priors.
 config = ODConfig(solve_for_flags=SolveFor(marsden="solved", dt="solved"))
 result = empyrean.refine(orbit, obs, config=config)
@@ -427,12 +435,12 @@ ParamDisposition.parse("considered") is ParamDisposition.CONSIDERED
 print(result.warnings)      # covariance the fit declined to use; often []
 
 # Per-segment thrust dispositions are positional with the orbit's
-# declared Δv-correction segments — a considered or fixed burn sits
+# declared Δv-correction segments: a considered or fixed burn sits
 # between solved ones as readily as after them, so a count could not
 # say which burn is which. At most three entries (the engine's
 # MAX_THRUST_SEGMENTS, on empyrean.od.result); a longer list raises
 # rather than being truncated to a shorter fit that drops a burn
-# silently. A bool raises too, by name — it cannot say which of
+# silently. A bool raises too, by name; it cannot say which of
 # "considered" and "fixed" was meant.
 SolveFor(thrust=["solved", "fixed", "solved"])
 ```
@@ -441,14 +449,14 @@ SolveFor(thrust=["solved", "fixed", "solved"])
 
 A wide fit returns a `SolvedCovariance` on `result.solved_covariance`
 whose fitted-parameter identities travel with the matrix. Read a
-parameter's variance by its slot — never by guessing column order:
+parameter's variance by its slot, never by guessing column order:
 
 ```python
 sc = result.solved_covariance          # None for a state-only fit
 if sc is not None and sc.dt_slot is not None:
     dt_var = sc.matrix[sc.dt_slot, sc.dt_slot]   # DT variance (days²)
     print(f"σ(DT) = {dt_var ** 0.5:.4f} days")
-# sc.marsden_slot / sc.amrat_slot / sc.thrust_slots locate the rest;
+# sc.marsden_slots / sc.amrat_slot / sc.thrust_slots locate the rest;
 # canonical layout is [state 6 | Marsden 3 | DT 1 | AMRAT 1 | thrust 3×k].
 ```
 
@@ -456,7 +464,7 @@ if sc is not None and sc.dt_slot is not None:
 
 The fitted orbit carries the **whole** matrix, not just its diagonal
 blocks, so it feeds straight back into propagation and every downstream
-entry point. It rides on `orbit.covariance` — a `PackedJoints` column whose
+entry point. It rides on `orbit.covariance`, a `PackedJoints` column whose
 per-row `joint(i)` is a `PackedJoint` holding the layout, the packed lower
 triangle, and the tags (`kind`, `quality`, `functional`, `provenance`, and
 an asserted joint's `asserted_source`). The joint is the one authority; the
@@ -472,11 +480,11 @@ if joint is not None:
 ```
 
 `orbit.covariance` is a sub-table column, **never** `None` on a parent
-table — quivr returns a table of parent length regardless. A row with no
+table; quivr returns a table of parent length regardless. A row with no
 covariance is a per-row absence: test `orbit.covariance.row_is_empty(i)` or
 let `joint(i)` return `None`, never `orbit.covariance is None`.
 
-Carrying it onward is passing the orbit through whole — there are no halves
+Carrying it onward is passing the orbit through whole: there are no halves
 to reassemble. `propagate`, `compute_impact_probabilities`,
 `compute_b_planes`, `generate_ephemeris`, and the `determine` / `evaluate`
 / `refine` seed path all condition on the joint when the orbit carries it.
@@ -484,25 +492,23 @@ An impact probability computed against a block-diagonal covariance
 materially understates the tails: it asserts an independence the fit never
 found, and the *propagated* joint has non-zero state↔parameter columns even
 from a block-diagonal input, because propagation itself generates the
-correlation — so a second leg handed only the 6×6 reports a *tighter*
+correlation, so a second leg handed only the 6×6 reports a *tighter*
 uncertainty than the first leg supports.
 
 Moving a covariance between representations, frames or origins goes through
-`transform_orbits`, whose Jacobian transports the whole joint (in this release
-it returns positional ids, `orbit_0`, `orbit_1`, and so on, in place of each
-orbit's own `orbit_id` and `object_id`); the
+`transform_orbits`, whose Jacobian transports the whole joint and which keeps
+each orbit's own `orbit_id` and `object_id` (an orbit with none is named
+`orbit_<row>`); the
 bare-state `transform_coordinates` refuses a covariance-bearing input
 rather than drop it silently, raising a `PushError`
 (`PushErrorVariant.TRANSFORM_COVARIANCE_UNSUPPORTED`) that points at
 `transform_orbits`.
 
-Propagated states carry the same joint per output epoch, with one known issue
-in this release: `PropagationResult.states` holds only the state block of each
-row's joint, so an orbit with solved parameters comes back six wide there; the
-tagged covariance below carries the whole joint. With
+Propagated states carry the same joint per output epoch, whole: an orbit with
+solved parameters comes back as wide as it went in. With
 `tagged_covariance=True`, `result.tagged_covariance_series(i)` and the flat
 `result.tagged_covariance` table hold one `PackedJoint` per epoch on their
-own `covariance` column; `tc.joint` is the authority and `tc.matrix()` its
+own `covariance` column; `tc.joint` is the authority and `tc.matrix` its
 derived state 6×6. It is populated on every uncertainty method that
 produces a joint, including the sampled ones, which recover the
 state↔parameter columns from the propagated cloud.
@@ -511,14 +517,14 @@ state↔parameter columns from the propagated cloud.
 result = empyrean.propagate(orbits, epochs, tagged_covariance=True)
 
 tc = result.tagged_covariance_series(0)[-1]   # last epoch of orbit 0
-joint = tc.joint                              # the PackedJoint; tc.matrix() is its 6×6
+joint = tc.joint                              # the PackedJoint; tc.matrix is its 6×6
 ```
 
 The joint crosses the compiled-extension boundary as a flat wire dict:
 `joint.to_wire()` serializes it and `PackedJoint.from_wire(d)` reads it back
 (`PackedJoints.to_wire_list()` / `from_wire_list(rows)` for a whole column).
-A malformed joint — a bad layout, a triangle of the wrong length, a retired
-discriminant — is refused there by a `PushError` carrying the
+A malformed joint (a bad layout, a triangle of the wrong length, a retired
+discriminant) is refused there by a `PushError` carrying the
 `PushErrorVariant` that names the cause, never accepted and quietly turned
 into a wrong answer.
 
@@ -526,16 +532,16 @@ into a wrong answer.
 
 Attach a `PhotometryConfig` to recover the absolute magnitude *H* and a
 phase-function slope from the observation magnitudes after the orbit is
-solved — the fit has no astrometric partials, so it never touches the
-state. In `AUTO` it climbs a model ladder — H-only → HG12 → HG1G2
-(Muinonen et al. 2010) — admitting the richest model the arc's
+solved: the fit has no astrometric partials, so it never touches the
+state. In `AUTO` it climbs a model ladder: H-only → HG12 → HG1G2
+(Muinonen et al. 2010), admitting the richest model the arc's
 phase-angle coverage supports, and reports the model it actually fitted
 on `model_used`. *H* comes back with an honest 1σ from the fit
 covariance. Each reported magnitude is converted to Johnson V before the
 fit with the MPC Magnitude Bands table; `PhotometryConfig.band_conversions`
 supplies entries the table does not carry, as `{code: (offset_to_v,
 sigma)}`. The LSST codes `Lu Lg Lr Li Lz Ly` carry no MPC conversion and
-are refused by name until supplied — their magnitudes are counted
+are refused by name until supplied; their magnitudes are counted
 (`n_mags_dropped_unconvertible`) and their codes listed (`dropped_bands`),
 and the observations' astrometry is unaffected. Each converted band's
 offset is reported on the result's per-band `offset_applied`.
@@ -557,8 +563,8 @@ if phot is not None and phot.covariance is not None:
     print(f"H = {phot.h:.2f} ± {sigma_h:.2f} mag  (model {phot.model_used.value})")
 ```
 
-`determine` folds the fit onto the result orbit's `photometric` column —
-including the 3×3 covariance over (H, slope1, slope2) — so a fitted orbit
+`determine` folds the fit onto the result orbit's `photometric` column,
+including the 3×3 covariance over (H, slope1, slope2), so a fitted orbit
 handed straight to `generate_ephemeris` reports the H uncertainty in
 `mag_sigma`:
 
@@ -590,10 +596,10 @@ orbits = orbits.set_column(
 )
 ```
 
-Slope variances and \(H\)–slope covariances do **not** drop out: they
+Slope variances and \(H\)-slope covariances do **not** drop out: they
 contract against \(\partial V/\partial\text{slope}\), which vanishes only
 at zero phase angle, so a covariance carrying them reports
-\(\sigma_V > \sigma_H\). SBDB is the common case — a queried orbit
+\(\sigma_V > \sigma_H\). SBDB is the common case: a queried orbit
 carries \(\mathrm{diag}(\sigma_H^2, \sigma_G^2, 0)\), so for Apophis
 (\(\sigma_H = 0.19\), \(\sigma_G = 0.11\)) the reported \(\sigma_V\)
 grows with phase angle and is strictly above 0.19 at every nonzero
@@ -614,8 +620,8 @@ orbits = orbits.set_column(
 ```
 
 The two terms are combined as independent. They are not strictly
-independent — a fitted \(\sigma_H\) is conditional on the fitted state,
-because the photometric fit holds the geometry exact — and no joint
+independent: a fitted \(\sigma_H\) is conditional on the fitted state,
+because the photometric fit holds the geometry exact, and no joint
 state↔photometry covariance is computed anywhere in the stack, so there
 is no cross term to add. The resulting \(\sigma_V\) is mildly
 conservative, which is the safe direction.
@@ -631,7 +637,7 @@ eph = empyrean.generate_ephemeris(orbits, observers)
 # Observer states default to the ICRF / SSB construction basis, which is
 # what ephemeris generation and orbit determination require and which is
 # returned untransformed. Pass frame= / origin= when you want the sites
-# somewhere else — e.g. heliocentric ecliptic, for geometry plots:
+# somewhere else, e.g. heliocentric ecliptic, for geometry plots:
 sites = empyrean.get_observer_states(
     ["W84", "F51"], epochs, frame=Frame.ECLIPTICJ2000, origin=Origin.SUN
 )
@@ -641,7 +647,7 @@ print(eph.ephemeris.coordinates.lat.to_numpy())   # Dec (degrees)
 print(eph.ephemeris.mag.to_numpy(zero_copy_only=False))  # apparent V (nullable)
 
 # Orbits carrying a covariance also get, per row, the 6×6 sky-plane
-# covariance over (rho, RA, Dec + rates) in AU / degree units, and the
+# covariance over (rho, RA, Dec + rates) in au / degree units, and the
 # aberrated (light-time corrected) barycentric ICRF state at the
 # photon-emission epoch with its own 6×6 covariance:
 print(eph.ephemeris.coordinates.covariance.to_matrix().shape)      # (N, 6, 6)
@@ -653,10 +659,11 @@ parameter uncertainty the orbit declares, not the conditional: an orbit
 declaring none is unaffected, and any Marsden 3×3, DT / AMRAT variance
 or Δv block widens every sky σ.
 
-`eph.warnings` lists non-fatal generation warnings — e.g. an
-Earth-orientation kernel coverage gap handled by the analytic IAU 2006
-fallback, or rows whose sensitivity chain was skipped — naming the
-affected orbit / observatory / epoch. Empty when the run had nothing
+`eph.warnings` is a table of typed non-fatal generation warnings (`kind`,
+`message`, `orbit_id` and one nullable column per number a kind carries), e.g.
+an Earth-orientation kernel coverage gap handled by the analytic IAU 2006
+fallback, or rows whose sensitivity chain was skipped, naming the
+affected orbit / observatory / epoch. It has no rows when the run had nothing
 to report.
 
 ### Self-perturbing targets
@@ -707,7 +714,7 @@ print(result.sensitivity.stts_array().shape)   # (N, 6, 6, 6)
 
 ### Reading back the mixture
 
-Under `GAUSSIAN_MIXTURE` — and inside `AUTO`'s close-approach windows —
+Under `GAUSSIAN_MIXTURE`, and inside `AUTO`'s close-approach windows,
 the engine splits the input Gaussian and retains the resulting components
 at every close approach where the splitter actually fired. Those
 components come back on `PropagationResult.mixtures`, a flat
@@ -733,7 +740,7 @@ retention rather than a marshaling shortfall:
 - **Depth-0 only.** Only the initial split is retained; recursive AGM
   calls (depth > 0) are not captured.
 - **Only CA epochs where AGM fired.** An orbit that never triggered a
-  split contributes no rows — a `FIRST_ORDER` run yields an empty table,
+  split contributes no rows; a `FIRST_ORDER` run yields an empty table,
   never zero-filled placeholder rows.
 - **Component covariance is the linear map.** Each component's covariance
   is \(\Phi \Sigma_k \Phi^\top\); the second-order mean correction is
@@ -741,7 +748,7 @@ retention rather than a marshaling shortfall:
 - **Retained weights may sum to less than 1.** A sub-Gaussian whose own
   sub-propagation missed the close approach contributes no component, and
   the deficit is not recorded anywhere. Do not assume the weights
-  normalize — sum them and check.
+  normalize; sum them and check.
 
 Note the name: `empyrean.propagation.mixtures.MixtureComponent` is the
 basis-tagged read-back component, a different type from the top-level
@@ -754,7 +761,7 @@ Model finite burns / low-thrust arcs by passing one `ThrustParams` per
 orbit through `propagate`'s `thrust_arcs` keyword (`None` for the
 ballistic orbits). Each `ThrustArc` carries its own thrust, mass,
 specific impulse, steering law (constant-RTN, velocity-tangent, or
-inertial-fixed), and central body — the burn perturbs the trajectory
+inertial-fixed), and central body; the burn perturbs the trajectory
 through the same differentiated dynamics as gravity and the
 non-gravitational forces.
 
@@ -779,16 +786,34 @@ arc = ThrustArc(
 )
 
 # One entry per orbit, positionally aligned with `orbits`. Add per-arc Δv
-# targeting corrections with ThrustParams(arcs=[arc], dv_corrections=[...]).
+# targeting corrections with ThrustParams(arcs=[arc], dv_corrections=[...],
+# dv_frame="icrf"); the frame is required, there is no default.
 result = empyrean.propagate(orbits, epochs, thrust_arcs=[ThrustParams(arcs=[arc])])
 ```
+
+A burn is fitted by handing the same record to the fit. `determine` takes a
+mapping keyed as `initial_orbits`; `refine` and `evaluate` take one
+`ThrustParams`. The seed orbit carries a prior on the burn on its packed joint
+(the thrust axes), and `SolveFor(thrust=["solved"])` opens it:
+
+```python
+burns = ThrustParams(arcs=[arc], dv_corrections=[(0.0, 0.0, 0.0)], dv_frame="icrf")
+fit = empyrean.refine(seed, obs, config=config, thrust_arcs=burns)
+fit.thrust                     # the arcs, the solved corrections, dv_frame
+empyrean.propagate(fit.orbit, epochs, thrust_arcs=[fit.thrust])   # flies the burn
+fits = empyrean.determine(obs, seeds, thrust_arcs={"MyCraft": burns})
+```
+
+A key with no seed orbit, a seed with no observations and a value that is not
+a `ThrustParams` are refused by name. `Session` has no seed orbit and takes no
+record.
 
 ## System handles
 
 Assembling the force model has a fixed per-call cost. `build_system`
 assembles it once for a frozen `{force model, frame, encounter
 floor}` key and returns a `BuiltSystem` you reuse across many
-propagations — the build-once, propagate-many pattern for short-arc
+propagations, the build-once, propagate-many pattern for short-arc
 campaigns. Its `propagate` / `generate_ephemeris` release the GIL, so
 the handle can be shared across threads. A call that disagrees with the
 frozen key is rejected loudly, never silently rebuilt; rebuild the
@@ -797,12 +822,12 @@ handle after any `initialize()` / data reload.
 The same handle serves orbit determination: `determine` / `evaluate` /
 `refine` mirror the module-level `empyrean.determine` /
 `empyrean.evaluate` / `empyrean.refine` argument for argument, which is
-the measure-and-extend loop — assemble once, refine many. Build that
+the measure-and-extend loop: assemble once, refine many. Build that
 handle with `od_system(force_model)` rather than `build_system`: a fit
 picks its own integration frame and encounter floor, and the
 frame is *not* the one the propagation examples freeze, so a
 `frame="icrf"` handle is refused on the OD path with a frame-mismatch
-error. `ODConfig.auto_force_model` is refused too — it lets the fit
+error. `ODConfig.auto_force_model` is refused too: it lets the fit
 re-pick its own tier part-way through, which no frozen handle can
 follow.
 
@@ -832,7 +857,7 @@ for arc in arcs:
 ## Impact probability and B-plane geometry
 
 For each detected close approach, you can ask the propagator for an
-impact-probability assessment or a full B-plane breakdown — and run
+impact-probability assessment or a full B-plane breakdown, and run
 several uncertainty methods side-by-side on the same encounter:
 
 ```python
@@ -846,29 +871,39 @@ ips = empyrean.compute_impact_probabilities(
     orbits,
     end_epoch=end_epoch,
     methods=[UncertaintyMethod.FIRST_ORDER, UncertaintyMethod.SECOND_ORDER],
-)
+).probabilities
 ips.epochs.scale                    # "tdb"
 second = ips.where(pc.field("method") == "second_order")
 second.ip_second_order.to_numpy(zero_copy_only=False)   # nullable
-ips.ip_linear.to_numpy()            # always populated
+ips.ip_linear.to_numpy()            # NaN on Monte Carlo rows, which carry ip_mc
 
-bps = empyrean.compute_b_planes(orbits, end_epoch, [UncertaintyMethod.SECOND_ORDER])
+bps = empyrean.compute_b_planes(orbits, end_epoch, [UncertaintyMethod.SECOND_ORDER]).b_planes
 print(bps.b_dot_t_km.to_numpy())    # B·T (km)
 print(bps.b_dot_r_km.to_numpy())    # B·R (km)
 print(bps.semi_major_3sig_km.to_numpy(zero_copy_only=False))  # 3σ semi-major
 ```
 
-Returns typed `ImpactProbabilities` and `BPlanes` quivr tables — one
+Returns an `ImpactProbabilityResult` / `BPlaneResult`: the typed
+`ImpactProbabilities` / `BPlanes` quivr table (`.probabilities`,
+`.b_planes`), one
 row per (method × orbit × body) encounter, with the closest-approach
 time as an embedded `Epochs` sub-table so `.to_utc()` / `.to_tdb()`
 just works.
 
-Each entry carries its own parameters — methods in one call never share
-them. `Auto` is the adaptive method: it escalates the covariance
-treatment over each close-approach window and relaxes it elsewhere,
-choosing among first-order, second-order, and the adaptive Gaussian
-mixture. Pass the `Auto` dataclass instead of the enum to tune its κ band
-edges and mixture knobs, and those are the values the engine runs with:
+Each entry carries its own parameters: methods in one call never share them.
+`Auto` is the adaptive method. Each row is first order where the linear
+covariance holds; inside a close-approach window whose linear impact
+probability opens a second pass it is second order or the adaptive Gaussian
+mixture, by the window's periapsis-distance index; and a row whose expansion
+cannot be trusted climbs to Monte Carlo. That run starts at 1,000 members and
+at least doubles until its moments settle to 0.1 in natural-log variance, or
+stops at 16,000 members. Such a row can take hundreds or thousands of times
+longer than a first-order one; naming a method explicitly keeps the cost
+fixed, and the default, first order, never climbs. `Auto` takes no settings:
+the engine decides which rung each row carries and why, and `propagate`
+returns that decision beside the states (`result.auto_decisions`,
+`result.auto_windows`, `result.auto_row_bases`). Passing a threshold such as
+`Auto(threshold_first=0.05)` raises a `TypeError` that names the argument.
 
 ```python
 from empyrean import Auto, MonteCarlo
@@ -877,26 +912,25 @@ ips = empyrean.compute_impact_probabilities(
     orbits,
     end_epoch=empyrean.Epochs.from_mjd([63000.0], scale="tdb"),
     methods=[
-        Auto(threshold_first=0.05, threshold_mixture=5.0, gmm_max_depth=4),
+        Auto(),
         MonteCarlo(n_samples=1_000, seed=7),   # each sample is a full propagation
     ],
-)
+).probabilities
 # ip_agm is populated when the mixture refinement fired; a null means it
-# was a no-op, so use ip_agm when finite and ip_linear otherwise. Never
-# back-fill it — the null is what distinguishes "ran" from "no-op".
+# was a no-op, so use ip_agm when finite and ip_linear otherwise (ip_mc on a
+# Monte Carlo row). Never back-fill it; the null is what distinguishes "ran"
+# from "no-op".
 print(ips.ip_agm.to_numpy(zero_copy_only=False))
 print(ips.agm_components.to_numpy(zero_copy_only=False))
 ```
 
-`UncertaintyMethod.AUTO` (or `"auto"`) selects the same method with the
-engine-default thresholds; a default-constructed `Auto()` is identical
-to it.
+`UncertaintyMethod.AUTO` (or `"auto"`) selects the same method as `Auto()`.
 
 Each `ImpactProbabilities` row also carries the geodetic impact point
 (latitude / longitude / altitude on the body's reference ellipsoid;
-null when no surface projection is available; the latitude and longitude are
-known to be wrong in this release), the 95% binomial
-confidence half-width on `ip_mc`, the second-order corrected mean miss
+null when no surface projection is available), the two-sided 95%
+confidence interval on `ip_mc` (`mc_interval_lo`, `mc_interval_hi`; sampling
+error only, not symmetric about `ip_mc`), the second-order corrected mean miss
 distance, 1σ miss-distance uncertainty, and skewness, the
 closest-approach distance gradient and 6×6 Hessian with respect to the
 initial state, and the adaptive Gaussian-mixture component count.
@@ -904,20 +938,18 @@ initial state, and the adaptive Gaussian-mixture component count.
 ## Observation planning
 
 Given an orbit that already carries a covariance, `evaluate_plan` ranks
-candidate follow-up observations by how much each one would tighten it —
+candidate follow-up observations by how much each one would tighten it,
 before you spend the telescope time:
 
 ```python
 import empyrean
-from empyrean import Epochs, PlannedObservation, transform_orbits
+from empyrean import Epochs, PlannedObservation
 
 fit = empyrean.determine(obs).single()     # any orbit carrying a covariance will do
 
-# The planner consumes a Cartesian, barycentric covariance and converts
-# neither, so both are required. `transform_orbits` does both and carries the
-# orbit's whole joint through; the origin half is a pure translation, so the
-# covariance and its metrics come across unchanged.
-orbit = transform_orbits(fit.orbit, "cartesian", origin="SSB")
+# The planner restates the orbit as Cartesian about the barycentre itself,
+# covariance included, so the fit goes in as it is.
+orbit = fit.orbit
 t0 = float(orbit.coordinates.epochs.mjd_tdb()[0])
 
 plan = empyrean.evaluate_plan(
@@ -940,22 +972,22 @@ plan.candidates.best_by_information_gain(3).obs_code.to_pylist()
 ```
 
 `plan.metrics` is a two-row `PlanMetrics` table with a `stage` column
-(`"prior"` / `"posterior"`) plus the five covariance summary metrics —
+(`"prior"` / `"posterior"`) plus the five covariance summary metrics,
 RSS position and velocity σ, the 1σ position-ellipsoid semi-axes, and
 `log_det`. Keeping it a table means plans concatenate and join like any
 other output; `prior()` / `posterior()` are the one-row views.
 
-`plan.candidates` is a `PlanCandidates` quivr table — one row per
+`plan.candidates` is a `PlanCandidates` quivr table, one row per
 candidate, carrying `marginal_volume_reduction` (the per-dimension
 generalized-variance ratio `(det Σ_post / det Σ_prior)^(1/6)` over the
-6×6 state covariance — a D-optimality score normalized to one dimension,
+6×6 state covariance, a D-optimality score normalized to one dimension,
 so it reads as a linear scale factor; the 1σ ellipsoid volume ratio is
 that value cubed), the fractional position-σ improvement, and the running
 covariance metrics after that candidate and every one folded before it.
 `plan.ephemeris` is the predicted sky position at each optical
 candidate's epoch, with the epoch as an embedded `Epochs` sub-table; an
 optical row's `index` is its row there. A radar row has no epoch of its
-own — its `index` is its rank among the radar candidates, ordered by
+own; its `index` is its rank among the radar candidates, ordered by
 epoch.
 
 Rows come back in ascending epoch order, and each candidate's marginal
@@ -967,13 +999,13 @@ than standalone candidate value. To compare candidates head to head,
 evaluate a one-candidate plan for each.
 
 `observable` means different things per kind. On an optical row it is a
-real engine verdict — today a solar-elongation test and nothing else,
+real engine verdict, today a solar-elongation test and nothing else,
 since the target's absolute magnitude does not reach the planner, so the
 limiting-magnitude filter cannot fire. On a radar row it is always
 `True`: no radar feasibility test runs here, not even the antenna
 elevation limit, so `True` means "not assessed". Either way the filters
 are engine-set and not caller-configurable, and `observable` **does not
-gate the fold** — an unobservable candidate still contributes to
+gate the fold**: an unobservable candidate still contributes to
 `posterior` and to every later `cumulative_*` row. What does gate it is
 whether the engine could compute the candidate's observation partials; a
 candidate for which it could not reports a `marginal_volume_reduction` of
@@ -981,25 +1013,37 @@ exactly 1 and leaves the covariance untouched. `observable_only()` filters
 rows, not information; to price the observable subset, drop those
 candidates from the plan and evaluate again.
 
-Not exposed in this release, recorded so the omissions are not mistaken
-for oversights: the non-gravitational planning variant that solves over
-state ⊕ (A1, A2, A3) and reports the σ(A2) tightening a radar campaign
-buys, batch plan evaluation across many orbits, and the encounter
-B-plane. An orbit carrying non-gravitational parameters is accepted and
-evaluated state-only — the acceleration still acts in the dynamics, but
-the solve-for set stays 6×6 and no σ(A2) is reported.
+Not exposed: batch plan evaluation across many orbits and the encounter
+B-plane. An orbit carrying fitted parameters goes through the same
+`evaluate_plan` and is planned over its state and every parameter it
+declares (`PlanResult.active_width`); each planned row is weighted by
+`PlanningConfig.weighting` and states its `weighting_catalog` and `weighting_program`.
+
+`PlanResult` also carries `log_det_gain` (the expected prior-to-posterior change
+in ln det Σ of the state block, in nats), `survival` (what the plan's
+encounters may have destroyed of the object: `destruction_probability` is the
+best estimate and `destruction_probability_upper` the bound decisions read;
+`None` for a plan with no such encounter, never a zero probability),
+`escalation_triggers` (every certifier that condemned a cheaper rung under
+`Auto`), `branch_gains` (the outcomes `log_det_gain` is the expectation over),
+`planning_warnings`, `resolved_method`, `report_epoch` and `prior_epoch`. The
+rows of `PlanCandidates` and `VisibilityPoints` carry `destruction_probability`,
+`destruction_probability_upper`, `destruction_probability_rung` (the covariance
+kind it was read on) and `destruction_probability_conditioned` (whether the
+covariance is conditioned on survival); each is null where no encounter may have
+destroyed the object.
 
 ### Observability (the night product)
 
 `compute_visibility` surveys an orbit against a set of ground sites and
 reports, per site and per local night, the twilight epochs, the local
 solar midnight, the observable windows, and an anchor epoch under each
-policy — nearest to midnight, midnight, transit, or an explicit UTC —
+policy (nearest to midnight, midnight, transit, or an explicit UTC),
 with its circumstances: altitude, azimuth, the Moon's altitude, azimuth
 and illuminated fraction, the predicted magnitude, and the sky
 covariance. Unlike `evaluate_plan`, it reads the whole
-`ObservatoryConfig` — the elevation and darkness gates and the twilight
-thresholds — so a `VisibilityPoints` row's `observable` is the
+`ObservatoryConfig` (the elevation and darkness gates and the twilight
+thresholds), so a `VisibilityPoints` row's `observable` is the
 conjunction of all four site gates (elongation, magnitude, elevation,
 darkness), the site-aware verdict plan evaluation cannot give.
 
@@ -1033,9 +1077,9 @@ vis.anchors.to_dataframe()     # one Moon-aware anchor per policy, with its join
 vis.points.to_dataframe()      # per-epoch gates + Moon geometry
 ```
 
-`compute_visibility` returns a `VisibilityResult` with five quivr tables —
+`compute_visibility` returns a `VisibilityResult` with five quivr tables,
 `points`, `windows`, `nights`, `anchors`, and the per-site
-`observatories` — joining on `orbit_id` / `obs_code` (and `night_index`
+`observatories`, joining on `orbit_id` / `obs_code` (and `night_index`
 for a night's windows and anchors). Each anchor carries its sky
 covariance as a packed joint, so an anchor's on-sky uncertainty reads
 back the same way a fitted orbit's does.
@@ -1050,7 +1094,7 @@ waveform bandwidth and the effective SNR.
 
 Leave `radar_snr` at `None` and the SNR is derived from a link budget over
 the target's physical properties instead. That path never substitutes a
-value it was not given — a missing property it needs is a loud refusal,
+value it was not given; a missing property it needs is a loud refusal,
 and anything it *derived or adjusted* comes back on `radar_provenance`.
 Supplying an SNR selects the other request shape, so the link-budget
 inputs are refused alongside it rather than dropped:
@@ -1071,13 +1115,13 @@ plan = empyrean.evaluate_plan(
 )
 plan.candidates.radar_provenance.to_pylist()
 # [['diameter derived from H + p_V',
-#   'spin period unknown — coherent integration uncapped']]
+#   'spin period unknown; coherent integration uncapped']]
 ```
 
 ## Reading and writing files
 
 `empyrean.io` writes orbits, ephemerides, events, and residuals to
-parquet / JSON / CSV, and reads orbits back.
+parquet / JSON / CSV, and reads orbits and events back.
 
 ```python
 empyrean.io.write_orbits_parquet("orbits.parquet", fits.orbits)
@@ -1087,22 +1131,28 @@ empyrean.io.write_residuals_parquet("residuals.parquet", fits.residuals)
 orbits = empyrean.io.read_orbits_parquet("orbits.parquet")
 orbits = empyrean.io.read_orbits_json("orbits.json")
 
+# Events and ephemerides: write_events_{parquet,json,csv}, read_events_{parquet,json,csv},
+# write_ephemeris_{parquet,json,csv}.
+empyrean.io.write_events_parquet("events.parquet", result.events)
+empyrean.io.write_ephemeris_parquet("ephemeris.parquet", eph.ephemeris)
+events = empyrean.io.read_events_parquet("events.parquet")
+
 # CSV is the flat state-only projection: `write_orbits_csv` refuses an orbit
 # whose fit solved parameters beyond the state, naming it, rather than
 # writing it short.
 ```
 
 Neither writer projects. The residual writers marshal every column of
-`ObservationResults` across the boundary — join keys, rejection
+`ObservationResults` across the boundary: join keys, rejection
 attribution, influence diagnostics, sky-motion decomposition and radar
-block included — for a 36-column file (the table's 35 plus a `has_radar`
+block included, for a 54-column file (the table's 53 plus a `has_radar`
 flag), identical across all three formats; `rejection_reason` and
 `radar_kind` are written as names rather than integer codes, and a
 non-computable number is a literal `NaN` in CSV and `null` in JSON.
 
 Parquet and JSON round-trip the orbit's full packed joint; CSV carries the
 state 6×6 only. The packed joint rides the orbit as its `covariance`
-column — the layout, the packed lower triangle and the tags — so a fitted
+column: the layout, the packed lower triangle and the tags, so a fitted
 orbit written to parquet or JSON round-trips carrying the whole joint the
 fit computed rather than its diagonal blocks, and reads back ready to
 re-feed. CSV is a flat scalar row shape that cannot express the layout
@@ -1129,9 +1179,9 @@ assert len(result.events.summary) == 0
 
 Measured on a 64-orbit, covariance-free, two-epoch Standard-tier batch,
 single-threaded over a 400-day arc: **272 ms with detection on, 185 ms
-with it off — 1.47x**.
+with it off, 1.47x**.
 
-**State accuracy is unchanged** — the propagated states, their
+**State accuracy is unchanged**: the propagated states, their
 covariance and the STM come back bit-for-bit identical either way,
 because detection is observation and not dynamics. **What is gone is
 everything the detectors produce**: no events, no close approaches, and
@@ -1144,14 +1194,12 @@ normally.
 
 `EventConfig` also carries `dense_origin` (`"bodycentric"` or
 `"barycentric"`) and `capture_criterion` (`"population"`, `"individual"`
-or `"energy_only"`); both were silently dropped at the boundary until
-now, and an unrecognised value for either is now refused rather than
-ignored.
+or `"energy_only"`); an unrecognised value for either is refused.
 
 ## When a batch fails, it names the orbit
 
 A batch call takes N orbits and M epochs and fails as a whole. When the
-failure belongs to one orbit, the exception says which — so the
+failure belongs to one orbit, the exception says which, so the
 offending row is read off the failure instead of found by re-running the
 batch one orbit at a time.
 
@@ -1165,9 +1213,37 @@ except Exception as e:
 The three attributes are set on every exception raised from an engine
 failure, `None` included, so a caller reads them directly rather than
 guarding each access with `getattr`. They are `None` together when the
-failure belongs to no single orbit — an empty epoch grid, a missing
+failure belongs to no single orbit: an empty epoch grid, a missing
 kernel, a config the whole call was refused on. `orbit_id` is the id from
 the batch you passed, so it joins directly against the rows you sent.
+
+## When an observation file is refused, it names the line
+
+A refused ADES or 80-column file raises `empyrean.AdesParseError`, a
+`ValueError`, with the refusal as attributes.
+
+```python
+try:
+    obs, radar = empyrean.read_ades("arc.psv")
+except empyrean.AdesParseError as e:
+    print(e.kind, e.line, e.column, e.value)   # unknown_column 3 foo None
+```
+
+`kind` names the refusal, `line` and `column` say where, and `value` is the
+text that could not be read; each is `None` when the refusal does not state
+it.
+
+A plan's `PlanResult.warnings` is the table of propagation warnings its
+flights raised, the same table `propagate` returns.
+
+## Other functions
+
+- `empyrean.get_states(target, center, epochs, frame=Frame.ECLIPTICJ2000)`: Cartesian states of a body from the SPK ephemeris, as `CartesianCoordinates`.
+- `empyrean.query_horizons(names, observer, epochs)`: observer-table ephemerides from JPL Horizons (topocentric RA/Dec, range, rates, light time, phase angle, elongation, heliocentric distance, V magnitude).
+- `empyrean.query_horizons_vectors(command, epoch)`: the SSB-centred ICRF Cartesian state vector at one epoch. Both `query_horizons*` functions take `cache_dir=` to cache responses.
+- `empyrean.default_data_dir()`: the data directory empyrean uses, from `EMPYREAN_DATA_DIR` if set, else the platform default under "Data files".
+- `empyrean.versions()` and `empyrean.version_string()`: the versions of the engine components the package was built against, as a dict and as one line per component; a component built from a commit carries `<tag>+<sha>`.
+- `empyrean.eigenvector_max_6x6(matrix)`: the largest eigenvalue and its unit eigenvector for a 6×6 symmetric matrix.
 
 ## Data files
 
@@ -1178,14 +1254,14 @@ installation dependencies; the remainder download on first use.
 
 | Package | File | Size |
 |---------|------|------|
-| `naif-de440` | `de440.bsp` | 114 MB |
-| `jpl-small-bodies-de441-n16` | `sb441-n16.bsp` | 616 MB |
-| `naif-eop-high-prec` | `earth_latest_high_prec.bpc` | 5 MB |
-| `naif-eop-historical` | `earth_620120_*.bpc` | 5 MB |
-| `naif-eop-predict` | `earth_*_predict.bpc` | 1 MB |
-| `mpc-obscodes` | `obscodes_extended.json` | 266 KB |
+| `naif-de440` | `de440.bsp` | 120 MB |
+| `jpl-small-bodies-de441-n16` | `sb441-n16.bsp` | 646 MB |
+| `naif-eop-high-prec` | `earth_latest_high_prec.bpc` | about 5 MB |
+| `naif-eop-historical` | `earth_620120_*.bpc` | about 12 MB |
+| `naif-eop-predict` | `earth_*_predict.bpc` | about 15 MB |
+| `mpc-obscodes` | `obscodes_extended.json` | about 274 KB |
 
-empyrean bundles `gm_de440.tpc` (12 KB) in the wheel itself. On
+Sizes are in MB (10^6 bytes). empyrean bundles `gm_de440.tpc` (12 KB) in the wheel itself. On
 `initialize()`, empyrean stages symlinks to these files in the
 platform data directory (`~/.local/share/empyrean/data/` on Linux,
 `~/Library/Application Support/empyrean/data/` on macOS; honors
@@ -1195,9 +1271,9 @@ platform data directory (`~/.local/share/empyrean/data/` on Linux,
 
 | File | Size | When | Source |
 |------|------|------|--------|
-| `moon_pa_de440_*.bpc` | 13 MB | first `initialize()` | NAIF: Moon orientation; the dated release is resolved by the loader's glob |
-| `bias.dat` | 37 MB (a 10 MB archive) | first `initialize()` | JPL: star-catalog debiasing table (Eggl, Farnocchia, Chamberlin & Chesley 2020) |
-| `jwst_rec.bsp` | 121 MB | on demand, for JWST observers | NAIF — JWST ephemeris |
+| `moon_pa_de440_*.bpc` | about 13 MB | first `initialize()` | NAIF: Moon orientation; the dated release is resolved by the loader's glob |
+| `bias.dat` | about 37 MB | first `initialize()` | JPL: star-catalog debiasing table (Eggl, Farnocchia, Chamberlin & Chesley 2020) |
+| `jwst_rec.bsp` | about 145 MB | on demand, for JWST observers (attach with `empyrean.initialize(spk=["jwst_rec.bsp"])`) | NAIF: JWST ephemeris |
 
 Any of these can be relocated by pointing `EMPYREAN_DATA_DIR` at a
 directory holding them.
@@ -1205,7 +1281,7 @@ directory holding them.
 **Provisioning up front**
 
 `empyrean.download_data()` provisions a usable data directory and does
-nothing else — it does not build a context or load anything. It is
+nothing else; it does not build a context or load anything. It is
 idempotent: files already present are kept, only what is missing is
 fetched, and whatever the installed B612 wheels supply is staged from
 disk with zero network access. It returns the directory it provisioned.
@@ -1216,12 +1292,15 @@ path = empyrean.download_data()            # or download_data(data_dir=...)
 
 **Running offline**
 
-`empyrean.initialize(refresh=False)` resolves the kernel set from the
-data directory alone — no downloads, no staleness checks. If anything is
-missing it raises `FileNotFoundError` naming *every* absent file, both in
-the message and as a `missing_data_files` list on the exception, so one
-run tells you exactly what to stage. There is no partial load and no
-quiet fall back to a smaller force model.
+`empyrean.initialize(refresh=False)` resolves the kernel set from the data
+directory alone: no downloads, no staleness checks. If anything is missing
+it raises `FileNotFoundError` naming *every* absent file, both in the
+message and as a `missing_data_files` list on the exception, so one run
+tells you exactly what to stage. There is no partial load and no quiet fall
+back to a smaller force model. The exception is the pair `eopc04.1962-now`
+and `finals2000A.all`, which only fits read: a directory with neither loads
+and propagates, and each fit of ground observations is then refused, naming
+both.
 
 ```python
 try:
@@ -1233,13 +1312,13 @@ except FileNotFoundError as e:
 Setting `EMPYREAN_OFFLINE=1` in the environment applies the same policy
 to every `initialize()` in the process and announces itself on stderr. It
 is a floor, not a switch: it can turn network access off, never back on.
-`download_data()` has no offline form — reaching the network is the
-whole call — so under the floor it refuses rather than provisioning
+`download_data()` has no offline form: reaching the network is the
+whole call, so under the floor it refuses rather than provisioning
 anyway.
 
 A fetch that was attempted and failed is missing data, not an I/O
 fault: the message leads with `"Data download failed: "` and names the
-failing kernel by URL. The two shapes are distinguishable — a
+failing kernel by URL. The two shapes are distinguishable: a
 populated `missing_data_files` is a named set the directory does not
 have with no fetch attempted, while the download prefix is an
 acquisition that was tried and did not land. The remedy for the second
@@ -1257,8 +1336,8 @@ See [the validation notes](https://github.com/Empyrean-Dynamics/empyrean#validat
 
 empyrean performs numerical computations used in planetary-science
 and mission-planning contexts. Outputs should not be used as the sole
-basis for any decision — including but not limited to impact
-monitoring, mission planning, collision avoidance, or navigation —
+basis for any decision (including but not limited to impact
+monitoring, mission planning, collision avoidance, or navigation)
 without independent verification. See the LICENSE file shipped with
 this package for the full terms.
 
@@ -1266,9 +1345,9 @@ this package for the full terms.
 
 empyrean is **dual-licensed**:
 
-- **Wrapper / binding source code** — the Rust API surface, C-ABI
+- **Wrapper / binding source code** (the Rust API surface, C-ABI
   bindings, and Python wrapper sources in the
-  [main repository](https://github.com/Empyrean-Dynamics/empyrean) —
+  [main repository](https://github.com/Empyrean-Dynamics/empyrean))
   is licensed under the
   [BSD 3-Clause License](https://github.com/Empyrean-Dynamics/empyrean/blob/main/LICENSE-BSD).
 - **This Python wheel** (and any other pre-compiled binary
@@ -1282,12 +1361,12 @@ The BSD-3 grant covers **only the binding / integration layers**
 in the public repository. The propagation engine, orbit-
 determination engine, and automatic-differentiation library are
 proprietary closed-source components distributed only inside the
-compiled wheel — the wrapper sources call into them through
+compiled wheel; the wrapper sources call into them through
 stable internal APIs but do not contain their implementations.
 Cloning the repository will not let you build a working empyrean
 from source; install the published wheel.
 
-Copyright © 2024–2026 Joachim Moeyens. All rights reserved.
+Copyright © 2024-2026 Joachim Moeyens. All rights reserved.
 
 ## Links
 

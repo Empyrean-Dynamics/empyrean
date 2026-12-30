@@ -28,10 +28,12 @@ The package the skill documents is installed by the agent from PyPI
 (`pip install empyrean`) when a task calls for it. The Python, Rust, C and
 CLI wrappers are BSD-3-Clause; the engine they call ships inside the wheel
 as a prebuilt, proprietary binary. The package contacts only the data
-sources a task asks for (JPL, the Minor Planet Center, NAIF): there is no
+sources a task asks for (JPL, the Minor Planet Center, NAIF, and the IERS and
+the US Naval Observatory for Earth orientation): there is no
 account, no key and no telemetry. The first call in a fresh environment
-downloads two files, 23 MB over the network and 50 MB on disk (a Moon-orientation
-kernel and a star-catalog debiasing table); with `EMPYREAN_OFFLINE=1` it
+downloads four files, 32 MB over the network and 59 MB on disk (a Moon-orientation
+kernel, a star-catalog debiasing table and two tables of Earth-orientation
+errors); with `EMPYREAN_OFFLINE=1` it
 runs with no network at all and fails loudly rather than degrading.
 
 ## Validation

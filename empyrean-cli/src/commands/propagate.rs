@@ -80,12 +80,14 @@ pub struct PropagateArgs {
     /// (finite burns / low-thrust). Applied to every orbit in the batch.
     /// Schema: `{ "arcs": [{ "start_mjd", "end_mjd", "scale", "thrust_n",
     /// "mass_kg", "isp_s"?, "steering", "sharpness", "central_body" }],
-    /// "dv_corrections"? }`. `scale` is `"utc"` or `"tdb"`. An MJD carries
+    /// "dv_corrections"?, "dv_frame"? }`. `scale` is `"utc"` or `"tdb"`. An MJD carries
     /// no scale, so it is stated and the arc times convert to TDB once at
     /// the FFI boundary. `steering` is
     /// `{ "type": "constant_rtn", "alpha_rad", "beta_rad" }`,
     /// `{ "type": "velocity_tangent" }`, or `{ "type": "inertial_fixed",
-    /// "direction": [x, y, z] }`; `central_body` is a NAIF body code
+    /// "direction": [x, y, z], "frame": "icrf" }`. That `frame`, and `dv_frame`
+    /// whenever `dv_corrections` is given, is `"icrf"` or `"ecliptic_j2000"`
+    /// and has no default. `central_body` is a NAIF body code
     /// (10 = Sun, 399 = Earth, 301 = Moon); `isp_s` omitted = constant
     /// mass. Runs in-process; the daemon fast path is skipped when this
     /// is set so the thrust is never silently dropped.

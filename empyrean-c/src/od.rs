@@ -1103,9 +1103,9 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// [`EmpyreanEventConfig`](crate::propagate::EmpyreanEventConfig) grew
 /// 40 → 56 bytes by value, shifting every field after `events` in
 /// [`EmpyreanPropagationConfig`](crate::propagate::EmpyreanPropagationConfig)
-/// (296 → 312) and
+/// (256 → 272) and
 /// [`EmpyreanEphemerisConfig`](crate::ephemeris::EmpyreanEphemerisConfig)
-/// (320 → 336); this is a layout break and `EMPYREAN_ABI_VERSION` must
+/// (264 → 280); this is a layout break and `EMPYREAN_ABI_VERSION` must
 /// move with the next version bump.
 ///
 /// The shifted offsets, for a consumer re-deriving a hand-mirrored

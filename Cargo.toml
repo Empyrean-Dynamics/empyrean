@@ -21,6 +21,24 @@ members = [
 # ignored rather than rejected. Such a block is a local override and is
 # never committed.
 
+# The profile every Rust test leg of the hosted workflow runs under
+# (`cargo test --profile ci`). Optimised, because the engine's tests (the
+# `empyrean-c` unit tests link it statically) run many times slower
+# unoptimised than the job limits allow; with debug assertions and overflow
+# checks on, because those are what a plain `cargo test` would have checked.
+# It differs from `release` in the link: `release` links with fat LTO and
+# one codegen unit so the published library is bit-identical to the core
+# validation build, which no test needs and a four-core runner cannot
+# afford. The wrapper and command-line tests load the `release` library the
+# job builds first (EMPYREAN_LIB), not anything built under this profile.
+[profile.ci]
+inherits = "release"
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 256
+
 # Release profile for the published cdylib (empyrean-c → libempyrean.dylib /
 # .so / .dll), the empyrean-py PyO3 wheel, and the empyrean-cli binary.
 # Symbols are stripped so the only names visible in the dynamic symbol

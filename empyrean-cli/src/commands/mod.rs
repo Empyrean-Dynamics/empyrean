@@ -6,10 +6,12 @@ pub mod fit_controls;
 pub mod fit_settings;
 pub mod impacts;
 pub mod init;
+pub mod planning_args;
 pub mod propagate;
 pub mod query;
 pub mod refine;
 pub mod show;
+pub mod visibility;
 
 use std::path::{Path, PathBuf};
 
@@ -393,6 +395,16 @@ pub fn finite_mjd(s: &str) -> Result<f64, String> {
         Ok(v)
     } else {
         Err(format!("'{s}' is not a finite MJD"))
+    }
+}
+
+/// A clap value parser for a number that must be finite and greater than zero.
+pub fn positive_number(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("'{s}' is not a number"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("'{s}' must be a finite number greater than zero"))
     }
 }
 

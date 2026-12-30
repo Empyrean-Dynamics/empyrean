@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arrow::array::{
-    ArrayRef, Float64Array, Int64Array, LargeListBuilder, LargeStringArray, UInt64Array,
+    ArrayRef, BooleanArray, Float64Array, Int64Array, LargeListBuilder, LargeStringArray,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -36,6 +37,7 @@ pub enum Column {
     F64(Vec<Option<f64>>),
     I64(Vec<Option<i64>>),
     U64(Vec<Option<u64>>),
+    Bool(Vec<Option<bool>>),
     ListF64(Vec<Option<Vec<f64>>>),
 }
 
@@ -46,6 +48,7 @@ impl Column {
             Self::F64(v) => v.len(),
             Self::I64(v) => v.len(),
             Self::U64(v) => v.len(),
+            Self::Bool(v) => v.len(),
             Self::ListF64(v) => v.len(),
         }
     }
@@ -57,6 +60,7 @@ impl Column {
             Self::F64(_) => DataType::Float64,
             Self::I64(_) => DataType::Int64,
             Self::U64(_) => DataType::UInt64,
+            Self::Bool(_) => DataType::Boolean,
             Self::ListF64(_) => item(DataType::Float64),
         }
     }
@@ -67,6 +71,7 @@ impl Column {
             Self::F64(v) => Arc::new(Float64Array::from(v.clone())),
             Self::I64(v) => Arc::new(Int64Array::from(v.clone())),
             Self::U64(v) => Arc::new(UInt64Array::from(v.clone())),
+            Self::Bool(v) => Arc::new(BooleanArray::from(v.clone())),
             Self::ListF64(v) => {
                 let mut b = LargeListBuilder::new(arrow::array::Float64Builder::new());
                 for row in v {
@@ -92,6 +97,7 @@ impl Column {
             Self::F64(v) => v[i].map_or("null".into(), json_number),
             Self::I64(v) => v[i].map_or("null".into(), |x| x.to_string()),
             Self::U64(v) => v[i].map_or("null".into(), |x| x.to_string()),
+            Self::Bool(v) => v[i].map_or("null".into(), |x| x.to_string()),
             Self::ListF64(v) => v[i].as_ref().map_or("null".into(), |xs| {
                 format!(
                     "[{}]",
@@ -111,6 +117,7 @@ impl Column {
             Self::F64(v) => v[i].map_or(String::new(), csv_number),
             Self::I64(v) => v[i].map_or(String::new(), |x| x.to_string()),
             Self::U64(v) => v[i].map_or(String::new(), |x| x.to_string()),
+            Self::Bool(v) => v[i].map_or(String::new(), |x| x.to_string()),
             Self::ListF64(_) => {
                 let j = self.json(i);
                 if j == "null" {
@@ -268,6 +275,7 @@ mod tests {
             .with("name", Column::Str(vec![Some("a,b".into()), None]))
             .with("x", Column::F64(vec![Some(0.1), Some(f64::NAN)]))
             .with("n", Column::U64(vec![Some(3), None]))
+            .with("flag", Column::Bool(vec![Some(true), Some(false)]))
             .with("v", Column::ListF64(vec![Some(vec![1.0, 2.5]), None]))
     }
 
@@ -284,9 +292,9 @@ mod tests {
     fn csv_quotes_and_spells_non_finite_numbers() {
         let c = sample().to_csv();
         let mut lines = c.lines();
-        assert_eq!(lines.next(), Some("name,x,n,v"));
-        assert_eq!(lines.next(), Some("\"a,b\",0.1,3,\"[1,2.5]\""));
-        assert_eq!(lines.next(), Some(",NaN,,"));
+        assert_eq!(lines.next(), Some("name,x,n,flag,v"));
+        assert_eq!(lines.next(), Some("\"a,b\",0.1,3,true,\"[1,2.5]\""));
+        assert_eq!(lines.next(), Some(",NaN,,false,"));
     }
 
     #[test]
@@ -300,7 +308,8 @@ mod tests {
             .collect();
         assert_eq!(types[0], "LargeUtf8");
         assert_eq!(types[2], "UInt64");
-        assert!(types[3].starts_with("LargeList"), "{types:?}");
+        assert_eq!(types[3], "Boolean");
+        assert!(types[4].starts_with("LargeList"), "{types:?}");
         assert_eq!(b.num_rows(), 2);
     }
 }

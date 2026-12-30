@@ -69,6 +69,15 @@ enum Command {
     #[command(name = "b-planes")]
     BPlanes(commands::impacts::BPlanesArgs),
 
+    /// When each orbit of a file is observable from a set of sites.
+    ///
+    /// Takes an orbits file, a JSON sites file and a window, and writes the
+    /// tables `empyrean.compute_visibility` returns, each under the name of
+    /// its Python class: `visibility_points`, `visibility_windows`, `nights`,
+    /// `visibility_anchors` and `observatory_summary`. This command always
+    /// runs in this process.
+    Visibility(commands::visibility::VisibilityArgs),
+
     /// Browse output tables: page through a file, or list a directory.
     ///
     /// Reads the Parquet / CSV / JSON the pipeline commands write,
@@ -224,6 +233,7 @@ fn main() -> Result<()> {
         Command::Refine(args) => commands::refine::run(&data, args),
         Command::Impacts(args) => commands::impacts::run_impacts(&data, args),
         Command::BPlanes(args) => commands::impacts::run_b_planes(&data, args),
+        Command::Visibility(args) => commands::visibility::run(&data, args),
         // `show` reads files the pipeline already wrote. It needs no
         // kernels and never loads the engine, so it takes no DataOptions.
         Command::Show(args) => commands::show::run(args),

@@ -13,7 +13,7 @@ use crate::commands::engine_args::{self, DenseArgs, FlightArgs};
 use crate::commands::propagate::{parse_format, parse_uncertainty_method, propagated_to_batch};
 use crate::daemon::protocol::{self, Request, Response};
 use crate::io::output::{self, OutputFormat};
-use crate::io::{orbit_input, warnings};
+use crate::io::{orbit_input, status, warnings};
 
 /// Start the daemon server. Blocks forever (until Shutdown or signal).
 ///
@@ -192,10 +192,11 @@ fn handle_propagate(
     format: OutputFormat,
 ) -> Response {
     let input_pb = input_path.as_ref().map(PathBuf::from);
-    let batch = match orbit_input::load_orbits(object_ids, &input_pb) {
+    let mut batch = match orbit_input::load_orbits(object_ids, &input_pb) {
         Ok(b) => b,
         Err(e) => return Response::err("failed to load orbits", e.to_string()),
     };
+    orbit_input::attach_ids(&mut batch);
 
     let force_model_tier = match parse_force_model(force_model) {
         Ok(f) => f,
@@ -244,15 +245,30 @@ fn handle_propagate(
     {
         return Response::err("failed to write the row refusals", e.to_string());
     }
+    // The per-orbit delivery accounting the in-process command writes and
+    // prints: which orbits delivered, the failures in full, the batch's exit.
+    let status_rows = status::status_rows(&result.outcomes, &batch.orbit_ids);
+    if let Err(e) = status::write_status(dir, "status", &status_rows, format) {
+        return Response::err("failed to write status", e.to_string());
+    }
+    let code = crate::commands::determine::batch_exit_code(
+        status::delivered_count(&status_rows),
+        status_rows.len(),
+    );
 
-    Response::ok(format!(
-        "Propagated {} orbit(s), {} events, {} states, {} warning(s){}",
-        batch.len(),
-        result.events.len(),
-        result.states.len(),
-        result.warnings.len(),
-        warning_lines(&result.warnings),
-    ))
+    Response::batch(
+        format!(
+            "Propagated {} orbit(s), {} events, {} states, {} warning(s){}\n{}{}",
+            batch.len(),
+            result.events.len(),
+            result.states.len(),
+            result.warnings.len(),
+            warning_lines(&result.warnings),
+            status::status_report(&status_rows),
+            warnings::warnings_report(&result.warnings),
+        ),
+        code,
+    )
 }
 
 /// One indented line per warning for the daemon's reply, so the client
@@ -278,10 +294,11 @@ fn handle_ephemeris(
     format: OutputFormat,
 ) -> Response {
     let input_pb = input_path.as_ref().map(PathBuf::from);
-    let batch = match orbit_input::load_orbits(object_ids, &input_pb) {
+    let mut batch = match orbit_input::load_orbits(object_ids, &input_pb) {
         Ok(b) => b,
         Err(e) => return Response::err("failed to load orbits", e.to_string()),
     };
+    orbit_input::attach_ids(&mut batch);
 
     let obs_refs: Vec<&str> = observers.iter().map(|s| s.as_str()).collect();
     let obs_states = match ctx.get_observers(
@@ -325,14 +342,28 @@ fn handle_ephemeris(
         return Response::err("failed to write warnings", e.to_string());
     }
 
-    Response::ok(format!(
-        "Generated ephemeris: {} row(s) for {} orbit(s), {} observer(s), {} warning(s){}",
-        n,
-        batch.len(),
-        observers.len(),
-        result.warnings.len(),
-        warning_lines(&result.warnings),
-    ))
+    let status_rows = status::status_rows(&result.outcomes, &batch.orbit_ids);
+    if let Err(e) = status::write_status(dir, "status", &status_rows, format) {
+        return Response::err("failed to write status", e.to_string());
+    }
+    let code = crate::commands::determine::batch_exit_code(
+        status::delivered_count(&status_rows),
+        status_rows.len(),
+    );
+
+    Response::batch(
+        format!(
+            "Generated ephemeris: {} row(s) for {} orbit(s), {} observer(s), {} warning(s){}\n{}{}",
+            n,
+            batch.len(),
+            observers.len(),
+            result.warnings.len(),
+            warning_lines(&result.warnings),
+            status::status_report(&status_rows),
+            warnings::warnings_report(&result.warnings),
+        ),
+        code,
+    )
 }
 
 fn handle_determine(
@@ -374,25 +405,18 @@ fn handle_determine(
         return Response::err("failed to write determine outputs", e.to_string());
     }
 
-    // A partially or wholly failed batch is a failed request: the caller
-    // gets the per-object reasons rather than a success message that
-    // silently describes fewer objects than it was given.
+    // A partially or wholly failed batch exits 3 or 4 with the per-object
+    // reasons in the reply, as the in-process command does; the outputs are
+    // written either way.
     let delivered = result.delivered_count();
     let total = result.len();
-    if delivered < total {
-        let reasons: Vec<String> = result
-            .failures()
-            .map(|f| format!("{}: {}", f.object_id, f.message))
-            .collect();
-        return Response::err(
-            format!("orbit determination delivered {delivered} of {total} object(s)"),
-            reasons.join("; "),
-        );
-    }
-
-    Response::ok(format!(
+    let mut message = format!(
         "OD complete: {delivered} of {total} object(s) delivered; see fit_summary for per-object detail"
-    ))
+    );
+    for f in result.failures() {
+        message.push_str(&format!("\n    {}: {}", f.object_id, f.message));
+    }
+    Response::batch(message, crate::commands::determine::exit_code_for(&result))
 }
 
 // `propagated_to_batch` lives in `commands::propagate` and is shared by both

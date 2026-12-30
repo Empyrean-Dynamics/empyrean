@@ -1281,8 +1281,7 @@ pub fn run(data: &DataOptions, args: DetermineArgs) -> Result<()> {
         };
         if let Some(resp) = crate::daemon::client::try_request(&request) {
             if resp.success {
-                eprintln!("{}", resp.message);
-                return Ok(());
+                return crate::daemon::client::finish_batch(&resp);
             } else {
                 anyhow::bail!("daemon error: {}", resp.error.unwrap_or_default());
             }

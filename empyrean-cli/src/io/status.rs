@@ -90,27 +90,42 @@ pub fn delivered_count(rows: &[OrbitStatusRow]) -> usize {
     rows.iter().filter(|r| r.status == "delivered").count()
 }
 
-/// Print the per-orbit status table to stderr, then list the failures in
-/// full with their messages. The table is the command's primary accounting
-/// output: one line per input orbit, so a partial run reads as such.
-pub fn report_status(rows: &[OrbitStatusRow]) {
-    eprintln!("\n  {:<24} {:>9} {:>8}", "Orbit", "Status", "Rows");
-    eprintln!("  {}", "-".repeat(43));
+/// The per-orbit status table, then the failures in full with their
+/// messages. The table is the command's primary accounting output: one line
+/// per input orbit, so a partial run reads as such. The in-process command
+/// prints it ([`report_status`]); the daemon sends it in its reply, so a
+/// served run says the same thing.
+pub fn status_report(rows: &[OrbitStatusRow]) -> String {
+    let mut out = format!("\n  {:<24} {:>9} {:>8}\n", "Orbit", "Status", "Rows");
+    out.push_str(&format!("  {}\n", "-".repeat(43)));
     for r in rows {
-        eprintln!("  {:<24} {:>9} {:>8}", r.orbit_id, r.status, r.num_rows);
+        out.push_str(&format!(
+            "  {:<24} {:>9} {:>8}\n",
+            r.orbit_id, r.status, r.num_rows
+        ));
     }
 
     let failures: Vec<&OrbitStatusRow> = rows.iter().filter(|r| r.status == "failed").collect();
     if !failures.is_empty() {
-        eprintln!("\n  {} of {} orbit(s) failed:", failures.len(), rows.len());
+        out.push_str(&format!(
+            "\n  {} of {} orbit(s) failed:\n",
+            failures.len(),
+            rows.len()
+        ));
         for r in &failures {
-            eprintln!(
-                "    {}: {}",
+            out.push_str(&format!(
+                "    {}: {}\n",
                 r.orbit_id,
                 r.error_message.as_deref().unwrap_or("")
-            );
+            ));
         }
     }
+    out
+}
+
+/// Print the per-orbit status report to stderr.
+pub fn report_status(rows: &[OrbitStatusRow]) {
+    eprint!("{}", status_report(rows));
 }
 
 /// Minimal JSON string escaping: quotes, backslash, and the control

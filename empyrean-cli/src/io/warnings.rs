@@ -19,16 +19,23 @@ use crate::io::status::json_escape;
 /// Print each warning to stderr, one line: its kind, the orbit it names and
 /// the engine's message.
 pub fn report_warnings(warnings: &[PropagationWarning]) {
+    eprint!("{}", warnings_report(warnings));
+}
+
+/// The warnings as the text [`report_warnings`] prints, empty when there are
+/// none.
+pub fn warnings_report(warnings: &[PropagationWarning]) -> String {
     if warnings.is_empty() {
-        return;
+        return String::new();
     }
-    eprintln!("\n  {} warning(s):", warnings.len());
+    let mut out = format!("\n  {} warning(s):\n", warnings.len());
     for w in warnings {
         match w.orbit_id() {
-            Some(id) => eprintln!("    [{}] {}: {}", w.kind.name(), id, w.message),
-            None => eprintln!("    [{}] {}", w.kind.name(), w.message),
+            Some(id) => out.push_str(&format!("    [{}] {}: {}\n", w.kind.name(), id, w.message)),
+            None => out.push_str(&format!("    [{}] {}\n", w.kind.name(), w.message)),
         }
     }
+    out
 }
 
 fn json_real(r: f64) -> String {

@@ -71,6 +71,11 @@ pub struct Response {
     pub message: String,
     /// Error detail (only when `success == false`).
     pub error: Option<String>,
+    /// The exit code the command exits with: `0` every item delivered, `3` a
+    /// partial batch, `4` none delivered, the in-process command's contract.
+    /// A reply from an older daemon carries none and reads as `0`.
+    #[serde(default)]
+    pub exit_code: i32,
 }
 
 impl Response {
@@ -79,6 +84,18 @@ impl Response {
             success: true,
             message: message.into(),
             error: None,
+            exit_code: 0,
+        }
+    }
+
+    /// A reply for a batch that ran: the message is the report, the exit code
+    /// is the batch's verdict.
+    pub fn batch(message: impl Into<String>, exit_code: i32) -> Self {
+        Self {
+            success: true,
+            message: message.into(),
+            error: None,
+            exit_code,
         }
     }
 
@@ -87,6 +104,7 @@ impl Response {
             success: false,
             message: message.into(),
             error: Some(error.into()),
+            exit_code: 1,
         }
     }
 }

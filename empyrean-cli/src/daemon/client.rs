@@ -100,3 +100,13 @@ pub fn is_daemon_running() -> bool {
         .map(|r| r.success)
         .unwrap_or(false)
 }
+
+/// Print a served batch's report and exit as the in-process command would:
+/// the reply's exit code is the batch's verdict (`0`, `3` or `4`).
+pub fn finish_batch(resp: &Response) -> anyhow::Result<()> {
+    eprintln!("{}", resp.message);
+    if resp.exit_code != 0 {
+        std::process::exit(resp.exit_code);
+    }
+    Ok(())
+}

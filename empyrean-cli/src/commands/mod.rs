@@ -6,6 +6,7 @@ pub mod fit_controls;
 pub mod fit_settings;
 pub mod impacts;
 pub mod init;
+pub mod plan;
 pub mod planning_args;
 pub mod propagate;
 pub mod query;

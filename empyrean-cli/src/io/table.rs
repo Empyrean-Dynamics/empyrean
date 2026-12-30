@@ -21,7 +21,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use arrow::array::{
     ArrayRef, BooleanArray, Float64Array, Int64Array, LargeListBuilder, LargeStringArray,
-    UInt64Array,
+    LargeStringBuilder, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -39,6 +39,7 @@ pub enum Column {
     U64(Vec<Option<u64>>),
     Bool(Vec<Option<bool>>),
     ListF64(Vec<Option<Vec<f64>>>),
+    ListStr(Vec<Option<Vec<String>>>),
 }
 
 impl Column {
@@ -50,6 +51,7 @@ impl Column {
             Self::U64(v) => v.len(),
             Self::Bool(v) => v.len(),
             Self::ListF64(v) => v.len(),
+            Self::ListStr(v) => v.len(),
         }
     }
 
@@ -62,6 +64,7 @@ impl Column {
             Self::U64(_) => DataType::UInt64,
             Self::Bool(_) => DataType::Boolean,
             Self::ListF64(_) => item(DataType::Float64),
+            Self::ListStr(_) => item(DataType::LargeUtf8),
         }
     }
 
@@ -78,6 +81,19 @@ impl Column {
                     match row {
                         Some(xs) => {
                             xs.iter().for_each(|x| b.values().append_value(*x));
+                            b.append(true);
+                        }
+                        None => b.append(false),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            Self::ListStr(v) => {
+                let mut b = LargeListBuilder::new(LargeStringBuilder::new());
+                for row in v {
+                    match row {
+                        Some(xs) => {
+                            xs.iter().for_each(|x| b.values().append_value(x));
                             b.append(true);
                         }
                         None => b.append(false),
@@ -107,6 +123,15 @@ impl Column {
                         .join(",")
                 )
             }),
+            Self::ListStr(v) => v[i].as_ref().map_or("null".into(), |xs| {
+                format!(
+                    "[{}]",
+                    xs.iter()
+                        .map(|x| format!("\"{}\"", json_escape(x)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }),
         }
     }
 
@@ -118,7 +143,7 @@ impl Column {
             Self::I64(v) => v[i].map_or(String::new(), |x| x.to_string()),
             Self::U64(v) => v[i].map_or(String::new(), |x| x.to_string()),
             Self::Bool(v) => v[i].map_or(String::new(), |x| x.to_string()),
-            Self::ListF64(_) => {
+            Self::ListF64(_) | Self::ListStr(_) => {
                 let j = self.json(i);
                 if j == "null" {
                     String::new()
@@ -277,6 +302,10 @@ mod tests {
             .with("n", Column::U64(vec![Some(3), None]))
             .with("flag", Column::Bool(vec![Some(true), Some(false)]))
             .with("v", Column::ListF64(vec![Some(vec![1.0, 2.5]), None]))
+            .with(
+                "notes",
+                Column::ListStr(vec![Some(vec!["a\"b".into()]), Some(vec![])]),
+            )
     }
 
     #[test]
@@ -292,9 +321,12 @@ mod tests {
     fn csv_quotes_and_spells_non_finite_numbers() {
         let c = sample().to_csv();
         let mut lines = c.lines();
-        assert_eq!(lines.next(), Some("name,x,n,flag,v"));
-        assert_eq!(lines.next(), Some("\"a,b\",0.1,3,true,\"[1,2.5]\""));
-        assert_eq!(lines.next(), Some(",NaN,,false,"));
+        assert_eq!(lines.next(), Some("name,x,n,flag,v,notes"));
+        assert_eq!(
+            lines.next(),
+            Some("\"a,b\",0.1,3,true,\"[1,2.5]\",\"[\"\"a\\\"\"b\"\"]\"")
+        );
+        assert_eq!(lines.next(), Some(",NaN,,false,,[]"));
     }
 
     #[test]
@@ -310,6 +342,7 @@ mod tests {
         assert_eq!(types[2], "UInt64");
         assert_eq!(types[3], "Boolean");
         assert!(types[4].starts_with("LargeList"), "{types:?}");
+        assert_eq!(types[5], "LargeList(LargeUtf8)");
         assert_eq!(b.num_rows(), 2);
     }
 }

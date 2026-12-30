@@ -38,6 +38,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+csv = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # `empyrean show` reads the artifacts the pipeline commands write. It is a
@@ -59,4 +60,3 @@ crossterm = "0.29"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # `show` integration tests write fixtures into a scratch directory.
 tempfile = "3"
-csv = "1"

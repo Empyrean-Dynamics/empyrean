@@ -78,6 +78,25 @@ enum Command {
     /// runs in this process.
     Visibility(commands::visibility::VisibilityArgs),
 
+    /// How much each candidate observation would tighten an orbit.
+    ///
+    /// Takes an orbits file whose orbits carry covariances and a CSV of
+    /// candidate observations, and writes the tables and records
+    /// `empyrean.evaluate_plan` returns, each under the name of its
+    /// Python class: `plan_metrics`, `plan_candidates`, `plan_ephemeris`,
+    /// `plan_survival`, `plan_escalation_triggers`, `plan_branch_gains`,
+    /// `plan_planning_warnings` and `plan_products`, with `plan.json` and
+    /// `warnings.json`. One plan per orbit, every row labelled by orbit id.
+    /// This command always runs in this process.
+    ///
+    /// The candidate file has the columns `kind` (optical or radar),
+    /// `epoch_mjd`, `scale` (utc or tdb), `station`, `sigma_ra_arcsec`,
+    /// `sigma_dec_arcsec`, `receive_station`, `mode` (delay, doppler or
+    /// both), `bandwidth_hz`, `freq_resolution_hz` and `snr`. A column the
+    /// row's kind does not use is empty; a missing required value is refused
+    /// with the row and the column.
+    Plan(commands::plan::PlanArgs),
+
     /// Browse output tables: page through a file, or list a directory.
     ///
     /// Reads the Parquet / CSV / JSON the pipeline commands write,
@@ -234,6 +253,7 @@ fn main() -> Result<()> {
         Command::Impacts(args) => commands::impacts::run_impacts(&data, args),
         Command::BPlanes(args) => commands::impacts::run_b_planes(&data, args),
         Command::Visibility(args) => commands::visibility::run(&data, args),
+        Command::Plan(args) => commands::plan::run(&data, args),
         // `show` reads files the pipeline already wrote. It needs no
         // kernels and never loads the engine, so it takes no DataOptions.
         Command::Show(args) => commands::show::run(args),

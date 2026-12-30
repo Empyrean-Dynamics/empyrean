@@ -308,14 +308,16 @@ pub fn run(data: &DataOptions, args: PropagateArgs) -> Result<()> {
         &result.events,
         args.format,
     ));
-    // The dense points, empty included: the file records that the run was
-    // asked for them (or not), and a reused directory keeps no earlier run's.
-    writes.attempt(output::write_encounters(
-        &args.out_dir,
-        "encounters",
-        &result.encounters,
-        args.format,
-    ));
+    // The dense points are written when the run computed them: a file means
+    // they were asked for, and an empty one means no close approach had any.
+    if args.dense.dense_output {
+        writes.attempt(output::write_encounters(
+            &args.out_dir,
+            "encounters",
+            &result.encounters,
+            args.format,
+        ));
+    }
     writes.attempt(status::write_status(
         &args.out_dir,
         "status",

@@ -179,7 +179,8 @@ impl DenseOriginArg {
 pub struct DenseArgs {
     /// Sample every close approach densely and write the points to
     /// `encounters.<format>`, one row per point, with the state and its
-    /// covariance.
+    /// covariance. The file is written only with this option; an empty one
+    /// means no close approach had any points.
     #[arg(long)]
     #[serde(default)]
     pub dense_output: bool,

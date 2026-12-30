@@ -234,7 +234,9 @@ fn handle_propagate(
     if let Err(e) = warnings::write_warnings(dir, "warnings", &result.warnings) {
         return Response::err("failed to write warnings", e.to_string());
     }
-    if let Err(e) = output::write_encounters(dir, "encounters", &result.encounters, format) {
+    if dense.dense_output
+        && let Err(e) = output::write_encounters(dir, "encounters", &result.encounters, format)
+    {
         return Response::err("failed to write encounters", e.to_string());
     }
     if let Err(e) = crate::io::auto::write_auto(dir, "auto", &result, &batch.orbit_ids) {

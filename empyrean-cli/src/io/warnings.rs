@@ -86,9 +86,9 @@ pub(crate) fn json_value(v: &WarningValue) -> Result<String> {
 /// `message` and the kind's own fields (a field that does not apply is
 /// absent, never zero).
 pub fn warnings_json(warnings: &[PropagationWarning]) -> Result<String> {
-    let tagged: Vec<(Option<&'static str>, &PropagationWarning)> =
+    let tagged: Vec<(Option<String>, &PropagationWarning)> =
         warnings.iter().map(|w| (None, w)).collect();
-    tagged_warnings_json(&tagged)
+    tagged_warnings_json("", &tagged)
 }
 
 /// The label the Python tables give a method.
@@ -138,18 +138,19 @@ pub fn write_method_warnings(
 ) -> Result<()> {
     std::fs::create_dir_all(dir).context("failed to create output directory")?;
     let path = dir.join(format!("{stem}.json"));
-    let tagged: Vec<(Option<&'static str>, &PropagationWarning)> = warnings
+    let tagged: Vec<(Option<String>, &PropagationWarning)> = warnings
         .iter()
-        .map(|w| (Some(method_label(&w.method)), &w.warning))
+        .map(|w| (Some(method_label(&w.method).to_string()), &w.warning))
         .collect();
-    std::fs::write(&path, tagged_warnings_json(&tagged)?)
+    std::fs::write(&path, tagged_warnings_json("raised_by_method", &tagged)?)
         .with_context(|| format!("failed to write {}", path.display()))?;
     eprintln!("  {} ({} warning(s))", path.display(), warnings.len());
     Ok(())
 }
 
 fn tagged_warnings_json(
-    warnings: &[(Option<&'static str>, &PropagationWarning)],
+    tag_key: &str,
+    warnings: &[(Option<String>, &PropagationWarning)],
 ) -> Result<String> {
     let mut body = String::from("[\n");
     for (i, (method, w)) in warnings.iter().enumerate() {
@@ -158,7 +159,7 @@ fn tagged_warnings_json(
             format!("\"message\": \"{}\"", json_escape(&w.message)),
         ];
         if let Some(m) = method {
-            parts.push(format!("\"raised_by_method\": \"{m}\""));
+            parts.push(format!("\"{tag_key}\": \"{}\"", json_escape(m)));
         }
         for (k, v) in w
             .kind
@@ -172,6 +173,38 @@ fn tagged_warnings_json(
     }
     body.push_str("]\n");
     Ok(body)
+}
+
+/// Print each warning of a call over several orbits, with the orbit it
+/// belongs to.
+pub fn report_orbit_warnings(warnings: &[(String, &PropagationWarning)]) {
+    if warnings.is_empty() {
+        return;
+    }
+    eprintln!("\n  {} warning(s):", warnings.len());
+    for (orbit_id, w) in warnings {
+        eprintln!("    [{}] {}: {}", w.kind.name(), orbit_id, w.message);
+    }
+}
+
+/// Write the warnings of a call over several orbits as `<dir>/<stem>.json`
+/// (always, empty included), each tagged under `tag_key` with its orbit id.
+pub fn write_orbit_warnings(
+    dir: &Path,
+    stem: &str,
+    tag_key: &str,
+    warnings: &[(String, &PropagationWarning)],
+) -> Result<()> {
+    std::fs::create_dir_all(dir).context("failed to create output directory")?;
+    let path = dir.join(format!("{stem}.json"));
+    let tagged: Vec<(Option<String>, &PropagationWarning)> = warnings
+        .iter()
+        .map(|(id, w)| (Some(id.clone()), *w))
+        .collect();
+    std::fs::write(&path, tagged_warnings_json(tag_key, &tagged)?)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    eprintln!("  {} ({} warning(s))", path.display(), warnings.len());
+    Ok(())
 }
 
 /// Write the warnings as `<dir>/<stem>.json` (always, empty included).

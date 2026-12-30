@@ -402,11 +402,11 @@ fn dense_output_writes_the_encounter_points_the_library_returns() {
             );
         }
     }
-    // Without --dense-output the file is there and empty, so a reused
-    // directory never keeps an earlier run's points.
+    // Without --dense-output nothing was computed, so no file is written.
     let out = dir.join("none");
     ok(&propagate_cli(&input, &out, &[], "csv"));
-    assert_eq!(read_table(&out.join("encounters.csv")).rows, 0);
+    assert!(out.join("states.csv").exists());
+    assert!(!out.join("encounters.csv").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

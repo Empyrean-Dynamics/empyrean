@@ -54,6 +54,16 @@ pub fn run(data: &DataOptions, args: RefineArgs) -> Result<()> {
         seeds.len(),
         args.orbits_file.display()
     );
+    determine::require_one_object(fit, &observations)?;
+    if fit.thrust_arcs.is_some() && seeds.len() > 1 {
+        anyhow::bail!(
+            "--thrust-arcs belongs to one object, and {} holds {} orbits; give it the orbit of \
+             the object whose burns it records",
+            args.orbits_file.display(),
+            seeds.len()
+        );
+    }
+    let thrust = determine::load_thrust_record(fit)?;
 
     let config = determine::wide_fit_config(fit)?;
     eprintln!("Refining...");
@@ -85,7 +95,7 @@ pub fn run(data: &DataOptions, args: RefineArgs) -> Result<()> {
                 fit.ades_file.display()
             )))
         } else {
-            let primed = determine::prime_seed(orbit, &object_id, fit)?;
+            let primed = determine::prime_seed(orbit, &object_id, fit, thrust.as_ref())?;
             ctx.refine(&primed, &object_obs, &config)
                 .map_err(|e| failure(format!("refine failed: {}", e.message)))
         };

@@ -40,6 +40,7 @@ from empyrean.orbits.orbits import (
     KeplerianOrbits,
     SphericalOrbits,
 )
+from empyrean.orbits.thrust import ThrustParams
 from empyrean.propagation.config import (
     UncertaintyMethod,
     UncertaintyMethodLike,
@@ -2176,7 +2177,8 @@ class DetermineResult:
     ``None`` otherwise."""
     thrust_delta_m_per_s: np.ndarray | None
     """Per-segment fitted thrust Δv (m/s), shaped ``(k, 3)`` and
-    expressed in :attr:`dv_frame`. ``None`` when no thrust was solved."""
+    expressed in :attr:`dv_frame`, one row per declared segment (a segment the
+    fit did not solve is a row of NaN). ``None`` when no thrust was solved."""
     dv_frame: str | None
     """The frame the thrust Δv components (and the returned orbit's burn
     corrections) are stated in: ``"icrf"`` or ``"ecliptic_j2000"``, the frame
@@ -2354,6 +2356,15 @@ class DetermineResult:
     covariance a result carries, while the requested method stays visible on
     the config's :attr:`~empyrean.od.result.ODConfig.uncertainty_method`
     knob."""
+    thrust: ThrustParams | None = None
+    """The burn record of the delivered orbit: the arcs the fit was given, the
+    corrections it returns (au/day; a solved segment's solved value, any other
+    as given) and the frame they are stated in, :attr:`dv_frame`. ``None``
+    when the fit carried no burn record (no ``thrust_arcs=``). Fly the
+    delivered orbit with it, ``propagate(fit.orbit, epochs,
+    thrust_arcs=[fit.thrust])``: the orbit's joint carries the solved burns'
+    covariance, and an orbit propagated without the record is a ballistic
+    one."""
 
 
 @dataclass

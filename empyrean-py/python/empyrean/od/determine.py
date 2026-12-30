@@ -75,6 +75,7 @@ from empyrean.od.result import (
 )
 from empyrean.orbits.orbits import CartesianOrbits
 from empyrean.orbits.photometry import PhotometricParams
+from empyrean.orbits.thrust import ThrustParams
 from empyrean.propagation.config import _FORCE_MODEL_TO_INT, ForceModelTier
 
 # ``CartesianCovariance`` is built dynamically by ``_make_covariance_class``,
@@ -233,7 +234,7 @@ def _radar_to_dict(radar: ADESRadarObservations) -> dict[str, list[Any] | np.nda
     }
 
 
-def _orbits_to_dict(orbits: AnyOrbits) -> dict[str, list[Any] | np.ndarray]:
+def _orbits_to_dict(orbits: AnyOrbits) -> dict[str, Any]:
     """Convert an orbit table to a dict of arrays for the Rust boundary.
 
     Orbits must be in Cartesian representation. Returns arrays suitable
@@ -876,12 +877,78 @@ def read_ades(
     return optical, radar
 
 
+def _checked_thrust(value: object, what: str) -> ThrustParams:
+    """``value`` as a :class:`~empyrean.ThrustParams`, or a :class:`TypeError`
+    naming ``what`` and the type it was given."""
+    if not isinstance(value, ThrustParams):
+        raise TypeError(
+            f"{what} must be a ThrustParams (the burn record: arcs, dv_corrections, "
+            f"dv_frame); got {type(value).__name__}"
+        )
+    return value
+
+
+def _seeded_thrust(
+    observations: ADESObservations,
+    initial_orbits: Mapping[str, AnyOrbits] | None,
+    thrust_arcs: Mapping[str, ThrustParams] | None,
+) -> dict[str, ThrustParams]:
+    """The burn records of a :func:`determine` call, keyed as ``initial_orbits``.
+
+    A burn record belongs to a seed orbit: the fit starts from the seed and
+    flies the record. A key with no seed orbit, a seed whose key pairs with no
+    observation group (so no fit would fly its record), and a value that is
+    not a :class:`~empyrean.ThrustParams` are each refused by name, never
+    dropped.
+    """
+    if thrust_arcs is None:
+        return {}
+    if not isinstance(thrust_arcs, Mapping):
+        raise TypeError(
+            "thrust_arcs of determine must be a dict of ThrustParams keyed as initial_orbits "
+            f"(one burn record per seed orbit); got {type(thrust_arcs).__name__}"
+        )
+    seeds = initial_orbits or {}
+    paired = set(_seed_labels(observations, list(seeds)).values()) if seeds else set()
+    out: dict[str, ThrustParams] = {}
+    for key, record in thrust_arcs.items():
+        record = _checked_thrust(record, f"thrust_arcs[{key!r}]")
+        if key not in seeds:
+            raise ValueError(
+                f"thrust_arcs[{key!r}] has no seed orbit: a burn is fitted from a seed orbit, "
+                f"so give initial_orbits[{key!r}] (initial_orbits keys: {sorted(seeds)})"
+            )
+        if key not in paired:
+            raise ValueError(
+                f"thrust_arcs[{key!r}] belongs to a seed orbit that no observation group pairs "
+                f"with (seeds pair with the observation groups in order of first appearance), "
+                f"so no fit would fly its burn record"
+            )
+        out[key] = record
+    return out
+
+
+def _fit_thrust(result: ResultDict, seed: ThrustParams | None) -> ThrustParams | None:
+    """The burn record of a delivered fit: the seed record's arcs with the
+    corrections the fit returns, in the frame it names. ``None`` when the fit
+    carried no record."""
+    if seed is None:
+        return None
+    corrections = [(float(v[0]), float(v[1]), float(v[2])) for v in result["orbit_dv_corrections"]]
+    return ThrustParams(
+        arcs=list(seed.arcs),
+        dv_corrections=corrections,
+        dv_frame=result.get("dv_frame") or seed.dv_frame,
+    )
+
+
 def determine(
     observations: ADESObservations,
     initial_orbits: dict[str, CartesianOrbits] | None = None,
     *,
     radar: ADESRadarObservations | None = None,
     config: ODConfig | None = None,
+    thrust_arcs: Mapping[str, ThrustParams] | None = None,
     _builtsystem: Any = None,
 ) -> DetermineResults:
     """Run the full orbit determination pipeline (IOD + DC) over every
@@ -908,6 +975,17 @@ def determine(
         empty, the fits are optical-only.
     config : ODConfig, optional
         Pipeline configuration. Default: ``ODConfig()``.
+    thrust_arcs : dict[str, ThrustParams], optional
+        The burn record of each seeded object, keyed as ``initial_orbits``
+        (the spacecraft's thrust arcs, with the corrections and the frame
+        they are stated in). The fit flies each record from its seed and
+        solves or considers the segments ``config.solve_for_flags`` names;
+        a burn's prior rides the seed's packed joint (its thrust axes). A key
+        with no seed orbit, a seed that pairs with no observation group, and a
+        value that is not a :class:`~empyrean.ThrustParams` are refused by
+        name. :attr:`DetermineResult.thrust` is the record the fit delivers.
+        A seeded burn fit reads the seed's declared burn variances as its prior
+        under ``ODConfig(seed_prior="parameters")`` only.
 
     Returns
     -------
@@ -933,11 +1011,14 @@ def determine(
     obs_dict = _obs_to_dict(observations)
     radar_dict = _radar_to_dict(radar) if radar is not None and len(radar) > 0 else None
 
+    thrusts = _seeded_thrust(observations, initial_orbits, thrust_arcs)
     initial_orbits_dict = None
     if initial_orbits is not None:
         initial_orbits_dict = {}
         for oid, orbit in initial_orbits.items():
             initial_orbits_dict[oid] = _orbits_to_dict(orbit)
+            if oid in thrusts:
+                initial_orbits_dict[oid]["thrust"] = thrusts[oid]
 
     batch = _determine(
         obs_dict,
@@ -955,7 +1036,8 @@ def determine(
     seeds: dict[str, AnyOrbits] = (
         {group: initial_orbits[key] for group, key in seed_labels.items()} if initial_orbits else {}
     )
-    return _build_determine_results(batch, seed_labels, seed_identities, seeds)
+    seed_thrust = {group: thrusts[key] for group, key in seed_labels.items() if key in thrusts}
+    return _build_determine_results(batch, seed_labels, seed_identities, seeds, seed_thrust)
 
 
 def _build_determine_results(
@@ -963,6 +1045,7 @@ def _build_determine_results(
     seed_labels: dict[str, str] | None = None,
     seed_identities: dict[str, tuple[str, str]] | None = None,
     seeds: Mapping[str, AnyOrbits] | None = None,
+    seed_thrust: Mapping[str, ThrustParams] | None = None,
 ) -> DetermineResults:
     """Assemble :class:`DetermineResults` from the Rust batch dict.
 
@@ -984,6 +1067,7 @@ def _build_determine_results(
     seed_labels = seed_labels or {}
     seed_identities = seed_identities or {}
     seeds = seeds or {}
+    seed_thrust = seed_thrust or {}
     results: dict[str, DetermineResult] = {}
     failures: dict[str, DetermineFailure] = {}
     summary_rows: list[dict[str, Any]] = []
@@ -998,7 +1082,7 @@ def _build_determine_results(
             # ADES designation) is the real one. Re-attach before building.
             label = seed_labels.get(object_id, object_id)
             _inject_identity(entry, *seed_identities.get(object_id, (label, label)))
-            fit = _build_determine_result(entry, seeds.get(object_id))
+            fit = _build_determine_result(entry, seeds.get(object_id), seed_thrust.get(object_id))
             results[object_id] = fit
             orbit_tables.append(fit.orbit)
             residual_tables.append(fit.observations)
@@ -1359,6 +1443,7 @@ def evaluate(
     *,
     radar: ADESRadarObservations | None = None,
     config: ODConfig | None = None,
+    thrust_arcs: ThrustParams | None = None,
     _builtsystem: Any = None,
 ) -> EvaluateResult:
     """Evaluate residuals for an orbit against observations.
@@ -1385,6 +1470,12 @@ def evaluate(
     config : ODConfig, optional
         Configuration. Defaults to :class:`ODConfig` defaults
         (Standard force model, etc.).
+    thrust_arcs : ThrustParams, optional
+        The orbit's burn record (arcs, corrections, ``dv_frame``). The orbit
+        is flown with its burns when it is evaluated: an orbit that solved a
+        burn is evaluated with the record its fit delivered
+        (:attr:`DetermineResult.thrust`). A value that is not a
+        :class:`~empyrean.ThrustParams` is refused by name.
 
     Returns
     -------
@@ -1396,6 +1487,8 @@ def evaluate(
         config = ODConfig()
 
     orbit_dict = _orbits_to_dict(orbit)
+    if thrust_arcs is not None:
+        orbit_dict["thrust"] = _checked_thrust(thrust_arcs, "thrust_arcs of evaluate")
     obs_dict = _obs_to_dict(observations)
     radar_dict = _radar_to_dict(radar) if radar is not None and len(radar) > 0 else None
     result = _evaluate_single(
@@ -1419,6 +1512,7 @@ def refine(
     *,
     radar: ADESRadarObservations | None = None,
     config: ODConfig | None = None,
+    thrust_arcs: ThrustParams | None = None,
     _builtsystem: Any = None,
 ) -> DetermineResult:
     """Refine an orbit with new observations using a Bayesian prior.
@@ -1446,6 +1540,13 @@ def refine(
         warnings and the radar acceptability numbers) is in the result.
     config : ODConfig, optional
         Configuration. Defaults to :class:`ODConfig` defaults.
+    thrust_arcs : ThrustParams, optional
+        The orbit's burn record (arcs, corrections, ``dv_frame``). The fit
+        flies it from the orbit and solves or considers the segments
+        ``config.solve_for_flags`` names; a burn's prior rides the orbit's
+        packed joint (its thrust axes). :attr:`DetermineResult.thrust` is the
+        record the fit delivers. A value that is not a
+        :class:`~empyrean.ThrustParams` is refused by name.
 
     Returns
     -------
@@ -1458,6 +1559,8 @@ def refine(
         config = ODConfig()
 
     orbit_dict = _orbits_to_dict(orbit)
+    if thrust_arcs is not None:
+        orbit_dict["thrust"] = _checked_thrust(thrust_arcs, "thrust_arcs of refine")
     obs_dict = _obs_to_dict(observations)
     radar_dict = _radar_to_dict(radar) if radar is not None and len(radar) > 0 else None
     result = _refine_single(orbit_dict, obs_dict, config._to_wire_dict(), radar_dict, _builtsystem)
@@ -1465,7 +1568,7 @@ def refine(
     # Carry the prior orbit's own ids onto the refined fit (the C ABI leaves
     # the fit's ids empty); an id the prior does not have is not invented.
     _inject_identity(result, *_orbit_identity(orbit))
-    return _build_determine_result(result, orbit)
+    return _build_determine_result(result, orbit, thrust_arcs)
 
 
 def _build_solved_covariance(d: ResultDict | None) -> SolvedCovariance | None:
@@ -1964,12 +2067,18 @@ def _posterior_is_the_orbit(result: ResultDict) -> bool:
     return _same_value(delivered, solved)
 
 
-def _build_determine_result(result: ResultDict, seed: AnyOrbits | None = None) -> DetermineResult:
+def _build_determine_result(
+    result: ResultDict,
+    seed: AnyOrbits | None = None,
+    seed_thrust: ThrustParams | None = None,
+) -> DetermineResult:
     """Assemble a :class:`DetermineResult` from a Rust _determine /
     _refine result dict.
 
     ``seed`` is the orbit the fit started from, when there was one: its
-    photometry rides onto the fitted orbit unless the fit solved its own."""
+    photometry rides onto the fitted orbit unless the fit solved its own.
+    ``seed_thrust`` is the burn record the fit was given, when there was one:
+    the delivered record is its arcs with the fit's corrections."""
     from empyrean.od.result import (
         CovarianceRepresentation,
     )
@@ -2035,9 +2144,13 @@ def _build_determine_result(result: ResultDict, seed: AnyOrbits | None = None) -
     amrat_delta = result.get("amrat_delta")
     amrat_delta = float(amrat_delta) if amrat_delta is not None else None
     thrust_delta = result.get("thrust_delta_m_per_s")
+    # One row per declared segment; a segment the fit did not solve (considered
+    # or held) is a row of NaN, and a fit that solved none has no array at all.
     thrust_delta_arr = (
-        np.asarray(thrust_delta, dtype=np.float64).reshape(-1, 3)
-        if thrust_delta is not None
+        np.asarray(
+            [[np.nan] * 3 if row is None else row for row in thrust_delta], dtype=np.float64
+        ).reshape(-1, 3)
+        if thrust_delta is not None and any(row is not None for row in thrust_delta)
         else None
     )
     dv_frame = result.get("dv_frame")
@@ -2137,5 +2250,6 @@ def _build_determine_result(result: ResultDict, seed: AnyOrbits | None = None) -
         final_solve_iterations=final_solve_iterations,
         stall_delivery=stall_delivery,
         resolved_method=resolved_method,
+        thrust=_fit_thrust(result, seed_thrust),
         **_build_fit_record(result),
     )

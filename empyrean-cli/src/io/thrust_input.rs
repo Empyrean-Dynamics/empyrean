@@ -1,4 +1,6 @@
-//! Continuous-thrust input for the `propagate` command.
+//! Continuous-thrust input for the `propagate`, `determine` and `refine`
+//! commands (`--thrust-arcs`), and the solved record a fit writes with
+//! `--thrust-output`, in the same format.
 //!
 //! Parses a JSON thrust file into the wrapper's [`empyrean::ThrustParams`]
 //! so finite-burn / low-thrust arcs can be attached to the propagated
@@ -223,6 +225,80 @@ pub fn load_thrust_params(path: &Path) -> Result<ThrustParams> {
         None => {}
     }
     Ok(params)
+}
+
+/// A frame as the thrust file spells it.
+fn frame_text(frame: Frame, what: &str) -> Result<&'static str> {
+    match frame {
+        Frame::ICRF => Ok("icrf"),
+        Frame::EclipticJ2000 => Ok("ecliptic_j2000"),
+        other => bail!(
+            "{what} is stated in {other}, which a thrust file cannot hold; a thrust record is \
+             stated in \"icrf\" or \"ecliptic_j2000\""
+        ),
+    }
+}
+
+/// A thrust record as the JSON document [`load_thrust_params`] reads: the
+/// same keys, the arc times in the scale they were stated in, every float in
+/// the shortest text that reads back as the same bits, so a record written
+/// and read again is the record.
+pub fn thrust_params_json(params: &ThrustParams) -> Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    let mut arcs = Vec::with_capacity(params.arcs.len());
+    for (i, arc) in params.arcs.iter().enumerate() {
+        let steering = match &arc.steering {
+            SteeringLaw::ConstantRTN {
+                alpha_rad,
+                beta_rad,
+            } => json!({ "type": "constant_rtn", "alpha_rad": alpha_rad, "beta_rad": beta_rad }),
+            SteeringLaw::VelocityTangent => json!({ "type": "velocity_tangent" }),
+            SteeringLaw::InertialFixed { direction, frame } => json!({
+                "type": "inertial_fixed",
+                "direction": direction,
+                "frame": frame_text(*frame, &format!("arc {i} direction"))?,
+            }),
+        };
+        let scale = |e: &Epoch| match e.scale() {
+            TimeScale::UTC => "utc",
+            TimeScale::TDB => "tdb",
+        };
+        if scale(&arc.start) != scale(&arc.end) {
+            bail!("thrust arc {i} states its start and end in different time scales");
+        }
+        let mut a = json!({
+            "start_mjd": arc.start.mjd(),
+            "end_mjd": arc.end.mjd(),
+            "scale": scale(&arc.start),
+            "thrust_n": arc.thrust_n,
+            "mass_kg": arc.mass_kg,
+            "steering": steering,
+            "sharpness": arc.sharpness,
+            "central_body": arc.central_body.naif_id(),
+        });
+        if let Some(isp) = arc.isp_s {
+            a["isp_s"] = json!(isp);
+        }
+        arcs.push(a);
+    }
+    let mut out = json!({ "arcs": arcs });
+    if !params.dv_corrections.is_empty() {
+        out["dv_corrections"] = json!(params.dv_corrections);
+    }
+    if let Some(frame) = params.dv_frame {
+        out["dv_frame"] = Value::String(frame_text(frame, "dv_frame")?.to_string());
+    }
+    Ok(out)
+}
+
+/// Write a thrust record to `path` in the format [`load_thrust_params`] reads.
+pub fn write_thrust_params(path: &Path, params: &ThrustParams) -> Result<()> {
+    let value = thrust_params_json(params)?;
+    let mut text = serde_json::to_string_pretty(&value)
+        .with_context(|| format!("failed to render the thrust record for {}", path.display()))?;
+    text.push('\n');
+    std::fs::write(path, text)
+        .with_context(|| format!("failed to write thrust file {}", path.display()))
 }
 
 #[cfg(test)]

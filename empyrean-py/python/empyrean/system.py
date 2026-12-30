@@ -390,6 +390,7 @@ class BuiltSystem:
         *,
         radar: Any = None,
         config: Any = None,
+        thrust_arcs: Any = None,
     ) -> Any:
         """Run the full OD pipeline over every object, through the frozen
         force model.
@@ -405,6 +406,7 @@ class BuiltSystem:
             initial_orbits,
             radar=radar,
             config=config,
+            thrust_arcs=thrust_arcs,
             _builtsystem=self._rs,
         )
 
@@ -415,6 +417,7 @@ class BuiltSystem:
         *,
         radar: Any = None,
         config: Any = None,
+        thrust_arcs: Any = None,
     ) -> Any:
         """Evaluate residuals for an orbit against observations, through
         the frozen force model.
@@ -423,7 +426,14 @@ class BuiltSystem:
         """
         from empyrean.od.determine import evaluate as _evaluate_fn
 
-        return _evaluate_fn(orbit, observations, radar=radar, config=config, _builtsystem=self._rs)
+        return _evaluate_fn(
+            orbit,
+            observations,
+            radar=radar,
+            config=config,
+            thrust_arcs=thrust_arcs,
+            _builtsystem=self._rs,
+        )
 
     def refine(
         self,
@@ -432,6 +442,7 @@ class BuiltSystem:
         *,
         radar: Any = None,
         config: Any = None,
+        thrust_arcs: Any = None,
     ) -> Any:
         """Refine an orbit with new observations using a Bayesian prior,
         through the frozen force model.
@@ -442,7 +453,14 @@ class BuiltSystem:
         """
         from empyrean.od.determine import refine as _refine_fn
 
-        return _refine_fn(orbit, observations, radar=radar, config=config, _builtsystem=self._rs)
+        return _refine_fn(
+            orbit,
+            observations,
+            radar=radar,
+            config=config,
+            thrust_arcs=thrust_arcs,
+            _builtsystem=self._rs,
+        )
 
     # ── Provenance ────────────────────────────────────────────
 

@@ -128,6 +128,32 @@ static void check_warnings_and_alternates(void) {
               "session_new: no radar: %s", empyrean_last_error());
         if (sess) empyrean_session_free(sess);
     }
+    /* An orbit whose joint carries burn axes and that carries no thrust arcs is refused by name
+     * wherever it is flown or refitted: its covariance would claim a burn no force acts. */
+    {
+        double tri[45];
+        memset(tri, 0, sizeof tri);
+        for (int k = 0; k < 9; k++) tri[k * (k + 1) / 2 + k] = k < 6 ? 1e-10 : 1e-8;
+        struct EmpyreanOrbit orbit;
+        memset(&orbit, 0, sizeof orbit);
+        orbit.state.epoch_mjd_tdb = 60200.0;
+        orbit.state.elements[0] = 1.0;
+        orbit.state.elements[4] = 0.017;
+        orbit.state.origin = 10;
+        orbit.phot_system = -1;
+        orbit.non_grav_dt = NAN;
+        orbit.covariance.layout_present = 7u << 5;
+        orbit.covariance.width = 9;
+        orbit.covariance.tri = tri;
+        orbit.covariance.tri_len = 45;
+        orbit.covariance.asserted_source = EMPYREAN_JOINT_ASSERTED_SOURCE_NONE;
+        struct EmpyreanODResult od;
+        memset(&od, 0, sizeof od);
+        rc = empyrean_refine(ctx, &orbit, obs, n_obs, NULL, 0, &cfg, &od);
+        CHECK(rc != 0 && strstr(empyrean_last_error(), "no thrust arcs") != NULL &&
+                  strstr(empyrean_last_error(), "thrust[0].x") != NULL,
+              "refine: burn axes with no arcs: rc %d: %s", rc, empyrean_last_error());
+    }
     empyrean_determine_results_free(&res);
     empyrean_observations_free(obs, n_obs);
     empyrean_context_free(ctx);

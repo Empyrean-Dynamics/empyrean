@@ -5614,6 +5614,15 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
             .filter(|s| !s.is_empty()),
         None => None,
     };
+    // The orbit's burn record, when the caller gave one: a Python
+    // `ThrustParams` under the `thrust` key. The fit entry points are the only
+    // callers that put it there (`thrust_arcs=`); every other caller of this
+    // reader gives no key and the orbit carries no record. The record's own
+    // checks (arcs, corrections, frame) are the engine's, by name.
+    let thrust = match orbit_dict.get_item("thrust")? {
+        Some(obj) if !obj.is_none() => Some(extract_thrust_params(&obj)?),
+        _ => None,
+    };
     Ok(assemble_orbit(
         None,
         object_id,
@@ -5624,7 +5633,7 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
         g_function,
         non_grav_dt,
         photometry,
-        None,
+        thrust,
         srp,
         joint_in.joint_at(0),
     ))

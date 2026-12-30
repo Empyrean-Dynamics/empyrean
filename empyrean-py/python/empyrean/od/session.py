@@ -100,7 +100,14 @@ SessionInput = str | Path | ADESObservations
 
 
 class Session:
-    """Stateful orbit-determination handle."""
+    """Stateful orbit-determination handle.
+
+    A session fits from the observations alone: it has no seed orbit in the
+    engine, so it takes no burn record and cannot fit a burn. To fit a
+    spacecraft's burns, give the seed orbit and its record to
+    :func:`empyrean.determine` or :func:`empyrean.refine` with
+    ``thrust_arcs=``.
+    """
 
     _inner: _RustSessionProtocol
 

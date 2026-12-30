@@ -9,6 +9,15 @@ gravity / non-grav-only orbits). Field names, units, and semantics match
 the engine one-for-one so a thrust arc round-trips without renaming or
 reshaping.
 
+The same record is what a burn fit takes: ``thrust_arcs=`` on
+:func:`empyrean.determine` (a dict keyed as ``initial_orbits``),
+:func:`empyrean.refine` and :func:`empyrean.evaluate` (one
+:class:`ThrustParams`). The fit's
+:attr:`~empyrean.DetermineResult.thrust` is the record it solved, and
+``propagate(fit.orbit, epochs, thrust_arcs=[fit.thrust])`` flies it. A burn's
+prior and posterior ride the orbit's packed joint (its thrust axes), so a
+fitted orbit is flown, refit or planned with its record or refused by name.
+
 The acceleration during an arc is
 
 .. math::

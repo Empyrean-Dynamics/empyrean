@@ -114,10 +114,33 @@ pub struct DetermineArgs {
     #[arg(long)]
     pub dt_variance: Option<f64>,
 
-    /// Number of thrust Δv segments to solve (0 = none). Requires the
-    /// burn windows to be bracketed by observations.
+    /// Number of thrust Δv segments to solve (0 = none): the first N arcs of
+    /// `--thrust-arcs`, whose burn windows must be bracketed by observations.
+    /// Needs `--thrust-arcs` (the burns to solve) and `--thrust-variance` (the
+    /// prior that opens their columns).
     #[arg(long, default_value = "0")]
     pub thrust_segments: u32,
+
+    /// JSON file holding the burn record of the object (the file `propagate
+    /// --thrust-arcs` reads): its thrust arcs, the Δv corrections to start
+    /// from and the frame they are stated in. The fit flies the record from
+    /// its seed orbit. The file belongs to one object: observations of more
+    /// than one are refused by name. Runs in this process.
+    #[arg(long, value_name = "FILE")]
+    pub thrust_arcs: Option<PathBuf>,
+
+    /// Prior variance on each Δv component of every solved burn ((au/day)^2),
+    /// the diagonal of the prior on the seed's joint that opens the burn
+    /// columns. Required with `--thrust-segments`.
+    #[arg(long, value_name = "VARIANCE")]
+    pub thrust_variance: Option<f64>,
+
+    /// Write the burn record the fit delivers (the arcs, the solved
+    /// corrections and their frame) to this JSON file, in the format
+    /// `--thrust-arcs` reads. A fit that solved burns and is given no such
+    /// option says so.
+    #[arg(long, value_name = "FILE")]
+    pub thrust_output: Option<PathBuf>,
 
     /// Solve a per-station RA/Dec bias for every station with enough
     /// observations, and the TT minus UT1 window offsets of rows below the
@@ -182,6 +205,9 @@ impl DetermineArgs {
 const DT_AXIS_BIT: u32 = 3;
 /// SRP area-to-mass-ratio axis: bit 4 of the packed-joint axis table.
 const AMRAT_AXIS_BIT: u32 = 4;
+/// First thrust axis: bit 5 + 3·s + c of the packed-joint axis table is the
+/// Δv component c (x/y/z) of burn s.
+const THRUST_AXIS_BIT: u32 = 5;
 
 /// Append parameter axes to a packed joint as diagonal prior variances
 /// (zero cross terms), preserving everything the seed already carries.
@@ -384,13 +410,143 @@ fn validate_prior_flags(args: &DetermineArgs) -> Result<()> {
     if dt_axis && args.dt_variance.is_none() {
         anyhow::bail!("--solve-for dt requires --dt-variance <days^2> to open the DT column");
     }
-    if (dt_axis || amrat_axis)
+    if (dt_axis || amrat_axis || args.thrust_segments > 0)
         && args.settings.seed_prior == Some(super::fit_settings::SeedPriorArg::StartingPoint)
     {
         anyhow::bail!(
-            "--seed-prior starting-point contradicts --solve-for dt, amrat and non-grav-amrat: \
-             their second pass reads the declared variances as priors (seed-prior parameters)"
+            "--seed-prior starting-point contradicts --solve-for dt, amrat and non-grav-amrat \
+             and --thrust-segments: their second pass reads the declared variances as priors \
+             (seed-prior parameters)"
         );
+    }
+    validate_thrust_flags(args)
+}
+
+/// Refuse a burn request that names a burn it cannot fly or a prior it
+/// cannot place, before any expensive work: `--thrust-segments` with no
+/// record to solve, a prior variance with nothing to open, and an output with
+/// no record to write.
+fn validate_thrust_flags(args: &DetermineArgs) -> Result<()> {
+    if args.thrust_segments > 0 && args.thrust_arcs.is_none() {
+        anyhow::bail!(
+            "--thrust-segments {} solves the Δv of burns, and no burn is given: add \
+             --thrust-arcs FILE, the JSON record of the object's thrust arcs, the Δv \
+             corrections to start from and their frame (the file `propagate --thrust-arcs` reads)",
+            args.thrust_segments
+        );
+    }
+    if args.thrust_segments == 0 && args.thrust_variance.is_some() {
+        anyhow::bail!("--thrust-variance is only used with --thrust-segments");
+    }
+    if let Some(v) = args.thrust_variance
+        && !(v.is_finite() && v > 0.0)
+    {
+        anyhow::bail!("--thrust-variance must be a positive, finite variance; got {v}");
+    }
+    if args.thrust_output.is_some() && args.thrust_arcs.is_none() {
+        anyhow::bail!(
+            "--thrust-output writes the burn record of a fit, and no burn is given: add \
+             --thrust-arcs FILE"
+        );
+    }
+    Ok(())
+}
+
+/// The burn record named by `--thrust-arcs`, read by the reader `propagate`
+/// uses, and checked against what the fit will solve: every burn the fit
+/// solves must be an arc of the file with a Δv correction to start from and a
+/// frame to state it in. `None` when no file is named.
+pub(crate) fn load_thrust_record(args: &DetermineArgs) -> Result<Option<empyrean::ThrustParams>> {
+    let Some(path) = &args.thrust_arcs else {
+        return Ok(None);
+    };
+    let record = crate::io::thrust_input::load_thrust_params(path)?;
+    let solved = args.thrust_segments as usize;
+    if solved > record.arcs.len() {
+        anyhow::bail!(
+            "--thrust-segments {solved} solves the first {solved} burns, and {} holds {} arc(s)",
+            path.display(),
+            record.arcs.len()
+        );
+    }
+    if solved > record.dv_corrections.len() {
+        anyhow::bail!(
+            "--thrust-segments {solved} solves the Δv corrections of the first {solved} burns \
+             from the values {} gives, and it gives {}: state a \"dv_corrections\" entry per \
+             solved arc (the start of the solve, [0, 0, 0] for none) and the \"dv_frame\" they \
+             are in",
+            path.display(),
+            record.dv_corrections.len()
+        );
+    }
+    Ok(Some(record))
+}
+
+/// Refuse a burn record given to the observations of more than one object:
+/// the file belongs to one object, and every other would be fitted against a
+/// burn that is not its own.
+pub(crate) fn require_one_object(
+    args: &DetermineArgs,
+    observations: &empyrean::Observations,
+) -> Result<()> {
+    let Some(path) = &args.thrust_arcs else {
+        return Ok(());
+    };
+    let mut ids: Vec<String> = observations
+        .iter()
+        .filter_map(|o| o.object_id().map(str::to_owned))
+        .chain(
+            observations
+                .radar()
+                .into_iter()
+                .filter_map(|r| r.object_id().map(str::to_owned)),
+        )
+        .collect();
+    ids.sort();
+    ids.dedup();
+    if ids.len() > 1 {
+        anyhow::bail!(
+            "--thrust-arcs {} belongs to one object, and {} carries observations of {}: {}. Give \
+             it the observations of the object whose burns it records",
+            path.display(),
+            args.ades_file.display(),
+            ids.len(),
+            ids.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// After the fit: write the burn record it delivered to `--thrust-output`, or,
+/// when it solved burns and was asked for no file, say so on one line.
+pub(crate) fn report_thrust_record(results: &DetermineResults, args: &DetermineArgs) -> Result<()> {
+    for (object_id, fit) in results.delivered() {
+        let solved = fit
+            .dispositions
+            .thrust
+            .iter()
+            .filter(|d| d.is_solved())
+            .count();
+        match (&args.thrust_output, &fit.orbit.thrust) {
+            (Some(path), Some(record)) => {
+                crate::io::thrust_input::write_thrust_params(path, record)?;
+                eprintln!(
+                    "  Thrust record of {object_id}: {} ({} arc(s), {solved} solved)",
+                    path.display(),
+                    record.arcs.len()
+                );
+            }
+            (Some(path), None) => eprintln!(
+                "  Thrust record of {object_id}: not written to {}: the fit delivered no burn \
+                 record",
+                path.display()
+            ),
+            (None, _) if solved > 0 => eprintln!(
+                "  The fit of {object_id} solved {solved} burn(s); add --thrust-output FILE to \
+                 write the solved record, the file --thrust-arcs reads"
+            ),
+            (None, _) => {}
+        }
     }
     Ok(())
 }
@@ -516,6 +672,7 @@ pub(crate) fn prime_seed(
     seed: &empyrean::Orbit,
     object_id: &str,
     args: &DetermineArgs,
+    thrust: Option<&empyrean::ThrustParams>,
 ) -> Result<empyrean::Orbit> {
     let (_marsden, dt_axis, amrat_axis) = solve_for_axes(args.solve_for);
     // Prime: attach the requested priors to the seed orbit. The prior
@@ -551,6 +708,49 @@ pub(crate) fn prime_seed(
         }
         prior_axes.push((DT_AXIS_BIT, dt_variance));
     }
+    // The burn record rides the orbit; the prior on each solved burn rides the
+    // joint's thrust axes, one diagonal 3x3 per segment (axis bit 5 + 3s + c).
+    if let Some(record) = thrust {
+        primed = primed.with_thrust(Some(record.clone()));
+        // A seeded fit hands the record back on the orbit whose id is the object's.
+        if primed.orbit_id.is_none() {
+            primed.orbit_id = Some(object_id.to_string());
+        }
+        if args.thrust_segments > 0 {
+            // A seed that is itself a burn fit already carries the burns'
+            // posterior on its joint: that is their prior, and a second one is
+            // refused, not stacked. A seed without it needs the variance.
+            let bits = THRUST_AXIS_BIT..THRUST_AXIS_BIT + 3 * args.thrust_segments;
+            let present = seed.covariance.as_ref().map_or(0, |j| j.layout.present);
+            let carried = bits.clone().filter(|b| present & (1 << b) != 0).count();
+            match (carried, args.thrust_variance) {
+                (0, Some(variance)) => {
+                    for bit in bits {
+                        prior_axes.push((bit, variance));
+                    }
+                }
+                (0, None) => anyhow::bail!(
+                    "--thrust-segments {} requires --thrust-variance <(au/day)^2>, the prior \
+                     variance on each Δv component that opens the burn columns: the seed orbit \
+                     of {object_id} carries no burn axes on its covariance",
+                    args.thrust_segments
+                ),
+                (n, None) if n == bits.len() => {}
+                (n, Some(_)) if n == bits.len() => anyhow::bail!(
+                    "--thrust-variance is refused: the seed orbit of {object_id} already carries \
+                     the burn axes of its first {} burn(s) on its covariance, and that posterior \
+                     is their prior; drop --thrust-variance",
+                    args.thrust_segments
+                ),
+                (n, _) => anyhow::bail!(
+                    "the seed orbit of {object_id} carries {n} of the {} Δv axes of the first {} \
+                     burn(s): give it all of them or none",
+                    bits.len(),
+                    args.thrust_segments
+                ),
+            }
+        }
+    }
     if !prior_axes.is_empty() {
         let base = primed.covariance.clone().ok_or_else(|| {
             anyhow::anyhow!(
@@ -571,6 +771,7 @@ fn run_refine_path(
     use empyrean::{DetermineEntry, DetermineFailure, DetermineFailureKind};
 
     let (marsden, _, _) = solve_for_axes(args.solve_for);
+    let thrust = load_thrust_record(args)?;
 
     // Pass 1: the coarse solve WITHOUT the refine-path axis: state, plus the
     // Marsden non-grav when the wide solve needs it. Its `result.orbit`
@@ -621,7 +822,7 @@ fn run_refine_path(
             }
         };
 
-        let primed = prime_seed(&seed.orbit, &object_id, args)?;
+        let primed = prime_seed(&seed.orbit, &object_id, args, thrust.as_ref())?;
 
         let object_obs = observations_for_object(observations, &object_id)?;
         let outcome = match ctx.determine(
@@ -1233,6 +1434,7 @@ pub(crate) fn finish(results: &DetermineResults, args: &DetermineArgs) -> Result
 
     write_batch_outputs(&args.out_dir, results, args.format)?;
     eprintln!("\n  Output: {}/", args.out_dir.display());
+    report_thrust_record(results, args)?;
 
     let code = exit_code_for(results);
     if code != EXIT_ALL_DELIVERED {
@@ -1244,11 +1446,20 @@ pub(crate) fn finish(results: &DetermineResults, args: &DetermineArgs) -> Result
 pub fn run(data: &DataOptions, args: DetermineArgs) -> Result<()> {
     // Reject a mismatched prior/axis combination before any expensive work.
     validate_fit_args(&args)?;
+    // `determine` seeds from a ballistic solve, which carries no burn axes: the
+    // prior that opens them must be given now, not found missing after pass 1.
+    if args.thrust_segments > 0 && args.thrust_variance.is_none() {
+        anyhow::bail!(
+            "--thrust-segments {} requires --thrust-variance <(au/day)^2>, the prior variance on \
+             each Δv component that opens the burn columns",
+            args.thrust_segments
+        );
+    }
 
     // A refine-path axis (DT / AMRAT) needs a prior on the seed orbit, so it
     // runs as a determine → prime → refine two-pass instead of a single solve.
     let (_marsden, dt_axis, amrat_axis) = solve_for_axes(args.solve_for);
-    let needs_refine_path = dt_axis || amrat_axis;
+    let needs_refine_path = dt_axis || amrat_axis || args.thrust_arcs.is_some();
 
     // The daemon protocol only carries force_model + max_iterations, so a
     // fitting request (non-grav / DT / AMRAT / thrust / photometry) must
@@ -1265,6 +1476,7 @@ pub fn run(data: &DataOptions, args: DetermineArgs) -> Result<()> {
         !matches!(args.uncertainty_method, UncertaintyMethodArg::FirstOrder);
     let uses_fitting = args.solve_for != SolveForArg::Auto
         || args.thrust_segments > 0
+        || args.thrust_arcs.is_some()
         || args.photometry
         || args.spk.is_set()
         || non_default_uncertainty
@@ -1304,6 +1516,8 @@ pub fn run(data: &DataOptions, args: DetermineArgs) -> Result<()> {
         args.ades_file.display()
     );
 
+    require_one_object(&args, &observations)?;
+
     eprintln!("Running orbit determination...");
     let t1 = Instant::now();
     let results = if needs_refine_path {
@@ -1326,18 +1540,7 @@ pub fn run(data: &DataOptions, args: DetermineArgs) -> Result<()> {
         results.len()
     );
 
-    report_batch(&results);
-    report_weighting_used(&results);
-    report_wide_axes(&results);
-
-    write_batch_outputs(&args.out_dir, &results, args.format)?;
-    eprintln!("\n  Output: {}/", args.out_dir.display());
-
-    let code = exit_code_for(&results);
-    if code != EXIT_ALL_DELIVERED {
-        std::process::exit(code);
-    }
-    Ok(())
+    finish(&results, &args)
 }
 
 fn format_extension(fmt: OutputFormat) -> &'static str {
@@ -1395,6 +1598,9 @@ mod tests {
             dt: None,
             dt_variance: None,
             thrust_segments: 0,
+            thrust_arcs: None,
+            thrust_variance: None,
+            thrust_output: None,
             fit_station_biases: false,
             photometry: false,
             band_conversion: Vec::new(),

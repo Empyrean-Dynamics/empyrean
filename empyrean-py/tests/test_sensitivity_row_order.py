@@ -70,7 +70,10 @@ def test_python_and_c_abi_agree_on_every_row() -> None:
     mirror of it. A layer that rotates alone is exactly the failure the
     original defect had no way to surface."""
     if not HEADER.is_file():
-        pytest.skip(f"generated C header not present at {HEADER} (installed-wheel run)")
+        pytest.fail(
+            f"generated C header not present at {HEADER}: run from a repository checkout",
+            pytrace=False,
+        )
     text = HEADER.read_text(encoding="utf-8")
     for name, (constant, _) in CONTRACT.items():
         define = f"EMPYREAN_SENSITIVITY_ROW_{name}"

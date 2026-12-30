@@ -46,7 +46,13 @@ import numpy as np
 import pytest
 from empyrean import Epochs
 
-astropy_time = pytest.importorskip("astropy.time", reason="astropy is a test-only dependency")
+try:
+    import astropy.time as astropy_time
+except ImportError as exc:  # a missing reference is a failure, never a skip
+    raise ImportError(
+        "astropy is required by this test (the independent time-scale reference); "
+        "install the test dependency group"
+    ) from exc
 Time = astropy_time.Time
 
 
@@ -88,10 +94,10 @@ def _tdb_minus_utc_astropy(days: np.ndarray) -> np.ndarray:
 # Derived from ASTROPY, deliberately, even though the engine could
 # answer it too. This list is a parametrize argument, so it is built
 # during collection, before conftest's autouse fixture has had a chance
-# to turn a missing kernel set or an unloadable engine into a skip. An
+# to turn a missing kernel set or an unloadable engine into a failure. An
 # engine call here would raise at collection instead, taking the rest of
 # the suite's collection report with it. astropy is already guarded by
-# the importorskip above, so deriving from it is collection-safe, and
+# the astropy import above, so deriving from it is collection-safe, and
 # our own table is checked against astropy's entry for entry by
 # test_our_leap_second_table_matches_astropys_entry_for_entry below.
 _LEAP_SCAN_DAYS = np.arange(41317.0, 61200.0)

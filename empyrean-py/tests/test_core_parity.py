@@ -16,16 +16,20 @@ empyrean-core compiles a second copy, a dual-engine init hazard), so the
 oracle is a **committed fixture**: ``tests/fixtures/core_parity_oracle.json``,
 a flat ``"<scenario>/<op>/<table>/<index>/<field>" -> scalar`` projection
 emitted by ``empyrean-core``'s ``parity-oracle`` binary over the same
-hardcoded fixtures this test runs through empyrean-py. Regenerate it with::
+manifest scenarios this test runs through empyrean-py. Regenerate it with::
 
     cd empyrean-core && cargo run --features validate --bin parity-oracle -- \\
+      --manifest ../empyrean/empyrean-py/tests/fixtures/parity_manifest.json \\
       --output ../empyrean/empyrean-py/tests/fixtures/core_parity_oracle.json
 
 Cross-channel parity design:
 
-- Both sides start from **byte-identical** Cartesian states + covariance and
-  run identical physics (ForceModelTier.Standard, all event detectors on),
-  so any value divergence is a marshaling fault, not a physics difference.
+- Both sides start from **byte-identical** inputs, each scenario an object's
+  own published solution (``input_cov``: the state and the full joint, with
+  the published non-gravitational point values; no covariance here is made
+  up), and run identical physics (ForceModelTier.Standard, all event
+  detectors on), so any value divergence is a marshaling fault, not a
+  physics difference.
 - Events are bucketed by sub-table and sorted by epoch so the per-table
   index aligns across channels; epoch is an **alignment check** (a large Δ
   means the event streams diverged, which fails hard rather than comparing
@@ -40,12 +44,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import empyrean
 import numpy as np
 from empyrean import (
-    CartesianCoordinates,
-    CartesianOrbits,
     Epochs,
     NonGravParams,
     Origin,
@@ -54,8 +57,18 @@ from empyrean import (
     compute_impact_probabilities,
     generate_ephemeris,
 )
-from empyrean.coordinates.covariance import CartesianCovariance
+from empyrean.coordinates.coordinates import CometaryCoordinates
 from empyrean.observers.observers import Observers
+from empyrean.orbits.joint import (
+    AssertedSource,
+    CovarianceKind,
+    JointFunctional,
+    JointProvenance,
+    JointQuality,
+    PackedJoint,
+    PackedJoints,
+)
+from empyrean.orbits.orbits import CometaryOrbits
 
 _DATA = Path(__file__).parent / "fixtures"
 ORACLE_PATH = _DATA / "core_parity_oracle.json"
@@ -74,9 +87,7 @@ SCENARIOS: dict[str, dict] = {}
 for _s in _MANIFEST["scenarios"]:
     _g = _s["grid"]
     SCENARIOS[_s["name"]] = {
-        "epoch": _s["epoch_mjd_tdb"],
-        "state": _s["state"],
-        "cov": _s["cov_diag"],
+        "published": _s,
         "grid": [_g["start"] + _g["step"] * i for i in range(_g["n"])],
         "ip_end": _s["ip_end_mjd"],
         "eph_obs_code": _s.get("ephemeris_obs_code"),
@@ -197,25 +208,71 @@ SCENARIO_RTOL = {s["name"]: s.get("rtol", RTOL) for s in _MANIFEST["scenarios"]}
 EPOCH_TOL_DAYS = _MANIFEST["tolerances"]["epoch_tol_days"]
 
 
-def _build_orbit(s: dict) -> CartesianOrbits:
-    cov = CartesianCovariance.from_matrix(np.diag(s["cov"])[None, :, :])
-    coords = CartesianCoordinates.from_kwargs(
-        epochs=Epochs.from_kwargs(mjd=[s["epoch"]], scale="tdb"),
-        x=[s["state"][0]],
-        y=[s["state"][1]],
-        z=[s["state"][2]],
-        vx=[s["state"][3]],
-        vy=[s["state"][4]],
-        vz=[s["state"][5]],
-        covariance=cov,
+_QUALITY = {
+    "positive_definite": JointQuality.POSITIVE_DEFINITE,
+    "positive_semidefinite": JointQuality.POSITIVE_SEMIDEFINITE,
+}
+_NON_GRAV = ("ic_a1", "ic_a2", "ic_a3", "ic_g_alpha", "ic_g_r0", "ic_g_m", "ic_g_n", "ic_g_k")
+
+
+def _build_orbit(s: dict) -> CometaryOrbits:
+    """The scenario's published solution: the cometary state at the
+    covariance epoch, the full joint as published (with the quality the
+    manifest states, which the core oracle checks against the engine), and
+    the published non-gravitational point values, all eight or none, as
+    empyrean-core's ``build_seeded_orbit`` attaches them."""
+    p = s["published"]
+    seed = p["input_cov"]
+    assert p["input_cov_source"] == f"sbdb:{seed['orbit_id']}", "the source must name its seed"
+    quality = p["joint_quality"]
+    joint = PackedJoint(
+        layout_present=int(seed["layout_present"]),
+        layout_considered=0,
+        layout_marginalized=0,
+        width=int(seed["width"]),
+        tri=np.asarray(seed["tri"], dtype=np.float64),
+        kind=CovarianceKind.LINEAR,
+        quality=_QUALITY[quality["kind"]],
+        cov_rank=int(quality.get("rank", 0)),
+        cov_null_axes=int(quality.get("null_axes", 0)),
+        cov_min_eig_corr=float("nan"),
+        functional=JointFunctional.STATE,
+        provenance=JointProvenance.ASSERTED,
+        asserted_source=AssertedSource.SBDB,
+    )
+    q, e, i, node, peri, tp = seed["elements"]
+    coords = CometaryCoordinates.from_kwargs(
+        epochs=Epochs.from_kwargs(mjd=[seed["epoch_mjd_tdb"]], scale="tdb"),
+        q=[q],
+        e=[e],
+        i=[i],
+        raan=[node],
+        ap=[peri],
+        perihelion_epochs=Epochs.from_kwargs(mjd=[tp], scale="tdb"),
         frame="ecliptic_j2000",
         origin=[str(Origin.SUN)],
     )
-    return CartesianOrbits.from_kwargs(
+    stated = [k for k in _NON_GRAV if p.get(k) is not None]
+    assert len(stated) in (0, len(_NON_GRAV)), "all eight non-gravitational values or none"
+    columns: dict[str, Any] = {}
+    if stated:
+        columns["non_grav"] = NonGravParams.from_kwargs(
+            a1=[p["ic_a1"]],
+            a2=[p["ic_a2"]],
+            a3=[p["ic_a3"]],
+            model=["marsden"],
+            alpha=[p["ic_g_alpha"]],
+            r0=[p["ic_g_r0"]],
+            m=[p["ic_g_m"]],
+            n=[p["ic_g_n"]],
+            k=[p["ic_g_k"]],
+        )
+    return CometaryOrbits.from_kwargs(
         orbit_id=["parity"],
         object_id=["parity"],
         coordinates=coords,
-        non_grav=NonGravParams.from_kwargs(a1=[0.0], a2=[0.0], a3=[0.0], model=["inverse_square"]),
+        covariance=PackedJoints.from_joints([joint]),
+        **columns,
     )
 
 
@@ -324,19 +381,67 @@ def _channel_fingerprint() -> dict[str, float | None]:
     return fp
 
 
-def _close(a: float | None, b: float | None, rtol: float = RTOL) -> bool:
+def _band(key: str, core: float, rtol: float) -> float:
+    """The largest difference allowed between core's value and the channel's.
+
+    A sigma, a length in au, and the encounter's relative state (au and
+    au/day) are far below 1 in their own unit, so each is held to ``rtol`` of
+    its own size: a floor of 1 would allow a sigma of 1e-8 au to be wrong by a
+    hundred times itself. Every other field keeps
+    ``ATOL + rtol * max(|core|, 1)``."""
+    field = key.rsplit("/", 1)[-1]
+    if field.startswith(("sigma_", "relative_")) or field.endswith("_au"):
+        return rtol * abs(core)
+    return ATOL + rtol * max(1.0, abs(core))
+
+
+def _close(key: str, a: float | None, b: float | None, rtol: float) -> bool:
     if a is None and b is None:
         return True
     if a is None or b is None:
         return False
-    return abs(a - b) <= ATOL + rtol * max(1.0, abs(a))
+    return abs(a - b) <= _band(key, a, rtol)
+
+
+class _Agreement:
+    """How closely the channel agreed with the oracle: the largest difference
+    seen as a fraction of the band the comparison allows (``_band``, so at
+    most 1 inside the tolerance) and the largest
+    epoch offset between paired events. Printed so a run states its margin,
+    not only its verdict."""
+
+    def __init__(self) -> None:
+        self.values = 0
+        self.worst = 0.0
+        self.worst_key = ""
+        self.worst_epoch_days = 0.0
+
+    def value(self, key: str, core: float | None, chan: float | None, rtol: float) -> None:
+        if core is None or chan is None:
+            return
+        self.values += 1
+        diff = abs(core - chan)
+        r = diff / _band(key, core, rtol) if diff else 0.0
+        if not self.worst_key or r > self.worst:
+            self.worst, self.worst_key = r, key
+
+    def epoch(self, core: float | None, chan: float | None) -> None:
+        if core is not None and chan is not None:
+            self.worst_epoch_days = max(self.worst_epoch_days, abs(core - chan))
+
+    def line(self) -> str:
+        return (
+            f"parity agreement (python): {self.values} values compared; worst "
+            f"|core - python| / band = {self.worst:.3e} at {self.worst_key}; worst epoch "
+            f"offset {self.worst_epoch_days:.3e} d (tolerance {EPOCH_TOL_DAYS} d)"
+        )
 
 
 def test_core_parity_no_silent_value_drops() -> None:
     assert ORACLE_PATH.exists(), (
         f"Missing oracle fixture {ORACLE_PATH}. Regenerate with:\n"
         "  cd empyrean-core && cargo run --features validate --bin parity-oracle -- "
-        f"--output {ORACLE_PATH}"
+        f"--manifest {MANIFEST_PATH} --output {ORACLE_PATH}"
     )
     oracle: dict[str, float | None] = json.loads(ORACLE_PATH.read_text())
     channel = _channel_fingerprint()
@@ -350,6 +455,7 @@ def test_core_parity_no_silent_value_drops() -> None:
     misalignments: list[str] = []
     # (table, field) -> did EVERY occurrence match core? (for reverse-enforce)
     drop_all_match: dict[tuple[str, str], bool] = {}
+    agreement = _Agreement()
 
     all_keys = set(oracle) | set(channel)
     for key in sorted(all_keys):
@@ -359,6 +465,7 @@ def test_core_parity_no_silent_value_drops() -> None:
 
         if field == "epoch_mjd_tdb":
             # Pure alignment guard, never a drop, never allow-listed.
+            agreement.epoch(core, None if isinstance(chan, str) else chan)
             if chan == "__missing__" or core is None or chan is None:
                 misalignments.append(f"{key}: core={core} chan={chan} (event stream divergence)")
             elif abs(core - chan) > EPOCH_TOL_DAYS:
@@ -376,7 +483,10 @@ def test_core_parity_no_silent_value_drops() -> None:
             new_violations.append(f"{key}: channel emitted a field core does not")
             continue
 
-        matched = _close(core, chan, SCENARIO_RTOL.get(key.split("/")[0], RTOL))
+        assert not isinstance(chan, str)  # "__missing__" was handled above
+        key_rtol = SCENARIO_RTOL.get(key.split("/")[0], RTOL)
+        agreement.value(key, core, chan, key_rtol)
+        matched = _close(key, core, chan, key_rtol)
         if (table, field) in KNOWN_DROPS:
             # Track whether the drop is fully fixed (all occurrences match).
             prev = drop_all_match.get((table, field), True)
@@ -392,6 +502,7 @@ def test_core_parity_no_silent_value_drops() -> None:
         if all_match and tf in KNOWN_DROPS
     ]
 
+    print(agreement.line())
     msgs: list[str] = []
     if misalignments:
         msgs.append(

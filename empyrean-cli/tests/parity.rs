@@ -16,6 +16,10 @@
 //! topocentric angles. Any CLI-specific drops are allow-listed in
 //! CLI_EXTRA_DROPS.
 //!
+//! Every scenario starts from an object's own published solution (state and
+//! full joint), built by the function the wrapper's parity test uses and
+//! written to the command's input file; no covariance here is made up.
+//!
 //! Needs the registered data (EMPYREAN_DATA_DIR) and the `libempyrean`
 //! dylib. A command that fails, a file that is missing or unreadable and a
 //! comparison that compared nothing are test failures: this test never
@@ -25,8 +29,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use empyrean::{CoordinateState, Epoch, Frame, Orbit, OrbitBatch, Origin};
+use empyrean::OrbitBatch;
 use serde::Deserialize;
+
+#[path = "../../empyrean/tests/parity_manifest/mod.rs"]
+mod parity_manifest;
 
 #[derive(Deserialize)]
 struct Grid {
@@ -38,9 +45,9 @@ struct Grid {
 #[derive(Deserialize)]
 struct Scenario {
     name: String,
-    epoch_mjd_tdb: f64,
-    state: [f64; 6],
-    cov_diag: [f64; 6],
+    /// The published solution the scenario starts from.
+    #[serde(flatten)]
+    published: parity_manifest::Published,
     grid: Grid,
     #[serde(default)]
     rtol: Option<f64>,
@@ -143,20 +150,7 @@ fn cell(row: &[String], idx: &BTreeMap<String, usize>, name: &str) -> Option<f64
 }
 
 fn write_input_json(s: &Scenario, dir: &Path) -> PathBuf {
-    let mut cov = [[0.0_f64; 6]; 6];
-    for (i, row) in cov.iter_mut().enumerate() {
-        row[i] = s.cov_diag[i];
-    }
-    let state = CoordinateState::cartesian(
-        Epoch::from_mjd_tdb(s.epoch_mjd_tdb),
-        s.state,
-        Frame::EclipticJ2000,
-        Origin::Sun,
-    )
-    .with_covariance(cov);
-    let orbit = Orbit::new(state)
-        .with_orbit_id(s.name.clone())
-        .with_object_id(s.name.clone());
+    let orbit = s.published.orbit(&s.name);
     let batch = OrbitBatch::new(
         vec![orbit],
         vec![s.name.clone()],
@@ -454,9 +448,9 @@ fn cli_core_parity_no_silent_value_drops() {
         .iter()
         .map(|s| (s.name.clone(), s.rtol.unwrap_or(rtol)))
         .collect();
-    let close = |a: Option<f64>, b: Option<f64>, rtol: f64| match (a, b) {
+    let close = |key: &str, a: Option<f64>, b: Option<f64>, rtol: f64| match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => (x - y).abs() <= atol + rtol * x.abs().max(1.0),
+        (Some(x), Some(y)) => (x - y).abs() <= parity_manifest::band(key, x, atol, rtol),
         _ => false,
     };
     let parse = |key: &str| -> (String, String) {
@@ -484,6 +478,7 @@ fn cli_core_parity_no_silent_value_drops() {
     let mut new_violations: Vec<String> = Vec::new();
     let mut misalignments: Vec<String> = Vec::new();
     let mut drop_all_match: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let mut agreement = parity_manifest::Agreement::default();
 
     let mut keys: BTreeSet<&String> = oracle.keys().collect();
     keys.extend(channel.keys());
@@ -494,6 +489,7 @@ fn cli_core_parity_no_silent_value_drops() {
         let in_channel = channel.contains_key(key);
 
         if field == "epoch_mjd_tdb" {
+            agreement.epoch(core, channel.get(key).copied().flatten());
             match (core, channel.get(key).copied().flatten()) {
                 (Some(a), Some(b)) if (a - b).abs() <= etol => {}
                 // epoch only present on one side is fine when that table is
@@ -526,11 +522,9 @@ fn cli_core_parity_no_silent_value_drops() {
         compared += 1;
         let chan = channel.get(key).copied().flatten();
         let scenario = key.split('/').next().unwrap_or("");
-        let matched = close(
-            core,
-            chan,
-            scenario_rtol.get(scenario).copied().unwrap_or(rtol),
-        );
+        let key_rtol = scenario_rtol.get(scenario).copied().unwrap_or(rtol);
+        agreement.value(key, core, chan, atol, key_rtol);
+        let matched = close(key, core, chan, key_rtol);
         if is_drop {
             let e = drop_all_match.entry((table, field)).or_insert(true);
             *e = *e && matched;
@@ -549,6 +543,7 @@ fn cli_core_parity_no_silent_value_drops() {
         .map(|((t, f), _)| format!("({t}, {f})"))
         .collect();
 
+    println!("{}", agreement.line("cli", etol));
     let mut msgs: Vec<String> = Vec::new();
     if !misalignments.is_empty() {
         msgs.push(format!(

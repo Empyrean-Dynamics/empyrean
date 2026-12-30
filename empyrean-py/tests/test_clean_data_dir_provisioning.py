@@ -10,7 +10,7 @@ named at provisioning (slot, linked file, coverage found, required), not
 discovered at ``initialize()``.
 
 No network: every kernel is read from an installed pip data package or the
-warm ``EMPYREAN_DATA_DIR``. Tests skip **by name**, never silently pass,
+warm ``EMPYREAN_DATA_DIR``. Tests fail **by name**, never skip or silently pass,
 when a file they need is not present.
 """
 
@@ -136,7 +136,11 @@ def test_clean_data_dir_provisioning_from_pip_packages(tmp_path, monkeypatch):
     needed = set(empyrean._B612_TO_VILLENEUVE_FILENAME)
     absent = needed - set(b612)
     if absent:
-        pytest.skip(f"pip data packages not installed: {sorted(absent)}")
+        pytest.fail(
+            f"pip data packages not installed: {sorted(absent)} (they are runtime "
+            "dependencies of the wheel; install it with its dependencies)",
+            pytrace=False,
+        )
 
     monkeypatch.setenv("EMPYREAN_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("EMPYREAN_OFFLINE", raising=False)

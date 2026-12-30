@@ -1,12 +1,14 @@
-"""SBDB integration repro for the sampling uncertainty methods: query a
-real object from JPL SBDB and propagate it over a two-epoch grid under
-each uncertainty method.
+"""SBDB integration repro for the sampling uncertainty methods: take a
+real object's JPL SBDB solution and propagate it over a two-epoch grid
+under each uncertainty method.
 
-These tests hit the network (SBDB) and are skipped when it is
-unavailable, so they document/verify the end-to-end fix without gating
-the offline unit suite in ``test_uncertainty_methods.py``.
+The solution is the published Apophis record held in
+``fixtures/parity_manifest.json`` (orbit solution 220, state and full
+covariance as JPL SBDB publishes them, bit for bit), not a live query:
+the suite makes no network call, and a record that cannot be had is a
+failure, never a skip.
 
-The object comes back in the **cometary** representation (SBDB
+The object is in the **cometary** representation (SBDB
 convention), which used to surface a distinct, deeper engine limitation:
 the sigma-point path silently skipped non-Cartesian input orbits and left
 a first-order (linear) covariance in place. That is fixed engine-side:
@@ -32,21 +34,19 @@ from empyrean.coordinates.coordinates import CartesianCoordinates
 from empyrean.coordinates.covariance import CartesianCovariance
 from empyrean.ephemeris.result import OrbitOutcome
 from empyrean.orbits.orbits import CartesianOrbits
+from test_core_parity import SCENARIOS, _build_orbit
 
-_TARGET = "Apophis"
+_TARGET = "apophis"  # the manifest scenario: SBDB solution 220, published covariance
 
 
 @pytest.fixture(scope="module")
 def sbdb_orbit():
-    """Query SBDB for a real NEO with covariance; skip if the network /
-    SBDB is unavailable."""
+    """The published JPL SBDB record of Apophis with its covariance, from
+    the parity manifest (the same record every channel's parity test
+    starts from)."""
     empyrean.initialize()
-    try:
-        orb = empyrean.query_sbdb([_TARGET])
-    except Exception as e:  # any network/parse failure → skip  # noqa: BLE001
-        pytest.skip(f"SBDB query for {_TARGET} unavailable: {type(e).__name__}: {e}")
-    if orb.coordinates.covariance is None:
-        pytest.skip(f"SBDB record for {_TARGET} carries no covariance")
+    orb = _build_orbit(SCENARIOS[_TARGET])
+    assert orb.covariance is not None, f"the published {_TARGET} record must carry its covariance"
     return orb
 
 

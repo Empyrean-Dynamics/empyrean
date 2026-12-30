@@ -9,6 +9,10 @@
 //! that the wrapper drops, NaNs, or diverges on is a contract violation
 //! of the cross-channel parity design.
 //!
+//! Every scenario starts from an object's own published solution (state and
+//! full joint, built by `parity_manifest::Published::orbit`, the function the
+//! command-line test shares); no covariance here is made up.
+//!
 //! Testing the wrapper directly (not only transitively via empyrean-py)
 //! gives attribution (a wrapper-layer drop fails here, localized) and
 //! covers the wrapper as the independent Rust distribution surface.
@@ -26,10 +30,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use empyrean::{
-    Context, CoordinateState, Epoch, Frame, Orbit, Origin, PropagationConfig, UncertaintyMethod,
-};
+use empyrean::{Context, Epoch, Orbit, Origin, PropagationConfig, UncertaintyMethod};
 use serde::Deserialize;
+
+mod parity_manifest;
 
 // ── Shared manifest + committed oracle ───────────────────────────────
 
@@ -43,9 +47,9 @@ struct Grid {
 #[derive(Deserialize)]
 struct Scenario {
     name: String,
-    epoch_mjd_tdb: f64,
-    state: [f64; 6],
-    cov_diag: [f64; 6],
+    /// The published solution the scenario starts from.
+    #[serde(flatten)]
+    published: parity_manifest::Published,
     grid: Grid,
     ip_end_mjd: f64,
     #[serde(default)]
@@ -112,20 +116,7 @@ fn emit_table(
 }
 
 fn build_orbit(s: &Scenario) -> Orbit {
-    let mut cov = [[0.0_f64; 6]; 6];
-    for (i, row) in cov.iter_mut().enumerate() {
-        row[i] = s.cov_diag[i];
-    }
-    let state = CoordinateState::cartesian(
-        Epoch::from_mjd_tdb(s.epoch_mjd_tdb),
-        s.state,
-        Frame::EclipticJ2000,
-        Origin::Sun,
-    )
-    .with_covariance(cov);
-    Orbit::new(state)
-        .with_orbit_id(s.name.clone())
-        .with_object_id(s.name.clone())
+    s.published.orbit(&s.name)
 }
 
 /// Project the wrapper channel for one scenario into the oracle vocabulary.
@@ -408,10 +399,10 @@ fn wrapper_core_parity_no_silent_value_drops() {
         .iter()
         .map(|s| (s.name.clone(), s.rtol.unwrap_or(rtol)))
         .collect();
-    let close = |a: Option<f64>, b: Option<f64>, rtol: f64| -> bool {
+    let close = |key: &str, a: Option<f64>, b: Option<f64>, rtol: f64| -> bool {
         match (a, b) {
             (None, None) => true,
-            (Some(x), Some(y)) => (x - y).abs() <= atol + rtol * x.abs().max(1.0),
+            (Some(x), Some(y)) => (x - y).abs() <= parity_manifest::band(key, x, atol, rtol),
             _ => false,
         }
     };
@@ -430,6 +421,7 @@ fn wrapper_core_parity_no_silent_value_drops() {
     let mut misalignments: Vec<String> = Vec::new();
     // (table, field) -> did EVERY occurrence match core? (reverse-enforce)
     let mut drop_all_match: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let mut agreement = parity_manifest::Agreement::default();
 
     let mut all_keys: std::collections::BTreeSet<&String> = oracle.keys().collect();
     all_keys.extend(channel.keys());
@@ -440,6 +432,10 @@ fn wrapper_core_parity_no_silent_value_drops() {
         let in_channel = channel.contains_key(key);
 
         if field == "epoch_mjd_tdb" {
+            agreement.epoch(
+                oracle.get(key).copied().flatten(),
+                channel.get(key).copied().flatten(),
+            );
             match (
                 oracle.get(key).copied().flatten(),
                 channel.get(key).copied().flatten(),
@@ -477,11 +473,9 @@ fn wrapper_core_parity_no_silent_value_drops() {
 
         let chan = channel.get(key).copied().flatten();
         let scenario = key.split('/').next().unwrap_or("");
-        let matched = close(
-            core,
-            chan,
-            scenario_rtol.get(scenario).copied().unwrap_or(rtol),
-        );
+        let key_rtol = scenario_rtol.get(scenario).copied().unwrap_or(rtol);
+        agreement.value(key, core, chan, atol, key_rtol);
+        let matched = close(key, core, chan, key_rtol);
         if is_drop {
             let entry = drop_all_match.entry((table, field)).or_insert(true);
             *entry = *entry && matched;
@@ -496,6 +490,7 @@ fn wrapper_core_parity_no_silent_value_drops() {
         .map(|((t, f), _)| format!("({t}, {f})"))
         .collect();
 
+    println!("{}", agreement.line("wrapper", etol));
     let mut msgs: Vec<String> = Vec::new();
     if !misalignments.is_empty() {
         msgs.push(format!(

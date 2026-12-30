@@ -172,7 +172,7 @@ def test_read_refuses_the_legacy_flat_covariance_field(tmp_path: Path) -> None:
 
 def _resolve_cli() -> Path | None:
     """The `empyrean` CLI binary: `EMPYREAN_CLI` if set, else the worktree's
-    built binary. `None` => the determine-chain test skips."""
+    built binary. `None` => the determine-chain test fails, naming it."""
     env = os.environ.get("EMPYREAN_CLI")
     if env and Path(env).exists():
         return Path(env)
@@ -191,11 +191,16 @@ def test_cli_determine_json_joint_read_back_with_python_equals_parquet(
     reads it back with a joint equal to the parquet the same run wrote.
 
     Shells the CLI, so it needs the built binary (`EMPYREAN_CLI` or the
-    worktree target) and a populated data directory; skips otherwise.
+    worktree target) and a populated data directory; fails, naming what is
+    missing, otherwise.
     """
     cli = _resolve_cli()
     if cli is None:
-        pytest.skip("no empyrean CLI binary (set EMPYREAN_CLI)")
+        pytest.fail(
+            "no empyrean CLI binary: set EMPYREAN_CLI to a built `empyrean` "
+            "(cargo build --release --bin empyrean)",
+            pytrace=False,
+        )
     data_dir = os.environ.get("EMPYREAN_DATA_DIR")
     if not data_dir or not (Path(data_dir) / "de440.bsp").exists():
         pytest.fail("no data directory with de440.bsp", pytrace=False)

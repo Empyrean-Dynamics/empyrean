@@ -8,12 +8,14 @@ publishing the prior back as a posterior.
 
 This is the complement of the zero-seeded-non-grav fix: that fix keeps the
 Marsden force present at a zero seed so a well-determined arc estimates A2;
-this guard catches the arc that genuinely cannot. A single-apparition (1999)
-Bennu arc determines the state but leaves the Yarkovsky A2 unmeasurable, so a
+this guard catches the arc that genuinely cannot. A single-apparition (2004)
+Apophis arc determines the state but leaves the Yarkovsky A2 unmeasurable, so a
 Marsden solve on it is refused rather than returning the prior echo.
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import empyrean
 import numpy as np
@@ -28,7 +30,10 @@ from empyrean import (
     PackedJoint,
     PackedJoints,
     SolveForParams,
+    read_ades,
 )
+
+_FIXTURE = Path(__file__).parent / "fixtures" / "99942_apophis_multiapp.psv"
 
 # The Marsden axes are priored far tighter than any real optical arc can
 # improve on, so their posterior σ cannot fall below the prior, a prior
@@ -61,19 +66,20 @@ def _prior_joint(state6: np.ndarray) -> PackedJoint:
     )
 
 
-def _early_arc(obs):
-    """The 1999-2000 discovery arc, the same short optical arc the
-    zero-seeded-non-grav regression determines and refines on."""
-    years = [t[:4] for t in obs.table.column("obs_time").to_pylist()]
-    idx = np.nonzero(np.array([y in ("1999", "2000") for y in years]))[0]
-    return obs.take(idx)
+def _early_arc():
+    """The first-apparition Apophis arc (2004), the short optical arc of
+    the published multi-apparition fixture: it determines the state but
+    cannot measure the Yarkovsky A2. Read from the fixture, so no query
+    is made and the arc is always present."""
+    optical, _radar = read_ades(_FIXTURE)
+    years = [t[:4] for t in optical.table.column("obs_time").to_pylist()]
+    idx = np.nonzero(np.array([y == "2004" for y in years]))[0]
+    assert len(idx) >= 6, f"the fixture {_FIXTURE} must hold the 2004 arc; found {len(idx)} rows"
+    return optical.take(idx)
 
 
 def test_unconstrained_marsden_axis_is_refused_by_name() -> None:
-    obs = empyrean.query_observations(["101955"])
-    short = _early_arc(obs)
-    if len(short) < 6:
-        pytest.skip("no cached early Bennu arc to leave the Marsden block unconstrained")
+    short = _early_arc()
 
     anchor = empyrean.determine(
         short, config=ODConfig(solve_for=SolveForParams.STATE_ONLY)

@@ -11,6 +11,21 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: true
 
 jobs:
+  # ── Every written version against its source ────────────────────
+  # The table of surfaces is scripts/versions.py. `scripts/set-version.py` writes them, this compares
+  # them (a version tag must be reachable, hence the full history).
+  versions:
+    name: Version surfaces
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compare every written version with its source
+        run: python3 scripts/check-versions.py
+      - name: Test the version scripts
+        run: python3 -m unittest discover -s scripts/tests
+
   # ── Build & Lint ────────────────────────────────────────────────
   build-lint:
     name: Build & Lint
@@ -22,7 +37,7 @@ jobs:
         run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
 
       # empyrean-core is a path dependency (../../empyrean-core from the
-      # member crates), so it must exist as a sibling of this checkout —
+      # member crates), so it must exist as a sibling of this checkout,
       # and empyrean-core's manifest in turn references
       # empyrean-validation as an optional path dep (its validate
       # feature), which cargo metadata insists on resolving. Plain git
@@ -45,7 +60,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       # empyrean-sys resolves and dlopens libempyrean from target/release
-      # (it must exist there before anything builds against the wrapper) —
+      # (it must exist there before anything builds against the wrapper),
       # a debug-only workspace build never produces it.
       - name: Build libempyrean (release)
         run: cargo build -p empyrean-c --release
@@ -74,7 +89,7 @@ jobs:
         run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
 
       # empyrean-core is a path dependency (../../empyrean-core from the
-      # member crates), so it must exist as a sibling of this checkout —
+      # member crates), so it must exist as a sibling of this checkout,
       # and empyrean-core's manifest in turn references
       # empyrean-validation as an optional path dep (its validate
       # feature), which cargo metadata insists on resolving. Plain git
@@ -115,7 +130,7 @@ jobs:
           key: api-cache
 
       # empyrean-sys resolves and dlopens libempyrean from target/release
-      # (it must exist there before anything builds against the wrapper) —
+      # (it must exist there before anything builds against the wrapper),
       # a debug-only workspace build never produces it.
       - name: Build libempyrean (release)
         run: cargo build -p empyrean-c --release
@@ -123,7 +138,7 @@ jobs:
       - name: Run tests
         # empyrean-sys dlopens libempyrean at runtime from the path
         # resolved at build time (the sibling ../target/release in CI),
-        # so its smoke test needs the cdylib to already exist there —
+        # so its smoke test needs the cdylib to already exist there,
         # built above by "Build libempyrean (release)". build.rs emits
         # no link directives.
         run: cargo test --workspace --verbose
@@ -140,7 +155,7 @@ jobs:
       # comments. `cargo test --doc` extracts each ``` block, attaches
       # the test harness, and compiles + runs (or just compiles when
       # annotated `no_run` / skipped when annotated `ignore`). Catches
-      # API drift — if a docstring example references a renamed or
+      # API drift, if a docstring example references a renamed or
       # removed item, this surfaces it here instead of when a user
       # copies the snippet into their own code. empyrean-cli is a
       # binary crate, so no lib doctests; empyrean-c is C-ABI-only.
@@ -150,7 +165,7 @@ jobs:
           EMPYREAN_OFFLINE: "1"
 
       # Verify rustdoc generation itself succeeds without unresolved
-      # intra-doc links or other warnings — catches dangling [`Foo`]
+      # intra-doc links or other warnings, catches dangling [`Foo`]
       # references in /// comments before they become broken HTML.
       - name: Build rustdoc (deny warnings)
         run: |
@@ -183,7 +198,7 @@ jobs:
         run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
 
       # empyrean-core is a path dependency (../../empyrean-core from the
-      # member crates), so it must exist as a sibling of this checkout —
+      # member crates), so it must exist as a sibling of this checkout,
       # and empyrean-core's manifest in turn references
       # empyrean-validation as an optional path dep (its validate
       # feature), which cargo metadata insists on resolving. Plain git
@@ -245,7 +260,7 @@ jobs:
     strategy:
       fail-fast: false
       # The abi3 wheel installs on every CPython >= 3.10, but the Python source
-      # (empyrean-py/python) can still trip a version-specific break — so span
+      # (empyrean-py/python) can still trip a version-specific break, so span
       # the declared support range on Linux: 3.10 (floor) + 3.12 (build/mypy
       # target) + 3.13 (newest classifier). macOS keeps a single-version smoke
       # since version-specific breaks are OS-independent. Add 3.14 here once the
@@ -274,7 +289,7 @@ jobs:
         run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
 
       # empyrean-core is a path dependency (../../empyrean-core from the
-      # member crates), so it must exist as a sibling of this checkout —
+      # member crates), so it must exist as a sibling of this checkout,
       # and empyrean-core's manifest in turn references
       # empyrean-validation as an optional path dep (its validate
       # feature), which cargo metadata insists on resolving. Plain git
@@ -309,7 +324,7 @@ jobs:
           ruff format --check empyrean-py/python/empyrean/ empyrean-py/tests/
 
       - name: Type-check Python (mypy --strict)
-        # Static check: run once against the canonical target, not per-matrix —
+        # Static check: run once against the canonical target, not per-matrix,
         # each Python resolves a different numpy whose stubs disagree on bare
         # generics, so a per-version mypy is inconsistent, not more thorough.
         if: matrix.python == '3.12'
@@ -317,7 +332,7 @@ jobs:
           uv pip install --system mypy
           cd empyrean-py && mypy --config-file pyproject.toml python/empyrean/
 
-      # empyrean-sys links libempyrean from target/release — build the
+      # empyrean-sys links libempyrean from target/release, build the
       # cdylib before the wheel (empyrean-c is a workspace member, not
       # a cargo dependency of empyrean-py, so maturin won't build it).
       - name: Build libempyrean (release)
@@ -358,7 +373,7 @@ jobs:
           BASE="https://raw.githubusercontent.com/Empyrean-Dynamics/villeneuve/main/data/validation"
           for f in cartesian_ssb_ecliptic.csv cartesian_ssb_icrf.csv \
                    cartesian_sun_ecliptic.csv cartesian_sun_icrf.csv \
-                   cometary_sbdb.csv elements_sun_ecliptic.csv \
+                   elements_sun_ecliptic.csv \
                    ephemeris_observer.csv metadata.txt \
                    observer_geocentric_icrf.csv observer_ssb_ecliptic.csv \
                    observer_ssb_icrf.csv observer_sun_ecliptic.csv \
@@ -376,7 +391,7 @@ jobs:
           EMPYREAN_OFFLINE: "1"
 
       # The rest of the suite: the contract tests that pin the Python
-      # surface — time-scale typing, no-silent-drops, core parity, the
+      # surface, time-scale typing, no-silent-drops, core parity, the
       # wide-cross round trip, planning. Benchmarks are excluded because
       # the step below runs them under --benchmark-only.
       # No EMPYREAN_OFFLINE floor here: test_download_data.py calls
@@ -416,7 +431,7 @@ jobs:
   # the engine repos' `sibling-tag-push` was removed from both sides,
   # so an engine tag reaches validation when core bumps its pin.
   #
-  # Requires `VALIDATION_DISPATCH_TOKEN` — a fine-grained PAT scoped to
+  # Requires `VALIDATION_DISPATCH_TOKEN`, a fine-grained PAT scoped to
   # the empyrean-validation repo only with `Contents: read and write`.
   # That is the repository_dispatch endpoint's fine-grained
   # requirement; `actions: write` is the workflow_dispatch endpoint's

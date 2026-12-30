@@ -75,9 +75,9 @@ def _ephemeris_to_dict(eph: Ephemeris) -> dict[str, list[str] | FloatArray]:
 def _column_to_float(col: pa.Array | None, n: int) -> FloatArray:
     if col is None:
         return np.full(n, np.nan)
-    arr = np.asarray(col.to_numpy(zero_copy_only=False), dtype=np.float64)
-    result: FloatArray = np.nan_to_num(arr, nan=np.nan)
-    return result
+    # A NaN stays NaN and an infinity stays an infinity: `np.nan_to_num` would
+    # turn +-inf into +-1.797e308 on its way to the file.
+    return np.asarray(col.to_numpy(zero_copy_only=False), dtype=np.float64)
 
 
 IntArray = np.ndarray[Any, np.dtype[np.int64]]

@@ -2065,6 +2065,37 @@ struct EphemerisRow {
     expansion_second: Option<f64>,
 }
 
+/// JSON has no infinity: `serde_json` writes one as `null`, which reads back
+/// as an absent value. A row that holds an infinity is refused by name here,
+/// naming its orbit, its position and its column; parquet and CSV hold the
+/// infinity itself.
+fn refuse_infinite_for_json(rows: &[EphemerisRow]) -> Result<(), String> {
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    for row in rows {
+        wtr.serialize(row).map_err(|e| format!("csv write: {e}"))?;
+    }
+    let bytes = wtr.into_inner().map_err(|e| format!("csv flush: {e}"))?;
+    let mut rdr = csv::Reader::from_reader(bytes.as_slice());
+    let header = rdr
+        .headers()
+        .map_err(|e| format!("csv header: {e}"))?
+        .clone();
+    for (i, rec) in rdr.records().enumerate() {
+        let rec = rec.map_err(|e| format!("csv read: {e}"))?;
+        for (name, value) in header.iter().zip(rec.iter()) {
+            if matches!(value, "inf" | "-inf" | "+inf") {
+                return Err(format!(
+                    "ephemeris row {i} (orbit {:?}): column {name} is {value}, and JSON cannot \
+                     hold an infinity (it would read back as null); write parquet or CSV, \
+                     which hold it",
+                    rows[i].orbit_id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ephemeris_to_rows(entries: &[EmpyreanEphemerisEntry]) -> Vec<EphemerisRow> {
     entries
         .iter()
@@ -2204,6 +2235,7 @@ pub unsafe extern "C" fn empyrean_ephemeris_write_json(
 ) -> i32 {
     array_in_op(path, entries_ptr, num_entries, |p, slice| {
         let rows = ephemeris_to_rows(slice);
+        refuse_infinite_for_json(&rows)?;
         write_json(p, &rows)
     })
 }
@@ -6293,6 +6325,73 @@ mod ephemeris_cov_kind_writer_tests {
         e.dec_deg = -4.25;
         e.cov_kind = cov_kind;
         e
+    }
+
+    /// An infinity in an ephemeris row is written as an infinity in parquet
+    /// and CSV, and refused by name in JSON, which cannot hold one.
+    #[test]
+    fn an_infinity_is_written_as_one_or_refused_by_name() {
+        let dir = tmp_dir("eph_inf");
+        let mut hi = entry(61000.0, 0);
+        hi.mag = f64::INFINITY;
+        let mut lo = entry(61001.0, 0);
+        lo.elongation_deg = f64::NEG_INFINITY;
+        let entries = [hi, lo];
+        let path =
+            |ext: &str| CString::new(dir.join(format!("e.{ext}")).to_str().unwrap()).unwrap();
+        let (pq, cs, js) = (path("parquet"), path("csv"), path("json"));
+        assert_eq!(
+            unsafe { empyrean_ephemeris_write_parquet(pq.as_ptr(), entries.as_ptr(), 2) },
+            0
+        );
+        assert_eq!(
+            unsafe { empyrean_ephemeris_write_csv(cs.as_ptr(), entries.as_ptr(), 2) },
+            0
+        );
+        let text = std::fs::read_to_string(dir.join("e.csv")).unwrap();
+        let header: Vec<&str> = text.lines().next().unwrap().split(',').collect();
+        let mag_at = header.iter().position(|h| *h == "mag").unwrap();
+        let el_at = header.iter().position(|h| *h == "elongation_deg").unwrap();
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').collect())
+            .collect();
+        assert_eq!(rows[0][mag_at], "inf");
+        assert_eq!(rows[1][el_at], "-inf");
+        let file = File::open(dir.join("e.parquet")).unwrap();
+        let mut reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let col = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(col("mag").value(0), f64::INFINITY);
+        assert_eq!(col("elongation_deg").value(1), f64::NEG_INFINITY);
+
+        let code = unsafe { empyrean_ephemeris_write_json(js.as_ptr(), entries.as_ptr(), 2) };
+        assert_ne!(code, 0, "JSON cannot hold an infinity");
+        let msg = unsafe { CStr::from_ptr(crate::empyrean_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            msg.contains("row 0") && msg.contains("column mag") && msg.contains("inf"),
+            "{msg}"
+        );
+        assert!(
+            !dir.join("e.json").exists(),
+            "no half-written JSON file is left"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The ephemeris files carry the object id and the sky covariance, in

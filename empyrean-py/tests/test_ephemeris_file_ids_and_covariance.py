@@ -97,3 +97,35 @@ def test_an_ephemeris_batch_with_a_shared_orbit_id_is_refused() -> None:
     empyrean.initialize()
     with pytest.raises(Exception, match="share orbit_id"):
         generate_ephemeris(_orbits(["same", "same"], ["a", "b"]), _observers())
+
+
+def test_an_infinity_in_an_ephemeris_is_written_as_one_or_refused_by_name(tmp_path) -> None:
+    import pyarrow as pa
+
+    empyrean.initialize()
+    result = generate_ephemeris(_orbits(["A1", "B2"], ["objA", "objB"]), _observers()).ephemeris
+    n = len(result)
+    mag = np.full(n, np.nan)
+    mag[0] = np.inf
+    elongation = np.full(n, 100.0)
+    elongation[-1] = -np.inf
+    result = result.set_column("mag", pa.array(mag)).set_column("elongation", pa.array(elongation))
+
+    pq_path = tmp_path / "e.parquet"
+    write_ephemeris_parquet(str(pq_path), result)
+    table = pq.read_table(pq_path)
+    assert table["mag"].to_numpy()[0] == np.inf
+    assert table["elongation_deg"].to_numpy()[-1] == -np.inf
+    assert np.isnan(table["mag"].to_numpy()[1:]).all(), "NaN stays NaN"
+
+    csv_path = tmp_path / "e.csv"
+    write_ephemeris_csv(str(csv_path), result)
+    lines = csv_path.read_text().splitlines()
+    header = lines[0].split(",")
+    assert lines[1].split(",")[header.index("mag")] == "inf"
+    assert lines[-1].split(",")[header.index("elongation_deg")] == "-inf"
+
+    json_path = tmp_path / "e.json"
+    with pytest.raises(Exception, match=r"column (mag|elongation_deg).*infinity"):
+        write_ephemeris_json(str(json_path), result)
+    assert not json_path.exists()

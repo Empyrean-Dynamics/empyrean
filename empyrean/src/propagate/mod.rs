@@ -4,8 +4,8 @@
 //! values and a list of target epochs (MJD TDB) and returns a
 //! [`PropagationResult`] carrying propagated states, detected events
 //! (close approaches, periapses, SOI crossings, occultations, eclipses,
-//! atmospheric entries, …), and — when the configured
-//! [`UncertaintyMethod`] populates them — STMs and STTs on each state.
+//! atmospheric entries, …), and, when the configured
+//! [`UncertaintyMethod`] populates them, STMs and STTs on each state.
 //!
 //! # Example: multi-epoch propagation with events
 //!
@@ -38,8 +38,11 @@
 //! # Choosing an uncertainty method
 //!
 //! See [`UncertaintyMethod`]. The default is
-//! [`UncertaintyMethod::FirstOrder`] (linear covariance via STM —
-//! adequate for the bulk of NEO work). Use
+//! [`UncertaintyMethod::FirstOrder`] (linear covariance via STM,
+//! adequate for the bulk of NEO work). [`UncertaintyMethod::Auto`]
+//! chooses per row and climbs a row whose expansion cannot be trusted to
+//! Monte Carlo, which can take hundreds or thousands of times longer; a
+//! named method keeps the cost fixed. Use
 //! [`UncertaintyMethod::SecondOrder`] near a planetary close approach
 //! (for the second-order impact-probability correction);
 //! [`UncertaintyMethod::SigmaPoint`] /
@@ -53,8 +56,8 @@
 //! close-approach windows) the engine splits the input Gaussian and
 //! retains the resulting components at every close approach where the
 //! splitter actually fired. Those components come back on
-//! [`PropagationResult::mixtures`] — one [`MixtureChain`] per input
-//! orbit — and per-epoch via
+//! [`PropagationResult::mixtures`], one [`MixtureChain`] per input
+//! orbit, and per-epoch via
 //! [`PropagationResult::mixture_at`]. They are the mixture itself, not
 //! its moment collapse: a consumer can evaluate
 //! \\(\\sum_k w_k \\, \\mathcal{N}(x \\mid \\mu_k, \\Sigma_k)\\)
@@ -81,17 +84,19 @@ mod config;
 mod result;
 
 pub use config::{
-    AdvancedIntegratorConfig, CaptureCriterion, DenseOrigin, DiagnosticsConfig,
-    EphemerisOverlapPolicy, EventConfig, ForceModelTier, IntegratorChoice, OriginSwitchingConfig,
-    PropagationConfig, UncertaintyMethod,
+    AdvancedIntegratorConfig, CaptureCriterion, DOP853_DEFAULT_EPSILON, DenseOrigin,
+    DiagnosticsConfig, EphemerisOverlapPolicy, EventConfig, ForceModelTier, GR15_DEFAULT_EPSILON,
+    IntegratorChoice, OriginSwitchingConfig, PropagationConfig, UncertaintyMethod,
 };
 pub use result::{
-    ComponentStatus, CovarianceKind, Event, MixtureChain, MixtureComponent, MixtureTally,
-    OrbitOutcome, PropagatedState, PropagationResult, TaggedCovariance,
+    ComponentStatus, ContactKind, ContactSurface, CovarianceKind, EncounterPoint,
+    EpisodeProbabilityStatus, Event, ExpansionValidityKind, MixtureChain, MixtureComponent,
+    MixtureTally, OrbitOutcome, PropagatedState, PropagationResult, SampleMethod, TaggedCovariance,
+    UnattributedContactReason,
 };
 
 // Internal types other modules in this crate reach for via the
-// `crate::propagate::` path — re-exported here so the move into
+// `crate::propagate::` path, re-exported here so the move into
 // submodules does not break callers (ephemeris, od, session).
 pub(crate) use config::PropConfigKeep;
 
@@ -124,7 +129,7 @@ impl Context {
         config: &PropagationConfig,
     ) -> Result<PropagationResult> {
         // Hold the per-orbit identifier CStrings alive across the FFI
-        // call — `EmpyreanOrbit.orbit_id` / `.object_id` borrow into
+        // call; `EmpyreanOrbit.orbit_id` / `.object_id` borrow into
         // their backing storage.
         // Refuse an unserviceable pairing before any work starts, so a
         // caller never receives a silently downgraded uncertainty.
@@ -150,6 +155,15 @@ impl Context {
             // Per-orbit delivery channel, filled by empyrean_propagate.
             num_orbits: 0,
             outcomes: std::ptr::null_mut(),
+            // Typed warnings, filled by empyrean_propagate.
+            warnings: std::ptr::null_mut(),
+            num_warnings: 0,
+            auto_decisions: std::ptr::null_mut(),
+            num_auto_decisions: 0,
+            auto_row_bases: std::ptr::null_mut(),
+            num_auto_row_bases: 0,
+            encounters: std::ptr::null_mut(),
+            num_encounters: 0,
         };
         let code = unsafe {
             empyrean_sys::empyrean_propagate(
@@ -176,7 +190,7 @@ impl Context {
 ///
 /// Shared by the one-shot [`Context::propagate`] and the pre-built
 /// [`BuiltSystem::propagate`](crate::BuiltSystem::propagate) so both produce
-/// byte-identical output — the handle only changes *when* the force model is
+/// byte-identical output; the handle only changes *when* the force model is
 /// assembled, never the marshaling. `num_orbits` is the INPUT orbit count,
 /// used to size the per-orbit mixture-chain padding; the object-id array is
 /// sized by the C side at `num_states` (one id per delivered state row,
@@ -189,7 +203,7 @@ pub(crate) fn marshal_propagation_result(
     // `slice::from_raw_parts` requires a non-null pointer even for
     // length 0, but the C ABI hands back a null pointer for an empty
     // array (e.g. no detected events), so guard each one.
-    let states: Vec<PropagatedState> = if ffi_result.states.is_null() {
+    let mut states: Vec<PropagatedState> = if ffi_result.states.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(ffi_result.states, ffi_result.num_states) }
@@ -197,11 +211,43 @@ pub(crate) fn marshal_propagation_result(
             .map(|s| PropagatedState::from_ffi(s, request))
             .collect::<Result<_>>()?
     };
+    // Why each row carries its rung under `Auto`: parallel to `states`, absent
+    // (null) when no row came from an `Auto` orbit.
+    if !ffi_result.auto_row_bases.is_null() {
+        if ffi_result.num_auto_row_bases != states.len() {
+            return Err(Error::invalid_input(format!(
+                "C ABI returned {} Auto row bases for {} states",
+                ffi_result.num_auto_row_bases,
+                states.len()
+            )));
+        }
+        for (state, b) in states.iter_mut().zip(unsafe {
+            std::slice::from_raw_parts(ffi_result.auto_row_bases, ffi_result.num_auto_row_bases)
+        }) {
+            state.auto_basis = crate::AutoRowBasis::from_ffi(b, request)?.map(Box::new);
+        }
+    }
+    let auto_decisions: Vec<Option<crate::AutoDecision>> = if ffi_result.auto_decisions.is_null() {
+        vec![None; num_orbits]
+    } else {
+        if ffi_result.num_auto_decisions != num_orbits {
+            return Err(Error::invalid_input(format!(
+                "C ABI returned {} Auto decisions for {num_orbits} input orbits",
+                ffi_result.num_auto_decisions
+            )));
+        }
+        unsafe {
+            std::slice::from_raw_parts(ffi_result.auto_decisions, ffi_result.num_auto_decisions)
+        }
+        .iter()
+        .map(|d| crate::AutoDecision::from_ffi(d, request))
+        .collect::<Result<_>>()?
+    };
     let object_ids = if ffi_result.object_ids.is_null() {
         Vec::new()
     } else {
-        // The C side sizes this array at `num_states` — one id per delivered
-        // state row, parallel to `states` — NOT at `num_orbits`. Reading
+        // The C side sizes this array at `num_states`: one id per delivered
+        // state row, parallel to `states`, NOT at `num_orbits`. Reading
         // `num_orbits` entries runs past the allocation whenever
         // `num_states < num_orbits`, which is exactly a mixed batch (a failed
         // orbit contributes no rows) resolved to a single epoch; the read
@@ -228,8 +274,18 @@ pub(crate) fn marshal_propagation_result(
             .collect::<Result<Vec<_>>>()?
     };
 
+    // The dense points of every encounter: null unless dense output was asked.
+    let encounters: Vec<EncounterPoint> = if ffi_result.encounters.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(ffi_result.encounters, ffi_result.num_encounters) }
+            .iter()
+            .map(|p| EncounterPoint::from_ffi(p, request))
+            .collect::<Result<_>>()?
+    };
+
     // Per-orbit AGM mixture chains. The C ABI emits one row per input
-    // orbit (empty for an orbit whose splitter never fired) — EXCEPT
+    // orbit (empty for an orbit whose splitter never fired), EXCEPT
     // when no orbit in the batch produced sensitivity tensors at all, in
     // which case the engine empties the vector wholesale and the C ABI
     // hands back zero rows. Copied eagerly, like the three arrays above:
@@ -246,13 +302,13 @@ pub(crate) fn marshal_propagation_result(
     };
     // Pad that wholesale-empty case to one EMPTY chain per input orbit,
     // so `mixtures` is positional with the input batch for EVERY method
-    // and every batch — which is what the field documents and what a
+    // and every batch, which is what the field documents and what a
     // `zip` against the input orbits silently gets wrong otherwise (zero
     // iterations reads as "every orbit processed"). An empty chain is
     // not a fabrication: empty components is exactly how "this orbit
     // split nothing" is spelled everywhere else in this array. A padded
     // row carries no `orbit_id`, because the engine emitted no chain to
-    // name — join positionally, as the field says. Any other length is a
+    // name; join positionally, as the field says. Any other length is a
     // C-ABI contract violation and is named, not padded over.
     let mixtures = match mixtures.len() {
         n if n == num_orbits => mixtures,
@@ -302,7 +358,19 @@ pub(crate) fn marshal_propagation_result(
     // tagged-covariance accessors stay callable; it is freed when the
     // returned `PropagationResult` drops. The owned `states` / `object_ids`
     // / `events` / `mixtures` above are independent copies.
+    let warnings =
+        crate::warnings::read_warnings(ffi_result.warnings, ffi_result.num_warnings, request)?;
+
     Ok(PropagationResult::new(
-        states, object_ids, events, mixtures, outcomes, ffi_result, request,
+        states,
+        object_ids,
+        events,
+        mixtures,
+        outcomes,
+        warnings,
+        auto_decisions,
+        encounters,
+        ffi_result,
+        request,
     ))
 }

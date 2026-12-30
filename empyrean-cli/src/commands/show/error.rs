@@ -1,7 +1,7 @@
 //! Typed failures for `empyrean show`.
 //!
 //! Every variant names the file it was reading and what it was trying to
-//! do with it. A reader that cannot understand a byte says so and stops —
+//! do with it. A reader that cannot understand a byte says so and stops:
 //! it never skips the row, substitutes a default, or degrades the table
 //! to the subset it happened to parse.
 
@@ -22,7 +22,7 @@ pub enum ShowError {
         head: String,
     },
 
-    /// The extension promised one format and the content is another —
+    /// The extension promised one format and the content is another:
     /// the file is mislabelled or truncated.
     ContentMismatch {
         path: PathBuf,
@@ -80,7 +80,7 @@ pub enum ShowError {
 
     /// A JSON record carried a key absent from the first record. The
     /// header is pinned by record 1 so it can stay on screen while the
-    /// file streams, which leaves nowhere to put a late-arriving column —
+    /// file streams, which leaves nowhere to put a late-arriving column,
     /// and dropping it would lose data.
     JsonSchemaDrift {
         path: PathBuf,
@@ -168,7 +168,7 @@ impl fmt::Display for ShowError {
             } => write!(
                 f,
                 "{} is named like {claimed} but does not contain {claimed} \
-                 (leading bytes: {head:?}) — the file is mislabelled or truncated",
+                 (leading bytes: {head:?}), the file is mislabelled or truncated",
                 path.display()
             ),
             Self::Io {
@@ -222,7 +222,7 @@ impl fmt::Display for ShowError {
                 found,
             } => write!(
                 f,
-                "{}: record {record} is a JSON {found}, not an object — \
+                "{}: record {record} is a JSON {found}, not an object, \
                  `show` renders one object per row",
                 path.display()
             ),
@@ -240,7 +240,7 @@ impl fmt::Display for ShowError {
                 available,
             } if available.is_empty() => write!(
                 f,
-                "{}: cannot select `{name}` — the file declares no columns at all \
+                "{}: cannot select `{name}`, the file declares no columns at all \
                  (an empty CSV has no header row, and an empty JSON array has no \
                  record to read a schema from). Without --columns it shows as 0 rows",
                 path.display()
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(describe_head(&[0x00, 0x01, b'a']), "\\x00\\x01a");
     }
 
-    /// Only the first 16 bytes go in the message — an error should not
+    /// Only the first 16 bytes go in the message: an error should not
     /// dump a megabyte of a binary file into the terminal.
     #[test]
     fn head_is_bounded() {

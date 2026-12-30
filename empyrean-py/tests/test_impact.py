@@ -16,7 +16,7 @@ from empyrean import (
 def _make_test_orbit(*, with_non_grav: bool) -> CartesianOrbits:
     """Build a single-orbit batch with or without non-gravitational params.
 
-    Heliocentric, near-1 AU, near-circular — won't trigger Earth events
+    Heliocentric, near-1 au, near-circular; won't trigger Earth events
     in the short propagation window the tests use, but still exercises
     the input-marshalling code path.
     """
@@ -55,14 +55,14 @@ def test_compute_impact_probabilities_without_non_grav():
     """
     empyrean.initialize()
     orbits = _make_test_orbit(with_non_grav=False)
-    # Plain call — no body filter, no methods of substance — just
+    # Plain call, no body filter, no methods of substance, just
     # exercise `_common_orbit_args` end-to-end. Should not raise.
     ips = compute_impact_probabilities(
         orbits,
         end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     # Heliocentric near-1-AU orbit with a 10-day window won't have
     # any Earth events; what matters is that the call succeeded.
     assert isinstance(ips, type(ips))
@@ -70,7 +70,7 @@ def test_compute_impact_probabilities_without_non_grav():
 
 def test_compute_impact_probabilities_accepts_gaussian_mixture():
     """GaussianMixture (AGM) is accepted by the impact-probability harness
-    in all three spec forms — dataclass, enum, and string — mapping to
+    in all three spec forms (dataclass, enum, and string), mapping to
     tag 5; its mixture-corrected impact probability is reported on the
     ``ip_agm`` column (populated when the splitter fires above its
     nonlinearity threshold). Before the fix it raised
@@ -93,12 +93,12 @@ def test_compute_impact_probabilities_accepts_gaussian_mixture():
         end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
         methods=[GaussianMixture()],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     assert isinstance(ips, type(ips))
 
 
 def test_compute_impact_probabilities_with_non_grav_present():
-    """Same call shape, but with non_grav populated — confirms the
+    """Same call shape, but with non_grav populated; confirms the
     happy path still works after the fix."""
     empyrean.initialize()
     orbits = _make_test_orbit(with_non_grav=True)
@@ -107,5 +107,5 @@ def test_compute_impact_probabilities_with_non_grav_present():
         end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     assert isinstance(ips, type(ips))

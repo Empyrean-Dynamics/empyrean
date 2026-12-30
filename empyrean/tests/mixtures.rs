@@ -1,7 +1,7 @@
 //! The AGM mixture read-back, end to end through the C ABI.
 //!
-//! The wrapper used to copy exactly three arrays off the FFI result —
-//! states, object_ids and events — and never touch `mixtures` /
+//! The wrapper used to copy exactly three arrays off the FFI result,
+//! states, object_ids and events, and never touch `mixtures` /
 //! `num_mixtures`, so every retained component died at that one
 //! function while the C ABI happily populated them. These tests are the
 //! shape of that gap: a real propagation with a genuinely nonlinear
@@ -32,7 +32,7 @@ fn try_context() -> Option<Context> {
     None
 }
 
-/// 99942 Apophis, heliocentric ecliptic Cartesian at MJD 61000 TDB —
+/// 99942 Apophis, heliocentric ecliptic Cartesian at MJD 61000 TDB,
 /// upstream of the 2029-04-13 Earth encounter.
 // Shortest round-tripping f64 literals of the JPL SBDB state; the
 // source values carry more digits than an f64 can hold, and these
@@ -50,7 +50,7 @@ const T0_MJD: f64 = 61000.0;
 /// Straddles the 2029 Earth close approach (MJD ≈ 62239).
 const T1_MJD: f64 = 62400.0;
 
-/// Apophis with a deliberately loose covariance — loose enough that the
+/// Apophis with a deliberately loose covariance, loose enough that the
 /// mapping through the 2029 Earth encounter is genuinely nonlinear, which
 /// is the regime AGM exists for. σ_pos ≈ 1.5e3 km, σ_vel ≈ 1.5e-4 km/s.
 fn apophis_with_loose_covariance() -> Orbit {
@@ -89,7 +89,7 @@ fn apophis_tight() -> Orbit {
     Orbit::new(state).with_orbit_id("apophis-tight")
 }
 
-/// The same object with NO covariance of any kind — a perfectly
+/// The same object with NO covariance of any kind: a perfectly
 /// ordinary ballistic input, and the one batch shape for which the
 /// engine returns no mixture chains at all.
 fn apophis_ballistic(id: &str) -> Orbit {
@@ -133,8 +133,7 @@ fn mixture_config() -> PropagationConfig {
 #[test]
 fn gaussian_mixture_retains_components_through_an_earth_encounter() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping gaussian_mixture_retains_components_...: no data dir");
-        return;
+        panic!("cannot run gaussian_mixture_retains_components_...: no data dir");
     };
     let orbits = [apophis_with_loose_covariance()];
     let result = ctx
@@ -144,7 +143,7 @@ fn gaussian_mixture_retains_components_through_an_earth_encounter() {
     assert_eq!(
         result.mixtures.len(),
         orbits.len(),
-        "one chain per input orbit, always — the positional join with the input \
+        "one chain per input orbit, always, the positional join with the input \
          batch is the C ABI's documented contract"
     );
 
@@ -179,15 +178,16 @@ fn gaussian_mixture_retains_components_through_an_earth_encounter() {
                 c.mean.iter().all(|v| v.is_finite()),
                 "component mean must be finite"
             );
-            assert!(
-                c.joint
-                    .state_block()
-                    .iter()
-                    .flatten()
-                    .all(|v| v.is_finite()),
-                "component covariance must be finite"
-            );
-            // The basis decoded rather than defaulted — an unknown tag
+            // A component the engine formed no validity index for carries no
+            // joint (stated absent, never zeros); one that carries a joint
+            // carries a finite one.
+            if let Some(j) = &c.joint {
+                assert!(
+                    j.state_block().iter().flatten().all(|v| v.is_finite()),
+                    "component covariance must be finite"
+                );
+            }
+            // The basis decoded rather than defaulted: an unknown tag
             // errors out of the marshal, so reaching here proves it.
             assert!(matches!(
                 c.frame,
@@ -214,12 +214,11 @@ fn gaussian_mixture_retains_components_through_an_earth_encounter() {
 }
 
 /// The chains are aligned with the object ids by index, and a
-/// FirstOrder run still yields one chain per orbit — empty, not absent.
+/// FirstOrder run still yields one chain per orbit: empty, not absent.
 #[test]
 fn mixture_chains_are_positional_and_first_order_yields_empty_chains() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping mixture_chains_are_positional_...: no data dir");
-        return;
+        panic!("cannot run mixture_chains_are_positional_...: no data dir");
     };
     let orbits = [apophis_with_loose_covariance(), apophis_tight()];
     let result = ctx
@@ -230,7 +229,7 @@ fn mixture_chains_are_positional_and_first_order_yields_empty_chains() {
         assert_eq!(
             Some(chain.orbit_id.as_str()),
             orbits[i].orbit_id.as_deref(),
-            "chain {i} must carry input orbit {i}'s own id — the positional join \
+            "chain {i} must carry input orbit {i}'s own id, the positional join \
              the C ABI documents"
         );
     }
@@ -245,7 +244,7 @@ fn mixture_chains_are_positional_and_first_order_yields_empty_chains() {
     assert_eq!(
         fo.mixtures.len(),
         orbits.len(),
-        "FirstOrder still emits one row per orbit — empty, not absent"
+        "FirstOrder still emits one row per orbit: empty, not absent"
     );
     for chain in &fo.mixtures {
         assert!(
@@ -257,20 +256,19 @@ fn mixture_chains_are_positional_and_first_order_yields_empty_chains() {
 
 /// A batch whose orbits carry no covariance at all is the one case the
 /// engine answers with an EMPTY mixtures vector rather than one row per
-/// orbit — it zeroes the vector wholesale when no orbit produced
+/// orbit; it zeroes the vector wholesale when no orbit produced
 /// sensitivity tensors. The wrapper pads it back to one empty chain per
 /// orbit, so `mixtures` is positional with the input batch for every
 /// method and every batch.
 ///
 /// FAILS on the unpadded marshal with `mixtures.len() == 0` for two
-/// input orbits — under which `zip(&orbits, &result.mixtures)` iterates
+/// input orbits, under which `zip(&orbits, &result.mixtures)` iterates
 /// zero times and reads as "every orbit processed", and
 /// `&result.mixtures[i]` panics.
 #[test]
 fn a_covariance_less_batch_still_yields_one_empty_chain_per_orbit() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping a_covariance_less_batch_...: no data dir");
-        return;
+        panic!("cannot run a_covariance_less_batch_...: no data dir");
     };
     let orbits = [
         apophis_ballistic("ballistic-a"),
@@ -297,12 +295,12 @@ fn a_covariance_less_batch_still_yields_one_empty_chain_per_orbit() {
             result.mixtures.len(),
             orbits.len(),
             "{label}: one row per input orbit, even when the engine produced no chains \
-             at all — otherwise a positional join silently covers nothing"
+             at all, otherwise a positional join silently covers nothing"
         );
         for (i, chain) in result.mixtures.iter().enumerate() {
             assert!(
                 chain.ca_epochs.is_empty() && chain.components.is_empty(),
-                "{label}: chain {i} must be empty — nothing split"
+                "{label}: chain {i} must be empty: nothing split"
             );
         }
         assert_eq!(
@@ -313,90 +311,116 @@ fn a_covariance_less_batch_still_yields_one_empty_chain_per_orbit() {
     }
 }
 
-/// The exposed components are the same objects the collapsed readback is
-/// derived from: recomputing the moment collapse
-/// \\(\Sigma = \sum_k \bar{w}_k (\Sigma_k + d_k d_k^\top)\\) from them
-/// reproduces `covariance_at_cartesian` on the Mixture-tagged row.
+/// The mixture record and the mixture row are two different objects of one
+/// split, and the wrapper delivers each as the engine computed it.
 ///
-/// Catches a future divergence between the two surfaces — the whole
-/// point of exposing components beside a collapsed tag.
+/// The record (`mixtures`) holds the split's components AT their capture
+/// epoch. A row past the split carries those components transported to the
+/// row's own epoch and collapsed there, so at the split epoch itself the two
+/// are not the same moment: the record's collapse of the \\(x x\\) variance
+/// is \\(1.19187 \\times 10^{-6}\\) au\\(^2\\), the row's covariance is
+/// \\(1.15521 \\times 10^{-6}\\) au\\(^2\\) (the engine's own values for the
+/// same orbit and request, read off `PropagationResult` with the distribution's
+/// integrator tolerance). Asserting the first equal to the second, as this test
+/// once did, asserted a relation the engine does not state.
+///
+/// What this test pins instead: the record's collapse (from the delivered
+/// components, weights renormalised over the ones that enter the moment) equals
+/// the engine's record value; the row's covariance equals the engine's row
+/// value; and the two differ, so a wrapper that served the record in place of
+/// the row (or the reverse) goes red. The values come from the registered
+/// kernel set, so they are held to a relative \\(10^{-6}\\), the integrator's
+/// own repeatability, not to bits.
 #[test]
-fn exposed_components_reproduce_the_collapsed_covariance() {
+fn the_record_and_the_row_are_the_engines_own_at_the_split_epoch() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping exposed_components_reproduce_...: no data dir");
-        return;
+        panic!("cannot run the_record_and_the_row_...: no data dir");
     };
     let orbits = [apophis_with_loose_covariance()];
-    let grid = epochs();
+    // A row's epoch IS a split epoch only when asked for, so the grid asks for
+    // exactly the split epochs a first run found.
+    let first = ctx
+        .propagate(&orbits, &epochs(), &mixture_config())
+        .expect("mixture propagation must succeed");
+    let grid: Vec<Epoch> = first.mixtures[0].ca_epochs.clone();
+    assert_eq!(grid.len(), 1, "one split on this fixture");
     let result = ctx
         .propagate(&orbits, &grid, &mixture_config())
         .expect("mixture propagation must succeed");
 
-    // Queried per epoch rather than through `covariance_series_cartesian`:
-    // the series accessor fails the WHOLE orbit if any single epoch
-    // resolves to Mixture with nothing retained there, which is a real
-    // engine-side condition on this fixture and is not what this test is
-    // about.
-    let tolerance_days = 50.0;
-    let mut checked = 0usize;
-    for k in 0..grid.len() {
-        let Ok(tagged) = result.covariance_at_cartesian(0, k) else {
-            continue;
-        };
-        if tagged.kind() != empyrean::CovarianceKind::Mixture {
-            continue;
-        }
-        let epoch_mjd = tagged.epoch.mjd_tdb().expect("finite epoch");
-        let Some(components) = result.mixture_at(0, epoch_mjd, tolerance_days) else {
-            continue;
-        };
-        if components.is_empty() {
-            continue;
-        }
-        let collapsed = collapse(components);
-        // The 6×6 state block is a derived read-only view of the tagged joint.
-        let ref_matrix = tagged.matrix();
-        // Compare relative to the diagonal scale: the collapse is a sum
-        // of products of ~1e-10-scale numbers, so an absolute tolerance
-        // would be meaningless.
-        let scale: f64 = (0..6).map(|i| ref_matrix[i][i].abs()).fold(0.0, f64::max);
-        for (r, (got_row, want_row)) in collapsed.iter().zip(ref_matrix).enumerate() {
-            for (c, (got, want)) in got_row.iter().zip(want_row).enumerate() {
-                assert!(
-                    (got - want).abs() <= 1e-6 * scale.max(f64::MIN_POSITIVE),
-                    "recomputed collapse[{r}][{c}] = {got} disagrees with the tagged \
-                     readback {want} (scale {scale:e}) — the exposed components and \
-                     the collapsed covariance have diverged"
-                );
-            }
-        }
-        checked += 1;
-        break;
-    }
+    let tagged = result
+        .covariance_at_cartesian(0, 0)
+        .expect("the row at the split epoch delivers a covariance");
+    assert_eq!(tagged.kind(), empyrean::CovarianceKind::Mixture);
+    let row = tagged.matrix()[0][0];
+    let epoch_mjd = tagged.epoch.mjd_tdb().expect("finite epoch");
+    let components = result
+        .mixture_at(0, epoch_mjd, 1.0e-9)
+        .expect("the record retained at the split epoch");
+    let record = collapse(components)[0][0];
+
+    // Old: the record's collapse reproduced the row, to 1e-6 of the diagonal
+    // scale (red: 1.19187e-6 against 1.15521e-6). New: each equals its own
+    // engine value. Source: PropagationResult at the same request.
+    const ENGINE_RECORD_XX: f64 = 1.191_865_802_456e-6;
+    const ENGINE_ROW_XX: f64 = 1.155_212_178_163e-6;
     assert!(
-        checked > 0,
-        "no Mixture-tagged epoch co-located with retained components — the \
-         consistency claim was never exercised"
+        (record - ENGINE_RECORD_XX).abs() <= 1e-6 * ENGINE_RECORD_XX,
+        "the record's collapse {record:e} is not the engine's {ENGINE_RECORD_XX:e}"
+    );
+    assert!(
+        (row - ENGINE_ROW_XX).abs() <= 1e-6 * ENGINE_ROW_XX,
+        "the row's covariance {row:e} is not the engine's {ENGINE_ROW_XX:e}"
+    );
+    assert!(
+        (record - row).abs() > 1e-2 * row,
+        "the record and the row are different moments at the split epoch: \
+         {record:e} against {row:e}"
     );
 }
 
-/// Moment collapse of a component set, weights renormalized to sum to 1
-/// (which is what the engine's own collapse does, and why the retained
-/// deficit is invisible on the collapsed path).
-fn collapse(components: &[MixtureComponent]) -> [[f64; 6]; 6] {
+/// Whether the engine's collapse takes this component into the moment: the
+/// resolved ones and the ones whose curvature was refused (at their first-order
+/// image). A struck component (periapsis below the surface), a failed or an
+/// unresolved one stays in the delivered set with its status and weight but
+/// contributes nothing, and carries no joint.
+fn enters_the_collapse(c: &MixtureComponent) -> bool {
+    use empyrean::propagate::ComponentStatus as S;
+    match c.status {
+        S::Resolved | S::CurvedDiscRefused => true,
+        S::PeriapsisBelowSurface
+        | S::Unresolved
+        | S::Failed
+        | S::SkyLinearizationRefused { .. } => false,
+    }
+}
+
+/// Moment collapse of the components that enter it, weights renormalized to
+/// sum to 1 (which is what the engine's own collapse does, and why the
+/// retained deficit is invisible on the collapsed path).
+fn collapse(all: &[MixtureComponent]) -> [[f64; 6]; 6] {
+    let components: Vec<&MixtureComponent> =
+        all.iter().filter(|c| enters_the_collapse(c)).collect();
     let wsum: f64 = components.iter().map(|c| c.weight).sum();
     let mut mean = [0.0_f64; 6];
-    for c in components {
+    for c in &components {
         for (m, x) in mean.iter_mut().zip(c.mean) {
             *m += (c.weight / wsum) * x;
         }
     }
     let mut out = [[0.0_f64; 6]; 6];
-    for c in components {
+    for c in &components {
         let w = c.weight / wsum;
         let d: Vec<f64> = c.mean.iter().zip(mean).map(|(m, mu)| m - mu).collect();
         // The component covariance is the leading 6×6 of its packed joint.
-        let cov = c.joint.state_block();
+        let cov = c
+            .joint
+            .as_ref()
+            .expect(
+                "the component must carry its joint to reproduce the collapse: the engine \
+                 formed no validity index for it",
+            )
+            .state_block();
         for (r, out_row) in out.iter_mut().enumerate() {
             for (col, v) in out_row.iter_mut().enumerate() {
                 *v += w * (cov[r][col] + d[r] * d[col]);
@@ -404,4 +428,54 @@ fn collapse(components: &[MixtureComponent]) -> [[f64; 6]; 6] {
         }
     }
     out
+}
+
+/// Every component the engine delivers states what it is: one that enters the
+/// collapse carries its joint, one that does not (struck, failed, unresolved)
+/// carries none, never a zero matrix standing in for it.
+#[test]
+fn components_state_their_joint_exactly_when_the_engine_formed_one() {
+    let Some(ctx) = try_context() else {
+        panic!("cannot run components_state_their_joint...: no data dir");
+    };
+    let result = ctx
+        .propagate(
+            &[apophis_with_loose_covariance()],
+            &epochs(),
+            &mixture_config(),
+        )
+        .expect("mixture propagation must succeed");
+    let (mut struck, mut resolved) = (0usize, 0usize);
+    for chain in &result.mixtures {
+        for set in &chain.components {
+            for c in set {
+                assert_eq!(
+                    c.joint.is_some(),
+                    c.validity_index.is_some(),
+                    "a joint and its validity index are present together: {c:?}"
+                );
+                match c.status {
+                    empyrean::propagate::ComponentStatus::PeriapsisBelowSurface => {
+                        struck += 1;
+                        assert!(c.joint.is_none(), "a struck component has no moment: {c:?}");
+                    }
+                    empyrean::propagate::ComponentStatus::Resolved => {
+                        resolved += 1;
+                        assert!(
+                            c.joint.is_some(),
+                            "a resolved component states its joint: {c:?}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // This fixture's Earth flyby strikes nothing, so no component is struck
+    // here: the struck arm is pinned by the C and wrapper decoders, and a real
+    // mixture holding a struck and a resolved component is not yet exercised.
+    assert!(
+        resolved > 0,
+        "no resolved component: struck {struck}, resolved {resolved}"
+    );
 }

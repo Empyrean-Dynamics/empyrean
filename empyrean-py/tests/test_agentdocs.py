@@ -39,6 +39,7 @@ EXPECTED_ORDER = [
     "cookbook/sensitivity",
     "cookbook/observability",
     "cookbook/data-setup",
+    "cookbook/command-line",
     "agents",
     "reference/frames-units",
     "reference/glossary",

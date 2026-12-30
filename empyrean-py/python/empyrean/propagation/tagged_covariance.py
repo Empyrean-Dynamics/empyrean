@@ -3,9 +3,9 @@
 The honest per-``(orbit, epoch)`` covariance distinct from the bare
 linear ``Φ Σ₀ Φᵀ`` mapping carried on the propagated states. When a
 propagation crosses an ``Auto`` close-approach window the resolved
-covariance there can be a second-order Park–Scheeres ellipsoid rather
+covariance there can be a second-order Park-Scheeres ellipsoid rather
 than the linear one; this table records the packed joint produced at each
-epoch — the single covariance authority — along with its co-located
+epoch, the single covariance authority, along with its co-located
 nominal state, any second-order mean shift, and the basis
 (origin / frame). The joint's :class:`~empyrean.orbits.joint.CovarianceKind`,
 :class:`~empyrean.orbits.joint.JointQuality`, state ``6×6`` and solved
@@ -13,12 +13,12 @@ width ride beside it as derived convenience columns.
 
 Two shapes, mirroring the rest of the package:
 
-- :class:`TaggedCovariances` — a flat quivr Table, one row per
+- :class:`TaggedCovariances`: a flat quivr Table, one row per
   ``(orbit, epoch)``, rows grouped contiguously by ``orbit_id`` to match
   propagation's orbit-major output. The joint rides as the
   :class:`~empyrean.orbits.joint.PackedJoints` column; its leading state
   ``6×6`` is mirrored as 21 lower-triangular ``cov_*`` columns.
-- :class:`TaggedCovariance` — a small per-epoch dataclass carrying the
+- :class:`TaggedCovariance`: a small per-epoch dataclass carrying the
   :class:`~empyrean.orbits.joint.PackedJoint` with the matrix, kind,
   quality and solved width derived from it.
 """
@@ -53,7 +53,7 @@ __all__ = [
     "build_tagged_covariances",
 ]
 
-# 6×6 Cartesian state labels — the matrix basis is always Cartesian
+# 6×6 Cartesian state labels, the matrix basis is always Cartesian
 # [x, y, z, vx, vy, vz] for the tagged readback.
 _STATE_LABELS = ["x", "y", "z", "vx", "vy", "vz"]
 _COV_NAMES = _cov_column_names(_STATE_LABELS)
@@ -76,9 +76,9 @@ class TaggedCovariance:
         in the request scale (carrying its scale as data).
     state : np.ndarray
         Co-located propagated nominal state ``[x, y, z, vx, vy, vz]``
-        (AU, AU/day), shape ``(6,)``.
+        (au, au/day), shape ``(6,)``.
     joint : PackedJoint
-        The packed joint covariance — the single covariance home.
+        The packed joint covariance, the single covariance home.
     mc_seed : int, optional
         Monte-Carlo run seed. Set only when :attr:`kind` is
         :attr:`CovarianceKind.MONTE_CARLO`, and not on every such row: an
@@ -147,13 +147,13 @@ class TaggedCovariances(qv.Table):
     Notes
     -----
     The packed joint rides as the
-    :class:`~empyrean.orbits.joint.PackedJoints` column — the covariance
+    :class:`~empyrean.orbits.joint.PackedJoints` column, the covariance
     authority. Its leading state ``6×6`` is mirrored as 21
     lower-triangular ``cov_*`` columns, and its kind / quality / solved
     width ride as derived convenience columns.
 
     ``has_tagged`` is ``False`` on rows where the underlying orbit carried
-    no covariance — those rows are zero-filled placeholders that keep the
+    no covariance; those rows are zero-filled placeholders that keep the
     table aligned 1:1 with the propagated states.
     """
 
@@ -236,7 +236,7 @@ class TaggedCovariances(qv.Table):
     orbit carried no covariance."""
 
     covariance = PackedJoints.as_column(nullable=True)
-    """The packed joint per ``(orbit, epoch)`` — the covariance authority.
+    """The packed joint per ``(orbit, epoch)``, the covariance authority.
     Null on a row whose orbit carried no covariance; see
     :meth:`PackedJoints.row_is_empty`."""
 
@@ -401,7 +401,7 @@ def build_tagged_covariances(
     for name, (i, j) in zip(_COV_NAMES, _LOWER_TRI, strict=False):
         kwargs[name] = matrix[:, i, j]
 
-    # The packed joint per row — the covariance authority.
+    # The packed joint per row, the covariance authority.
     joint = joint_from_result(tagged)
     if joint is not None:
         kwargs["covariance"] = joint

@@ -23,9 +23,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use std::sync::OnceLock;
 
+mod fit_path;
+mod warnings;
+
 // A packed-joint wire refusal surfaced to Python. The engine refuses a prior
-// it cannot accept — an invalid layout, a triangle length that disagrees with
-// the width, a retired or unknown discriminant, an epoch mismatch — by name
+// it cannot accept (an invalid layout, a triangle length that disagrees with
+// the width, a retired or unknown discriminant, an epoch mismatch) by name
 // with a dedicated negative C code (−40…−50) rather than collapsing every
 // cause to one message. This is the ONE exception type that carries the
 // variant name and the C message; the richer Python-side class (with the
@@ -37,11 +40,25 @@ pyo3::create_exception!(
     "A packed-joint wire refusal (C codes -40..-50): args are (variant_name, message)."
 );
 
+// An observation file the reader refused. The whole message names the line;
+// the exception carries the typed cause as attributes `kind` (the refusal's
+// snake_case name), `line`, `column`, `value` (each `None` where the refusal
+// names none) and `reader_message`.
+pyo3::create_exception!(
+    _empyrean_rs,
+    AdesParseError,
+    pyo3::exceptions::PyValueError,
+    "An observation file the reader refused: .kind, .line, .column and .value say where and why."
+);
+
 // ══════════════════════════════════════════════════════════
 //  Global state
 // ══════════════════════════════════════════════════════════
 
 static CONTEXT: OnceLock<empyrean::Context> = OnceLock::new();
+
+/// The SPK files the first `initialize` attached, canonical paths.
+static LOADED_SPK: OnceLock<Vec<String>> = OnceLock::new();
 
 fn get_context() -> PyResult<&'static empyrean::Context> {
     CONTEXT.get().ok_or_else(|| {
@@ -56,11 +73,11 @@ fn get_context() -> PyResult<&'static empyrean::Context> {
 /// text, and both reach Python as real attributes rather than as prose a
 /// caller would have to parse back apart:
 ///
-/// * `missing_data_files` — the files a data shortfall named. Present
+/// * `missing_data_files`: the files a data shortfall named. Present
 ///   whenever the engine named a shortfall, and the exception is then a
 ///   [`FileNotFoundError`] (an `OSError`, which is what a Python caller
 ///   reaches for when files are absent) instead of a `RuntimeError`.
-/// * `orbit_index` / `orbit_id` / `epoch_mjd_tdb` — where in the
+/// * `orbit_index` / `orbit_id` / `epoch_mjd_tdb`: where in the
 ///   caller's batch the failure happened. A batch call fails as a whole,
 ///   so without these the only route to the offending member is to
 ///   re-run the batch one orbit at a time.
@@ -73,6 +90,21 @@ fn get_context() -> PyResult<&'static empyrean::Context> {
 /// not happen.
 fn to_pyerr(e: empyrean::Error) -> PyErr {
     Python::attach(|py| {
+        if let Some(a) = e.ades_error() {
+            let err = AdesParseError::new_err(e.to_string());
+            let value = err.value(py);
+            let set = value
+                .setattr("kind", a.kind().name())
+                .and_then(|()| value.setattr("line", a.line()))
+                .and_then(|()| value.setattr("column", a.column()))
+                .and_then(|()| value.setattr("value", a.value()))
+                .and_then(|()| value.setattr("reader_message", a.message()));
+            if let Err(attach_failed) = set {
+                attach_failed.set_cause(py, Some(err));
+                return attach_failed;
+            }
+            return attach_error_location(py, err, &e);
+        }
         let files = e.missing_data_files();
         let err = if files.is_empty() {
             PyRuntimeError::new_err(e.to_string())
@@ -141,6 +173,26 @@ fn push_error_name(v: empyrean::PushError) -> &'static str {
         P::UnsupportedInputKind => "UnsupportedInputKind",
         P::UnknownAssertedSource => "UnknownAssertedSource",
         P::TransformCovarianceUnsupported => "TransformCovarianceUnsupported",
+        P::ComponentWithoutValidityIndex => "ComponentWithoutValidityIndex",
+        P::RowPastStruckComponent => "RowPastStruckComponent",
+    }
+}
+
+/// The message a Python caller sees for a packed-joint wire refusal.
+///
+/// The engine's text is written for C callers and names C functions; the one
+/// refusal that names a route to take is restated for Python, so the message
+/// points at a call a Python user can make.
+fn push_error_message(v: empyrean::PushError, e: &empyrean::Error) -> String {
+    match v {
+        empyrean::PushError::TransformCovarianceUnsupported => {
+            "transform_coordinates carries the state only and cannot transport a covariance \
+             through a representation, frame or origin change; call \
+             transform_orbits(orbits, target, ...), which transports the whole packed joint, or \
+             pass coordinates without a covariance"
+                .to_string()
+        }
+        _ => e.message.clone(),
     }
 }
 
@@ -152,7 +204,9 @@ fn push_error_name(v: empyrean::PushError) -> &'static str {
 fn err_to_pyerr(e: empyrean::Error) -> PyErr {
     Python::attach(|py| {
         let err = match e.push_error() {
-            Some(v) => PushError::new_err((push_error_name(v).to_string(), e.message.clone())),
+            Some(v) => {
+                PushError::new_err((push_error_name(v).to_string(), push_error_message(v, &e)))
+            }
             None => PyRuntimeError::new_err(e.to_string()),
         };
         attach_error_location(py, err, &e)
@@ -192,6 +246,7 @@ fn extract_steering(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::SteeringLaw> {
         "VelocityTangent" => Ok(empyrean::SteeringLaw::VelocityTangent),
         "InertialFixed" => Ok(empyrean::SteeringLaw::InertialFixed {
             direction: obj.getattr("direction")?.extract()?,
+            frame: extract_thrust_frame(&obj.getattr("frame")?, "InertialFixed.frame")?,
         }),
         other => Err(PyValueError::new_err(format!(
             "unknown steering law '{other}'; expected ConstantRTN, VelocityTangent, or InertialFixed"
@@ -199,8 +254,26 @@ fn extract_steering(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::SteeringLaw> {
     }
 }
 
+/// Extract a thrust frame: `"icrf"` or `"ecliptic_j2000"`, the spellings the
+/// Python dataclasses normalize to. Anything else, `None` included, is refused
+/// by name: a thrust record has no default frame.
+fn extract_thrust_frame(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<empyrean::Frame> {
+    let text: Option<String> = obj.extract().ok();
+    match text.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("icrf") => Ok(empyrean::Frame::ICRF),
+        Some("ecliptic_j2000") | Some("eclipticj2000") => Ok(empyrean::Frame::EclipticJ2000),
+        _ => Err(PyValueError::new_err(format!(
+            "{what} must be 'icrf' or 'ecliptic_j2000' (a thrust record has no default frame); \
+             got {}",
+            obj.repr()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|_| "an unreadable value".to_string())
+        ))),
+    }
+}
+
 /// Extract the arc's central body. Accepts a typed `Origin` (canonical
-/// `.name`), its canonical string, or a bare NAIF integer — the same
+/// `.name`), its canonical string, or a bare NAIF integer; the same
 /// shapes `origin_to_naif` accepts on the Python side.
 fn extract_central_body(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::Origin> {
     if let Ok(naif) = obj.extract::<i32>() {
@@ -255,7 +328,12 @@ fn extract_thrust_params(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::ThrustPar
         arcs.push(extract_thrust_arc(a)?);
     }
     let dv_corrections: Vec<[f64; 3]> = obj.getattr("dv_corrections")?.extract()?;
-    Ok(empyrean::ThrustParams::new(arcs).with_dv_corrections(dv_corrections))
+    let dv_frame_obj = obj.getattr("dv_frame")?;
+    let mut params = empyrean::ThrustParams::new(arcs).with_dv_corrections(dv_corrections);
+    if !dv_frame_obj.is_none() {
+        params = params.with_dv_frame(extract_thrust_frame(&dv_frame_obj, "dv_frame")?);
+    }
+    Ok(params)
 }
 
 // ══════════════════════════════════════════════════════════
@@ -274,7 +352,7 @@ fn extract_thrust_params(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::ThrustPar
 ///
 /// The two-explicit-paths (`de440_path` + `gm_path`) branch loads exactly
 /// the files it is handed and never reaches the network on either value
-/// of `refresh`, so `refresh=false` is already satisfied there — it is
+/// of `refresh`, so `refresh=false` is already satisfied there; it is
 /// honoured, not ignored, and `refresh=true` does not make it fetch
 /// anything.
 ///
@@ -282,20 +360,40 @@ fn extract_thrust_params(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::ThrustPar
 /// wrapper's floor: it downgrades `refresh=true` to `false` and announces
 /// itself on stderr. It can never turn a `false` into a `true`.
 #[pyfunction]
-#[pyo3(signature = (data_dir=None, de440_path=None, gm_path=None, refresh=true))]
+#[pyo3(signature = (data_dir=None, de440_path=None, gm_path=None, refresh=true, spk=None))]
 fn _initialize(
     py: Python<'_>,
     data_dir: Option<&str>,
     de440_path: Option<&str>,
     gm_path: Option<&str>,
     refresh: bool,
+    spk: Option<Vec<String>>,
 ) -> PyResult<()> {
+    let wanted: Vec<String> = spk.unwrap_or_default();
     if CONTEXT.get().is_some() {
+        // The context is built once and shared, and a kernel cannot be
+        // attached to a context in use. A call that names files the first
+        // call did not load is refused, never ignored; the same files, or
+        // none, are the no-op every later call is.
+        let loaded = LOADED_SPK.get().map(Vec::as_slice).unwrap_or(&[]);
+        let missing: Vec<&String> = wanted
+            .iter()
+            .filter(|w| !loaded.iter().any(|l| l == &canonical_spk_path(w)))
+            .collect();
+        if !missing.is_empty() {
+            return Err(PyRuntimeError::new_err(format!(
+                "empyrean is already initialized, and an SPK file can be attached only by \
+                 the call that builds the context: {missing:?} {} not loaded (loaded: \
+                 {loaded:?}). Pass every SPK file in the first call to initialize(), or \
+                 restart the process.",
+                if missing.len() == 1 { "was" } else { "were" },
+            )));
+        }
         return Ok(());
     }
 
     let built = py.detach(|| {
-        if let (Some(de440), Some(gm)) = (de440_path, gm_path) {
+        let mut ctx = if let (Some(de440), Some(gm)) = (de440_path, gm_path) {
             empyrean::Context::new_minimal(std::path::Path::new(de440), std::path::Path::new(gm))
         } else {
             let dir = data_dir.map(std::path::Path::new);
@@ -304,12 +402,31 @@ fn _initialize(
                 ..empyrean::DataDirOptions::default()
             };
             empyrean::Context::from_data_dir_with(dir, options)
+        }?;
+        // Every file is attached before the context is shared: a context in
+        // use cannot take a kernel. The first failure names its file.
+        for path in &wanted {
+            ctx.with_spk(std::path::Path::new(path)).map_err(|mut e| {
+                e.message = format!("SPK file {path:?}: {}", e.message);
+                e
+            })?;
         }
+        Ok::<_, empyrean::Error>(ctx)
     });
 
     let ctx = built.map_err(to_pyerr)?;
-    let _ = CONTEXT.set(ctx);
+    if CONTEXT.set(ctx).is_ok() {
+        let _ = LOADED_SPK.set(wanted.iter().map(|w| canonical_spk_path(w)).collect());
+    }
     Ok(())
+}
+
+/// The path of an SPK file as the process sees it, so two spellings of one
+/// file compare equal.
+fn canonical_spk_path(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
 }
 
 // ══════════════════════════════════════════════════════════
@@ -377,7 +494,7 @@ fn _earth_orientation_kernel_coverage(
 //  _version_string / _versions
 // ══════════════════════════════════════════════════════════
 
-/// Multi-line version report — `empyrean-core <ver>\nvilleneuve <ver>\n…`.
+/// Multi-line version report: `empyrean-core <ver>\nvilleneuve <ver>\n…`.
 /// Mirrors `empyrean::version_string`.
 #[pyfunction]
 fn _version_string() -> PyResult<String> {
@@ -445,7 +562,7 @@ fn _transform_coordinates<'py>(
     // Element `i` of the result is bit-identical to the single-state call
     // on row `i`, so this is a call-shape change and never a numerical
     // one. The win is the per-call boundary crossing plus fail-fast,
-    // index-attributed errors — measured ~17% from a thousand rows up and
+    // index-attributed errors, measured ~17% from a thousand rows up and
     // nothing at one row. It is deliberately *not* the shared origin
     // shift: the engine's gravitational-parameter and origin-shift memos
     // are scoped to the Context, so they already amortized across
@@ -477,14 +594,16 @@ fn _transform_coordinates<'py>(
         });
     }
 
-    let results: Vec<empyrean::CoordinateState> = py.detach(|| {
+    let transformed = py.detach(|| {
         ctx.transform_coordinates(&states, trep, tframe, torigin)
             .map_err(err_to_pyerr)
     })?;
+    let transform_warnings = transformed.warnings;
+    let results: Vec<empyrean::CoordinateState> = transformed.coordinates;
 
     if results.len() != n {
         return Err(PyRuntimeError::new_err(format!(
-            "batch transform returned {} state(s) for {n} input(s) — the row \
+            "batch transform returned {} state(s) for {n} input(s), the row \
              correspondence the caller's table depends on is broken",
             results.len()
         )));
@@ -530,6 +649,10 @@ fn _transform_coordinates<'py>(
     dict.set_item("representations", PyArray1::from_owned_array(py, out_reps))?;
     dict.set_item("frames", PyArray1::from_owned_array(py, out_frames))?;
     dict.set_item("origins", PyArray1::from_owned_array(py, out_origins))?;
+    dict.set_item(
+        "warnings",
+        warnings::warnings_to_pylist(py, &transform_warnings, &[])?,
+    )?;
 
     Ok(dict)
 }
@@ -538,8 +661,8 @@ fn _transform_coordinates<'py>(
 //  _transform_orbits
 // ══════════════════════════════════════════════════════════
 
-/// Transform a batch of **orbits** — coordinate state plus its packed joint
-/// covariance — to a different representation, frame and/or origin. Each
+/// Transform a batch of **orbits**, coordinate state plus its packed joint
+/// covariance, to a different representation, frame and/or origin. Each
 /// orbit's joint is transported through the \\(6 \times 6\\) Jacobian of the
 /// transformation.
 ///
@@ -567,7 +690,12 @@ fn _transform_orbits<'py>(
         ctx.transform_orbits(&batch.orbits, trep, tframe, torigin)
             .map_err(err_to_pyerr)
     })?;
-    orbit_batch_to_pydict(py, &out)
+    let dict = orbit_batch_to_pydict(py, &out.orbits)?;
+    dict.set_item(
+        "warnings",
+        warnings::warnings_to_pylist(py, &out.warnings, &[])?,
+    )?;
+    Ok(dict)
 }
 
 // ══════════════════════════════════════════════════════════
@@ -725,6 +853,17 @@ fn _query_observations<'py>(
     let mut rms_ra_arr = Vec::with_capacity(n);
     let mut rms_dec_arr = Vec::with_capacity(n);
     let mut rms_corr_arr = Vec::with_capacity(n);
+    let mut rms_time_arr = Vec::with_capacity(n);
+    let mut prec_time_arr = Vec::with_capacity(n);
+    let mut trk_mpcs: Vec<String> = Vec::with_capacity(n);
+    let mut prec_ra_arr = Vec::with_capacity(n);
+    let mut prec_dec_arr = Vec::with_capacity(n);
+    let mut unc_time_arr = Vec::with_capacity(n);
+    let mut references: Vec<String> = Vec::with_capacity(n);
+    let mut discs: Vec<String> = Vec::with_capacity(n);
+    let mut sub_frms: Vec<String> = Vec::with_capacity(n);
+    let mut sub_fmts: Vec<String> = Vec::with_capacity(n);
+    let mut deprecateds: Vec<String> = Vec::with_capacity(n);
     let mut ast_cats: Vec<String> = Vec::with_capacity(n);
     let mut mag_arr = Vec::with_capacity(n);
     let mut rms_mag_arr = Vec::with_capacity(n);
@@ -761,6 +900,8 @@ fn _query_observations<'py>(
         rms_ra_arr.push(obs.rms_ra_arcsec);
         rms_dec_arr.push(obs.rms_dec_arcsec);
         rms_corr_arr.push(opt_to_nan(obs.rms_corr));
+        rms_time_arr.push(opt_to_nan(obs.rms_time_s));
+        prec_time_arr.push(opt_to_nan(obs.prec_time_microday));
         ast_cats.push(obs.ast_cat.unwrap_or_default());
         mag_arr.push(opt_to_nan(obs.mag));
         rms_mag_arr.push(opt_to_nan(obs.rms_mag));
@@ -774,6 +915,15 @@ fn _query_observations<'py>(
         n_stars_arr.push(obs.n_stars.map(|v| v as i32).unwrap_or(-1));
         notes_v.push(obs.notes.unwrap_or_default());
         remarks_v.push(obs.remarks.unwrap_or_default());
+        trk_mpcs.push(obs.trk_mpc.unwrap_or_default());
+        prec_ra_arr.push(opt_to_nan(obs.prec_ra));
+        prec_dec_arr.push(opt_to_nan(obs.prec_dec));
+        unc_time_arr.push(opt_to_nan(obs.unc_time));
+        references.push(obs.reference.unwrap_or_default());
+        discs.push(obs.disc.unwrap_or_default());
+        sub_frms.push(obs.sub_frm.unwrap_or_default());
+        sub_fmts.push(obs.sub_fmt.unwrap_or_default());
+        deprecateds.push(obs.deprecated.unwrap_or_default());
     }
 
     let dict = PyDict::new(py);
@@ -797,6 +947,8 @@ fn _query_observations<'py>(
     dict.set_item("rms_ra", PyArray1::from_vec(py, rms_ra_arr))?;
     dict.set_item("rms_dec", PyArray1::from_vec(py, rms_dec_arr))?;
     dict.set_item("rms_corr", PyArray1::from_vec(py, rms_corr_arr))?;
+    dict.set_item("rms_time", PyArray1::from_vec(py, rms_time_arr))?;
+    dict.set_item("prec_time", PyArray1::from_vec(py, prec_time_arr))?;
     dict.set_item("ast_cat", ast_cats)?;
     dict.set_item("mag", PyArray1::from_vec(py, mag_arr))?;
     dict.set_item("rms_mag", PyArray1::from_vec(py, rms_mag_arr))?;
@@ -810,7 +962,29 @@ fn _query_observations<'py>(
     dict.set_item("n_stars", PyArray1::from_vec(py, n_stars_arr))?;
     dict.set_item("notes", notes_v)?;
     dict.set_item("remarks", remarks_v)?;
+    dict.set_item("trk_mpc", trk_mpcs)?;
+    dict.set_item("prec_ra", PyArray1::from_vec(py, prec_ra_arr))?;
+    dict.set_item("prec_dec", PyArray1::from_vec(py, prec_dec_arr))?;
+    dict.set_item("unc_time", PyArray1::from_vec(py, unc_time_arr))?;
+    dict.set_item("reference", references)?;
+    dict.set_item("disc", discs)?;
+    dict.set_item("sub_frm", sub_frms)?;
+    dict.set_item("sub_fmt", sub_fmts)?;
+    dict.set_item("deprecated", deprecateds)?;
     Ok(dict)
+}
+
+/// The default integrator tolerances the Rust wrapper resolves, for the
+/// cross-layer default parity test: `(gr15, dop853, orbit_determination,
+/// planning)`.
+#[pyfunction]
+fn _default_epsilons() -> (f64, f64, f64, f64) {
+    (
+        empyrean::GR15_DEFAULT_EPSILON,
+        empyrean::DOP853_DEFAULT_EPSILON,
+        empyrean::ODConfig::default().epsilon,
+        empyrean::PlanningConfig::default().epsilon,
+    )
 }
 
 #[pyfunction]
@@ -836,54 +1010,30 @@ fn _query_radar<'py>(
 ///
 /// Mirrors the C ABI decoder (`empyrean-c`'s `flat_to_uncertainty_method`)
 /// so every distribution channel maps the same tag to the same method with
-/// the same per-variant parameters: `SIGMA_POINT` (2) carries
-/// `sigma_n_sigma` / `sigma_samples_per_plane`, `MONTE_CARLO` (3) carries
-/// `mc_n_samples` / `mc_seed`, `AUTO` (4) carries
-/// `auto_threshold_first` / `auto_threshold_mixture` /
-/// `auto_threshold_ip_skip` / `auto_gmm_max_depth` /
-/// `auto_gmm_components_per_split`, and `GAUSSIAN_MIXTURE` (5) carries
+/// the same per-variant parameters: `SIGMA_POINT` (2) and `AUTO` (4) carry
+/// none, `MONTE_CARLO` (3) carries `mc_n_samples` / `mc_seed`, and
+/// `GAUSSIAN_MIXTURE` (5) carries
 /// `gm_threshold` / `gm_max_depth` / `gm_components_per_split`. An unknown
-/// tag is a typed `ValueError` naming the supported set — never a silent
+/// tag is a typed `ValueError` naming the supported set, never a silent
 /// downgrade to a different method.
 #[allow(clippy::too_many_arguments)]
 fn build_uncertainty_method(
     tag: i32,
-    sigma_n_sigma: f64,
-    sigma_samples_per_plane: usize,
     mc_n_samples: usize,
     mc_seed: Option<u64>,
     gm_threshold: f64,
     gm_max_depth: usize,
     gm_components_per_split: usize,
-    auto_threshold_first: f64,
-    auto_threshold_mixture: f64,
-    auto_threshold_ip_skip: f64,
-    auto_gmm_max_depth: usize,
-    auto_gmm_components_per_split: usize,
 ) -> PyResult<empyrean::UncertaintyMethod> {
     match tag {
         0 => Ok(empyrean::UncertaintyMethod::FirstOrder),
         1 => Ok(empyrean::UncertaintyMethod::SecondOrder),
-        2 => Ok(empyrean::UncertaintyMethod::SigmaPoint {
-            n_sigma: sigma_n_sigma,
-            samples_per_plane: sigma_samples_per_plane,
-        }),
+        2 => Ok(empyrean::UncertaintyMethod::SigmaPoint),
         3 => Ok(empyrean::UncertaintyMethod::MonteCarlo {
             n_samples: mc_n_samples,
             seed: mc_seed,
         }),
-        // AUTO carries its five caller-tunable knobs so a parameterized
-        // `Auto(...)` from Python takes effect instead of silently
-        // collapsing to `auto()`'s engine defaults. A default-constructed
-        // `Auto()` lowers to exactly the `auto()` values, so the common
-        // case is unchanged.
-        4 => Ok(empyrean::UncertaintyMethod::Auto {
-            threshold_first: auto_threshold_first,
-            threshold_mixture: auto_threshold_mixture,
-            threshold_ip_skip: auto_threshold_ip_skip,
-            gmm_max_depth: auto_gmm_max_depth,
-            gmm_components_per_split: auto_gmm_components_per_split,
-        }),
+        4 => Ok(empyrean::UncertaintyMethod::Auto),
         5 => Ok(empyrean::UncertaintyMethod::Mixture {
             threshold: gm_threshold,
             max_depth: gm_max_depth,
@@ -897,9 +1047,9 @@ fn build_uncertainty_method(
     }
 }
 
-/// Read an optional `uncertainty_method` sub-dict — the flat tag + per-variant
+/// Read an optional `uncertainty_method` sub-dict, the flat tag + per-variant
 /// slots the OD and planning wire dicts carry, one slot per
-/// `build_uncertainty_method` argument — into a wrapper
+/// `build_uncertainty_method` argument, into a wrapper
 /// [`empyrean::UncertaintyMethod`]. `None` when the key is absent, so the
 /// caller keeps its config default (first order). Mirrors the propagation
 /// seam's flat args field for field: the same single tag decoder maps the same
@@ -931,18 +1081,11 @@ fn uncertainty_method_from_subdict(
     };
     let method = build_uncertainty_method(
         get_i("tag", 0)? as i32,
-        get_f("sigma_n_sigma", 1.0)?,
-        get_i("sigma_samples_per_plane", 8)? as usize,
         get_i("mc_n_samples", 1000)? as usize,
         mc_seed,
         get_f("gm_threshold", 1.0)?,
         get_i("gm_max_depth", 3)? as usize,
         get_i("gm_components_per_split", 3)? as usize,
-        get_f("auto_threshold_first", 0.1)?,
-        get_f("auto_threshold_mixture", 10.0)?,
-        get_f("auto_threshold_ip_skip", 1e-12)?,
-        get_i("auto_gmm_max_depth", 3)? as usize,
-        get_i("auto_gmm_components_per_split", 3)? as usize,
     )?;
     Ok(Some(method))
 }
@@ -955,22 +1098,21 @@ fn uncertainty_method_from_subdict(
 ///
 /// Wires every uncertainty method the C ABI exposes: FirstOrder (0),
 /// SecondOrder (1), SigmaPoint (2), MonteCarlo (3), and Auto (4). The
-/// sampling methods carry their flat params — SigmaPoint reads
-/// `sigma_n_sigma` / `sigma_samples_per_plane`; MonteCarlo reads
-/// `mc_n_samples` / `mc_seed`. SigmaPoint reconstructs a genuine
+/// sampling methods carry their flat params: SigmaPoint and Auto carry none;
+/// MonteCarlo reads `mc_n_samples` / `mc_seed`. SigmaPoint reconstructs a genuine
 /// sample-based per-epoch state covariance (read back tagged
 /// `SigmaPoint`). MonteCarlo's deliverable is the Monte-Carlo impact
 /// probability surfaced on `events.ip_mc` (plus, opt-in, retained
 /// samples); it does NOT reconstruct a per-epoch state covariance, so
 /// covariance-bearing rows come back without a state covariance under
-/// MonteCarlo — matching the engine and C ABI contract. The `gm_*`
+/// MonteCarlo, matching the engine and C ABI contract. The `gm_*`
 /// GaussianMixture knobs and `ForceModelTier::Full` remain unsupported in
 /// this distribution and an unknown method tag is a typed `ValueError`.
 /// Photometric params (`phot_h`, `phot_slope1`, `phot_slope2`,
-/// `phot_system`) ARE wired — propagation is agnostic to V-magnitude, but
+/// `phot_system`) ARE wired; propagation is agnostic to V-magnitude, but
 /// the photometry attached here flows downstream to ephemeris generation.
 ///
-/// `thrust_arcs` carries structured continuous-thrust input — one Python
+/// `thrust_arcs` carries structured continuous-thrust input: one Python
 /// `ThrustParams` (or `None`) per orbit, positionally aligned with the
 /// batch. Each is reconstructed into a wrapper `empyrean::ThrustParams`
 /// and attached per orbit; a non-empty `correction_covariances` triggers
@@ -1016,15 +1158,8 @@ fn uncertainty_method_from_subdict(
     gm_threshold = 1.0,
     gm_max_depth = 3,
     gm_components_per_split = 3,
-    sigma_n_sigma = 1.0,
-    sigma_samples_per_plane = 8,
     mc_n_samples = 1000,
     mc_seed = None,
-    auto_threshold_first = 0.1,
-    auto_threshold_mixture = 10.0,
-    auto_threshold_ip_skip = 1e-12,
-    auto_gmm_max_depth = 3,
-    auto_gmm_components_per_split = 3,
     propagation_config_dict = None,
     with_tagged_covariance = false,
     builtsystem = None,
@@ -1076,7 +1211,7 @@ fn _propagate<'py>(
     srp_cr: Option<PyReadonlyArray1<'py, f64>>,
     // Photometric 3×3 covariance over (H, slope1, slope2), same nullable
     // mask + (n,3,3) shape. Propagation is agnostic to V-magnitude, but the
-    // photometry attached here — its covariance included — flows downstream
+    // photometry attached here, its covariance included, flows downstream
     // to ephemeris generation, where it becomes the σ_photo term of
     // `mag_sigma`.
     has_phot_cov: Option<PyReadonlyArray1<'py, bool>>,
@@ -1084,25 +1219,16 @@ fn _propagate<'py>(
     // The per-orbit packed joints: one optional mapping of the
     // `EmpyreanPackedJoint` fields per orbit (or `None`). A leg fed its
     // predecessor's joint propagates the covariance the previous leg
-    // actually computed; the whole prior — state 6×6, Marsden 3×3, DT /
-    // AMRAT variances, the state↔parameter border — rides this one joint.
+    // actually computed; the whole prior (state 6×6, Marsden 3×3, DT /
+    // AMRAT variances, the state↔parameter border) rides this one joint.
     covariance: Option<Vec<Option<Bound<'py, PyAny>>>>,
     gm_threshold: f64,
     gm_max_depth: usize,
     gm_components_per_split: usize,
-    sigma_n_sigma: f64,
-    sigma_samples_per_plane: usize,
     mc_n_samples: usize,
     mc_seed: Option<u64>,
-    // AUTO's five caller-tunable knobs. A default-constructed `Auto()`
-    // lowers to these engine defaults, so the common path is unchanged;
-    // a parameterized `Auto(...)` threads its thresholds through instead
-    // of silently collapsing to `auto()` defaults.
-    auto_threshold_first: f64,
-    auto_threshold_mixture: f64,
-    auto_threshold_ip_skip: f64,
-    auto_gmm_max_depth: usize,
-    auto_gmm_components_per_split: usize,
+    // `Auto` takes no settings; what it decided rides the result's `auto`
+    // sub-dict.
     propagation_config_dict: Option<&Bound<'py, PyDict>>,
     // Opt-in: also fill provenance-tagged resolved-kind covariance
     // readback arrays (aligned 1:1 with `states`) into the result dict.
@@ -1110,7 +1236,7 @@ fn _propagate<'py>(
     with_tagged_covariance: bool,
     // Optional reusable pre-built force-model handle. When present, the
     // forward model runs through the frozen [`empyrean::BuiltSystem`]
-    // (validating the handle's key + source-data identity on every call —
+    // (validating the handle's key + source-data identity on every call,
     // a mismatch is a loud, distinct error, never a silent rebuild)
     // instead of assembling the force model one-shot. The result is
     // bit-identical to the one-shot on the matching key: only *when* the
@@ -1206,7 +1332,7 @@ fn _propagate<'py>(
             frame: empyrean::int_to_frame(frames_arr[i]).map_err(to_pyerr)?,
             origin: origin_from_naif(origins_arr[i])?,
         };
-        // Optional g(r) overrides — when not provided, the C ABI
+        // Optional g(r) overrides: when not provided, the C ABI
         // defaults to inverse_square (asteroid Yarkovsky / SRP).
         let g_function = match (&ng_alpha_arr, &ng_r0_arr, &ng_m_arr, &ng_n_arr, &ng_k_arr) {
             (Some(a), Some(r), Some(m), Some(n), Some(k)) => Some((a[i], r[i], m[i], n[i], k[i])),
@@ -1240,7 +1366,7 @@ fn _propagate<'py>(
             // HG1G2 uses G2 in slot 2; HG and HG12 ignore it. The
             // caller-supplied phot_slope2 array carries G2 when set;
             // otherwise default to 0.0 (which is correct for HG/HG12
-            // and a wrong-but-non-crashing fallback for HG1G2 — file
+            // and a wrong-but-non-crashing fallback for HG1G2; file
             // a clear array if HG1G2 fits matter).
             let s2 = phot_slope2_arr.as_ref().map_or(0.0, |a| a[i]);
             Some((
@@ -1286,18 +1412,11 @@ fn _propagate<'py>(
 
     let uncertainty = build_uncertainty_method(
         uncertainty_method,
-        sigma_n_sigma,
-        sigma_samples_per_plane,
         mc_n_samples,
         mc_seed,
         gm_threshold,
         gm_max_depth,
         gm_components_per_split,
-        auto_threshold_first,
-        auto_threshold_mixture,
-        auto_threshold_ip_skip,
-        auto_gmm_max_depth,
-        auto_gmm_components_per_split,
     )?;
 
     let mut config = empyrean::PropagationConfig {
@@ -1309,7 +1428,7 @@ fn _propagate<'py>(
     if let Some(eps) = epsilon
         && eps > 0.0
     {
-        config.advanced.epsilon = eps;
+        config.advanced.epsilon = Some(eps);
     }
     if let Some(threads) = num_threads {
         config.num_threads = std::num::NonZeroUsize::new(threads);
@@ -1369,13 +1488,13 @@ fn _propagate<'py>(
     let mut out_has_cov = Array1::<bool>::default(m);
     let mut out_stms = Array3::<f64>::from_elem((m, 6, 6), f64::NAN);
     let mut out_has_stm = Array1::<bool>::default(m);
-    // Second-order state-transition tensor (Park–Scheeres Ψ). Reshaped
+    // Second-order state-transition tensor (Park-Scheeres Ψ). Reshaped
     // to (m, 216) on the Python side; row-major [a][b][c] ordering
     // matches the STM's [r][c].
     let mut out_stts = Array4::<f64>::from_elem((m, 6, 6, 6), f64::NAN);
     let mut out_has_stt = Array1::<bool>::default(m);
     // Resolved covariance kind per output state (linear / second-order /
-    // …) — the provenance the tagged-covariance path also carries.
+    // …), the provenance the tagged-covariance path also carries.
     let mut out_resolved_kind = Array1::<u8>::zeros(m);
     // The propagated joint's cross terms per state row. `covariance`
     // above is only the state block; a second leg handed that block
@@ -1386,7 +1505,7 @@ fn _propagate<'py>(
     let mut out_joint = JointColumns::with_capacity(m);
     // The engine's pre-retention Gaussian-mixture tallies per state row, by the
     // validation schema's column names so a channel row maps 1:1. Absent rows
-    // (every row at the current engine pin — no fixture splits) keep the
+    // (every row at the current engine pin; no fixture splits) keep the
     // `-1` / NaN sentinels, the same "absent integer" / "absent float"
     // convention the event columns use; a `-1` is never a fabricated 0.
     let mut mix_n_components_total = Array1::<i64>::from_elem(m, -1);
@@ -1531,6 +1650,61 @@ fn _propagate<'py>(
     let mut ev_kappa = Array1::<f64>::from_elem(n_events, f64::NAN);
     let mut ev_threshold_below = Array1::<f64>::from_elem(n_events, f64::NAN);
     let mut ev_threshold_above = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_capture_criterion: Vec<String> = Vec::with_capacity(n_events);
+    let mut ev_episode_start_mjd_tdb = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_starts_captured = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_end_epoch_mjd_tdb = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_episode_method = Array1::<i16>::from_elem(n_events, -1);
+    let mut ev_episode_status = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_episode_probability = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_episode_interval_lo = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_episode_interval_hi = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_contact_surface = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_sample_method = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_tally_impactors = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_atmospheric_entries = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_periapsis_misses = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_wide_misses = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_absorbed = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_unresolved = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_failed = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_bound_to_body = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_tally_near_parabolic = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_drawn = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_contact_kind = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_member_index = Array1::<i64>::from_elem(n_events, -1);
+    let mut ev_unattributed_reason = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_reason_start_mjd_tdb = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_reason_end_mjd_tdb = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_periapsis_probability = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_validity_kind = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_validity_index = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_validity_bound = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_diagnostic_value = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_diagnostic_threshold = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_keyhole_width_km = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_detail: Vec<String> = Vec::with_capacity(n_events);
+    let mut ev_periapsis_below_surface = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_plane_region = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_plane_disc_refusal = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_plane_state_point = Array1::<i32>::from_elem(n_events, -1);
+    let mut ev_plane_center_1_km = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_center_2_km = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_radius_km = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_axis_1_x = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_axis_1_y = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_axis_1_z = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_axis_2_x = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_axis_2_y = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_axis_2_z = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_crossing_radius_au = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_epoch_mjd_tdb = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_x = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_y = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_z = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_vx = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_vy = Array1::<f64>::from_elem(n_events, f64::NAN);
+    let mut ev_plane_state_vz = Array1::<f64>::from_elem(n_events, f64::NAN);
 
     // The C ABI in empyrean_c/src/propagate.rs:512 fabricates each
     // event's orbit_id as `format!("orbit_{i}")` because the underlying
@@ -1595,6 +1769,90 @@ fn _propagate<'py>(
         ev_kappa[i] = ev.kappa;
         ev_threshold_below[i] = ev.threshold_below;
         ev_threshold_above[i] = ev.threshold_above;
+        ev_capture_criterion.push(
+            ev.capture_criterion
+                .map(|c| match c {
+                    empyrean::CaptureCriterion::Population => "population",
+                    empyrean::CaptureCriterion::Individual => "individual",
+                    empyrean::CaptureCriterion::EnergyOnly => "energy_only",
+                })
+                .unwrap_or_default()
+                .to_string(),
+        );
+        ev_episode_start_mjd_tdb[i] = match ev.episode_start {
+            Some(e) => e.mjd_tdb().map_err(to_pyerr)?,
+            None => f64::NAN,
+        };
+        ev_starts_captured[i] = ev.starts_captured.map_or(-1, i32::from);
+        ev_end_epoch_mjd_tdb[i] = match ev.episode_end {
+            Some(e) => e.mjd_tdb().map_err(to_pyerr)?,
+            None => f64::NAN,
+        };
+        ev_episode_method[i] = ev
+            .episode_method
+            .map_or(-1, |k| covariance_kind_to_u8(k) as i16);
+        ev_episode_status[i] = ev.episode_status.map_or(-1, |v| v.code());
+        ev_episode_probability[i] = ev.episode_probability;
+        ev_episode_interval_lo[i] = ev.episode_interval_lo;
+        ev_episode_interval_hi[i] = ev.episode_interval_hi;
+        ev_contact_surface[i] = ev.contact_surface.map_or(-1, |v| v.code());
+        ev_sample_method[i] = ev.sample_method.map_or(-1, |v| v.code());
+        ev_tally_impactors[i] = ev.tally_impactors.map_or(-1, |n| n as i64);
+        ev_tally_atmospheric_entries[i] = ev.tally_atmospheric_entries.map_or(-1, |n| n as i64);
+        ev_tally_periapsis_misses[i] = ev.tally_periapsis_misses.map_or(-1, |n| n as i64);
+        ev_tally_wide_misses[i] = ev.tally_wide_misses.map_or(-1, |n| n as i64);
+        ev_tally_absorbed[i] = ev.tally_absorbed.map_or(-1, |n| n as i64);
+        ev_tally_unresolved[i] = ev.tally_unresolved.map_or(-1, |n| n as i64);
+        ev_tally_failed[i] = ev.tally_failed.map_or(-1, |n| n as i64);
+        ev_tally_bound_to_body[i] = ev.tally_bound_to_body.map_or(-1, |n| n as i64);
+        ev_tally_near_parabolic[i] = ev.tally_near_parabolic.map_or(-1, |n| n as i64);
+        ev_drawn[i] = ev.drawn.map_or(-1, |n| n as i64);
+        ev_contact_kind[i] = ev.contact_kind.map_or(-1, |v| v.code());
+        ev_member_index[i] = ev.member_index.map_or(-1, |n| n as i64);
+        ev_unattributed_reason[i] = ev.unattributed_reason.map_or(-1, |v| v.code());
+        ev_reason_start_mjd_tdb[i] = match ev.reason_start {
+            Some(e) => e.mjd_tdb().map_err(to_pyerr)?,
+            None => f64::NAN,
+        };
+        ev_reason_end_mjd_tdb[i] = match ev.reason_end {
+            Some(e) => e.mjd_tdb().map_err(to_pyerr)?,
+            None => f64::NAN,
+        };
+        ev_periapsis_probability[i] = ev.periapsis_probability;
+        ev_validity_kind[i] = ev.validity_kind.map_or(-1, |v| v.code());
+        ev_validity_index[i] = ev.validity_index;
+        ev_validity_bound[i] = ev.validity_bound;
+        ev_diagnostic_value[i] = ev.diagnostic_value;
+        ev_diagnostic_threshold[i] = ev.diagnostic_threshold;
+        ev_keyhole_width_km[i] = ev.keyhole_width_km;
+        ev_detail.push(ev.detail.clone());
+        ev_periapsis_below_surface[i] = ev.periapsis_below_surface.map_or(-1, i32::from);
+        ev_plane_region[i] = ev.plane_region.map_or(-1, |v| v.code());
+        ev_plane_disc_refusal[i] = match ev.plane_disc_refusal {
+            Some(v) => v.code().map_err(to_pyerr)?,
+            None => -1,
+        };
+        ev_plane_center_1_km[i] = ev.plane_center_1_km;
+        ev_plane_center_2_km[i] = ev.plane_center_2_km;
+        ev_plane_radius_km[i] = ev.plane_radius_km;
+        ev_plane_axis_1_x[i] = ev.plane_axis_1[0];
+        ev_plane_axis_1_y[i] = ev.plane_axis_1[1];
+        ev_plane_axis_1_z[i] = ev.plane_axis_1[2];
+        ev_plane_axis_2_x[i] = ev.plane_axis_2[0];
+        ev_plane_axis_2_y[i] = ev.plane_axis_2[1];
+        ev_plane_axis_2_z[i] = ev.plane_axis_2[2];
+        ev_plane_state_point[i] = ev.plane_state_point.map_or(-1, |v| v.code());
+        ev_plane_state_crossing_radius_au[i] = ev.plane_state_crossing_radius_au;
+        ev_plane_state_epoch_mjd_tdb[i] = match ev.plane_state_epoch {
+            Some(e) => e.mjd_tdb().map_err(to_pyerr)?,
+            None => f64::NAN,
+        };
+        ev_plane_state_x[i] = ev.plane_state_position_au[0];
+        ev_plane_state_y[i] = ev.plane_state_position_au[1];
+        ev_plane_state_z[i] = ev.plane_state_position_au[2];
+        ev_plane_state_vx[i] = ev.plane_state_velocity_au_day[0];
+        ev_plane_state_vy[i] = ev.plane_state_velocity_au_day[1];
+        ev_plane_state_vz[i] = ev.plane_state_velocity_au_day[2];
     }
 
     let dict = PyDict::new(py);
@@ -1627,7 +1885,7 @@ fn _propagate<'py>(
     )?;
     // The six mixture tallies, by the validation schema's column names.
     // `-1` counts / NaN weight mean "absent" (no mixture, or an engine-None
-    // count) — read absence by name, never as a 0.
+    // count); read absence by name, never as a 0.
     dict.set_item(
         "mix_n_components_total",
         PyArray1::from_owned_array(py, mix_n_components_total),
@@ -1650,7 +1908,7 @@ fn _propagate<'py>(
         PyArray1::from_owned_array(py, mix_n_sky_linearization_refused),
     )?;
     // One packed joint per row, or no key at all when no row carried a
-    // joint — the states table then leaves that column unset, as it did
+    // joint; the states table then leaves that column unset, as it did
     // before this surface existed.
     out_joint.set_on(py, &dict, "")?;
 
@@ -1667,7 +1925,7 @@ fn _propagate<'py>(
     // ── Retained AGM mixture components ───────────────────────
     // Always on: the components are already sitting in the result the
     // wrapper marshaled, so emitting them costs no engine work. Zero
-    // rows when nothing split — never placeholder rows.
+    // rows when nothing split, never placeholder rows.
     fill_mixtures(py, &dict, &prop_result, &orbit_ids)?;
 
     let events_dict = PyDict::new(py);
@@ -1788,7 +2046,225 @@ fn _propagate<'py>(
         "threshold_above",
         PyArray1::from_owned_array(py, ev_threshold_above),
     )?;
+    events_dict.set_item("capture_criterion", ev_capture_criterion)?;
+    events_dict.set_item(
+        "episode_start_mjd_tdb",
+        PyArray1::from_owned_array(py, ev_episode_start_mjd_tdb),
+    )?;
+    events_dict.set_item(
+        "starts_captured",
+        PyArray1::from_owned_array(py, ev_starts_captured),
+    )?;
+    events_dict.set_item(
+        "end_epoch_mjd_tdb",
+        PyArray1::from_owned_array(py, ev_end_epoch_mjd_tdb),
+    )?;
+    events_dict.set_item(
+        "episode_method",
+        PyArray1::from_owned_array(py, ev_episode_method),
+    )?;
+    events_dict.set_item(
+        "episode_status",
+        PyArray1::from_owned_array(py, ev_episode_status),
+    )?;
+    events_dict.set_item(
+        "episode_probability",
+        PyArray1::from_owned_array(py, ev_episode_probability),
+    )?;
+    events_dict.set_item(
+        "episode_interval_lo",
+        PyArray1::from_owned_array(py, ev_episode_interval_lo),
+    )?;
+    events_dict.set_item(
+        "episode_interval_hi",
+        PyArray1::from_owned_array(py, ev_episode_interval_hi),
+    )?;
+    events_dict.set_item(
+        "contact_surface",
+        PyArray1::from_owned_array(py, ev_contact_surface),
+    )?;
+    events_dict.set_item(
+        "sample_method",
+        PyArray1::from_owned_array(py, ev_sample_method),
+    )?;
+    events_dict.set_item(
+        "tally_impactors",
+        PyArray1::from_owned_array(py, ev_tally_impactors),
+    )?;
+    events_dict.set_item(
+        "tally_atmospheric_entries",
+        PyArray1::from_owned_array(py, ev_tally_atmospheric_entries),
+    )?;
+    events_dict.set_item(
+        "tally_periapsis_misses",
+        PyArray1::from_owned_array(py, ev_tally_periapsis_misses),
+    )?;
+    events_dict.set_item(
+        "tally_wide_misses",
+        PyArray1::from_owned_array(py, ev_tally_wide_misses),
+    )?;
+    events_dict.set_item(
+        "tally_absorbed",
+        PyArray1::from_owned_array(py, ev_tally_absorbed),
+    )?;
+    events_dict.set_item(
+        "tally_unresolved",
+        PyArray1::from_owned_array(py, ev_tally_unresolved),
+    )?;
+    events_dict.set_item(
+        "tally_failed",
+        PyArray1::from_owned_array(py, ev_tally_failed),
+    )?;
+    events_dict.set_item(
+        "tally_bound_to_body",
+        PyArray1::from_owned_array(py, ev_tally_bound_to_body),
+    )?;
+    events_dict.set_item(
+        "tally_near_parabolic",
+        PyArray1::from_owned_array(py, ev_tally_near_parabolic),
+    )?;
+    events_dict.set_item("drawn", PyArray1::from_owned_array(py, ev_drawn))?;
+    events_dict.set_item(
+        "contact_kind",
+        PyArray1::from_owned_array(py, ev_contact_kind),
+    )?;
+    events_dict.set_item(
+        "member_index",
+        PyArray1::from_owned_array(py, ev_member_index),
+    )?;
+    events_dict.set_item(
+        "unattributed_reason",
+        PyArray1::from_owned_array(py, ev_unattributed_reason),
+    )?;
+    events_dict.set_item(
+        "reason_start_mjd_tdb",
+        PyArray1::from_owned_array(py, ev_reason_start_mjd_tdb),
+    )?;
+    events_dict.set_item(
+        "reason_end_mjd_tdb",
+        PyArray1::from_owned_array(py, ev_reason_end_mjd_tdb),
+    )?;
+    events_dict.set_item(
+        "periapsis_probability",
+        PyArray1::from_owned_array(py, ev_periapsis_probability),
+    )?;
+    events_dict.set_item(
+        "validity_kind",
+        PyArray1::from_owned_array(py, ev_validity_kind),
+    )?;
+    events_dict.set_item(
+        "validity_index",
+        PyArray1::from_owned_array(py, ev_validity_index),
+    )?;
+    events_dict.set_item(
+        "validity_bound",
+        PyArray1::from_owned_array(py, ev_validity_bound),
+    )?;
+    events_dict.set_item(
+        "diagnostic_value",
+        PyArray1::from_owned_array(py, ev_diagnostic_value),
+    )?;
+    events_dict.set_item(
+        "diagnostic_threshold",
+        PyArray1::from_owned_array(py, ev_diagnostic_threshold),
+    )?;
+    events_dict.set_item(
+        "keyhole_width_km",
+        PyArray1::from_owned_array(py, ev_keyhole_width_km),
+    )?;
+    events_dict.set_item("detail", ev_detail)?;
+    events_dict.set_item(
+        "periapsis_below_surface",
+        PyArray1::from_owned_array(py, ev_periapsis_below_surface),
+    )?;
+    events_dict.set_item(
+        "plane_region",
+        PyArray1::from_owned_array(py, ev_plane_region),
+    )?;
+    events_dict.set_item(
+        "plane_disc_refusal",
+        PyArray1::from_owned_array(py, ev_plane_disc_refusal),
+    )?;
+    events_dict.set_item(
+        "plane_state_point",
+        PyArray1::from_owned_array(py, ev_plane_state_point),
+    )?;
+    events_dict.set_item(
+        "plane_center_1_km",
+        PyArray1::from_owned_array(py, ev_plane_center_1_km),
+    )?;
+    events_dict.set_item(
+        "plane_center_2_km",
+        PyArray1::from_owned_array(py, ev_plane_center_2_km),
+    )?;
+    events_dict.set_item(
+        "plane_radius_km",
+        PyArray1::from_owned_array(py, ev_plane_radius_km),
+    )?;
+    events_dict.set_item(
+        "plane_axis_1_x",
+        PyArray1::from_owned_array(py, ev_plane_axis_1_x),
+    )?;
+    events_dict.set_item(
+        "plane_axis_1_y",
+        PyArray1::from_owned_array(py, ev_plane_axis_1_y),
+    )?;
+    events_dict.set_item(
+        "plane_axis_1_z",
+        PyArray1::from_owned_array(py, ev_plane_axis_1_z),
+    )?;
+    events_dict.set_item(
+        "plane_axis_2_x",
+        PyArray1::from_owned_array(py, ev_plane_axis_2_x),
+    )?;
+    events_dict.set_item(
+        "plane_axis_2_y",
+        PyArray1::from_owned_array(py, ev_plane_axis_2_y),
+    )?;
+    events_dict.set_item(
+        "plane_axis_2_z",
+        PyArray1::from_owned_array(py, ev_plane_axis_2_z),
+    )?;
+    events_dict.set_item(
+        "plane_state_crossing_radius_au",
+        PyArray1::from_owned_array(py, ev_plane_state_crossing_radius_au),
+    )?;
+    events_dict.set_item(
+        "plane_state_epoch_mjd_tdb",
+        PyArray1::from_owned_array(py, ev_plane_state_epoch_mjd_tdb),
+    )?;
+    events_dict.set_item(
+        "plane_state_x",
+        PyArray1::from_owned_array(py, ev_plane_state_x),
+    )?;
+    events_dict.set_item(
+        "plane_state_y",
+        PyArray1::from_owned_array(py, ev_plane_state_y),
+    )?;
+    events_dict.set_item(
+        "plane_state_z",
+        PyArray1::from_owned_array(py, ev_plane_state_z),
+    )?;
+    events_dict.set_item(
+        "plane_state_vx",
+        PyArray1::from_owned_array(py, ev_plane_state_vx),
+    )?;
+    events_dict.set_item(
+        "plane_state_vy",
+        PyArray1::from_owned_array(py, ev_plane_state_vy),
+    )?;
+    events_dict.set_item(
+        "plane_state_vz",
+        PyArray1::from_owned_array(py, ev_plane_state_vz),
+    )?;
     dict.set_item("events", events_dict)?;
+
+    // The dense points of every encounter: one row per point, in the arrays
+    // `arrays_to_coordinates` reads (empty unless dense output was asked).
+    dict.set_item(
+        "encounters",
+        encounter_points_dict(py, &prop_result.encounters, &orbit_ids, &object_ids)?,
+    )?;
 
     // Per-input-orbit delivery accounting. One entry per input orbit in
     // input order; a failed orbit is carried here rather than vanishing
@@ -1798,7 +2274,153 @@ fn _propagate<'py>(
         outcomes_dict(py, &prop_result.outcomes, &orbit_ids, &object_ids)?,
     )?;
 
+    // The typed warnings the run raised, engine order; one dict each.
+    dict.set_item(
+        "warnings",
+        warnings::warnings_to_pylist(py, &prop_result.warnings, &orbit_ids)?,
+    )?;
+
+    // What `Auto` chose: decisions, windows and per-row bases (empty lists
+    // when no orbit ran `Auto`).
+    dict.set_item(
+        "auto",
+        auto_to_pydict(py, &prop_result, &orbit_ids, &row_to_orbit)?,
+    )?;
+
+    // The rows whose covariance the engine refused: one dict each, in row
+    // order. A delivered row has none.
+    let row_refusals = PyList::empty(py);
+    for (row_index, state) in prop_result.states.iter().enumerate() {
+        let Some(r) = &state.covariance_refusal else {
+            continue;
+        };
+        let k = row_to_orbit[row_index];
+        let d = PyDict::new(py);
+        d.set_item(
+            "orbit_id",
+            orbit_ids
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| format!("orbit_{k}")),
+        )?;
+        d.set_item("orbit_index", k)?;
+        d.set_item("row_index", row_index)?;
+        d.set_item("refusal", r.name())?;
+        match r {
+            empyrean::RowRefusal::PastNominalImpact { impact_epoch, body } => {
+                d.set_item(
+                    "event_epoch_mjd_tdb",
+                    impact_epoch.mjd_tdb().map_err(to_pyerr)?,
+                )?;
+                d.set_item("body", body.to_string())?;
+            }
+            empyrean::RowRefusal::BeforeNominalEgress { egress_epoch, body } => {
+                d.set_item(
+                    "event_epoch_mjd_tdb",
+                    egress_epoch.mjd_tdb().map_err(to_pyerr)?,
+                )?;
+                d.set_item("body", body.to_string())?;
+            }
+            empyrean::RowRefusal::PastStruckComponent {
+                split_epoch,
+                body,
+                component,
+                periapsis_altitude_km,
+            } => {
+                d.set_item(
+                    "event_epoch_mjd_tdb",
+                    split_epoch.mjd_tdb().map_err(to_pyerr)?,
+                )?;
+                d.set_item("body", body.to_string())?;
+                d.set_item("component", *component)?;
+                d.set_item("periapsis_altitude_km", *periapsis_altitude_km)?;
+            }
+            empyrean::RowRefusal::AutoMonteCarloUnavailable { epoch } => {
+                d.set_item("event_epoch_mjd_tdb", epoch.mjd_tdb().map_err(to_pyerr)?)?;
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "a row refusal this build cannot name: {other:?}"
+                )));
+            }
+        }
+        row_refusals.append(d)?;
+    }
+    dict.set_item("row_refusals", row_refusals)?;
+
     Ok(dict)
+}
+
+/// The dense encounter points as the arrays the Python side turns into one
+/// table: the coordinate arrays `arrays_to_coordinates` reads, plus the
+/// orbit and object ids, the body (NAIF id), the encounter's index and the
+/// distance to the body. `NaN` marks a distance that was not formed.
+fn encounter_points_dict<'py>(
+    py: Python<'py>,
+    points: &[empyrean::EncounterPoint],
+    input_orbit_ids: &[String],
+    input_object_ids: &[String],
+) -> PyResult<Bound<'py, PyDict>> {
+    let n = points.len();
+    let mut epochs = Array1::<f64>::zeros(n);
+    let mut elements = Array2::<f64>::zeros((n, 6));
+    let mut covariances = Array3::<f64>::zeros((n, 6, 6));
+    let mut has_covariance = Array1::<bool>::from_elem(n, false);
+    let mut frames = Array1::<i32>::zeros(n);
+    let mut origins = Array1::<i32>::zeros(n);
+    let mut bodies = Array1::<i32>::zeros(n);
+    let mut encounter = Array1::<i64>::zeros(n);
+    let mut distance_km = Array1::<f64>::zeros(n);
+    let mut orbit_ids: Vec<String> = Vec::with_capacity(n);
+    let mut object_ids: Vec<Option<String>> = Vec::with_capacity(n);
+    for (i, p) in points.iter().enumerate() {
+        epochs[i] = p.epoch.mjd_tdb().map_err(to_pyerr)?;
+        for k in 0..3 {
+            elements[[i, k]] = p.position[k];
+            elements[[i, 3 + k]] = p.velocity[k];
+        }
+        if let Some(c) = p.covariance {
+            has_covariance[i] = true;
+            for r in 0..6 {
+                for c2 in 0..6 {
+                    covariances[[i, r, c2]] = c[r][c2];
+                }
+            }
+        }
+        frames[i] = empyrean::frame_to_int(p.frame);
+        origins[i] = p.origin.naif_id();
+        bodies[i] = p.body.naif_id();
+        encounter[i] = p.encounter as i64;
+        distance_km[i] = p.distance_km.unwrap_or(f64::NAN);
+        // The engine names an orbit by its position in the batch ("orbit_3");
+        // the caller's own ids are put back, as the events carry them.
+        let at = parse_fabricated_orbit_index(&p.orbit_id);
+        orbit_ids.push(
+            at.and_then(|j| input_orbit_ids.get(j).cloned())
+                .unwrap_or_else(|| p.orbit_id.clone()),
+        );
+        object_ids.push(
+            at.and_then(|j| input_object_ids.get(j).cloned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| p.object_id.clone()),
+        );
+    }
+    let d = PyDict::new(py);
+    d.set_item("orbit_ids", orbit_ids)?;
+    d.set_item("object_ids", object_ids)?;
+    d.set_item("epochs", PyArray1::from_owned_array(py, epochs))?;
+    d.set_item("elements", PyArray2::from_owned_array(py, elements))?;
+    d.set_item("covariances", PyArray3::from_owned_array(py, covariances))?;
+    d.set_item(
+        "has_covariance",
+        PyArray1::from_owned_array(py, has_covariance),
+    )?;
+    d.set_item("frames", PyArray1::from_owned_array(py, frames))?;
+    d.set_item("origins", PyArray1::from_owned_array(py, origins))?;
+    d.set_item("bodies", PyArray1::from_owned_array(py, bodies))?;
+    d.set_item("encounter", PyArray1::from_owned_array(py, encounter))?;
+    d.set_item("distance_km", PyArray1::from_owned_array(py, distance_km))?;
+    Ok(d)
 }
 
 /// Build the per-input-orbit outcome sub-dict carried on both the
@@ -1806,9 +2428,9 @@ fn _propagate<'py>(
 ///
 /// One entry per input orbit, in input order: the orbit's id/object id,
 /// its delivery `status` (`EMPYREAN_ORBIT_OUTCOME_{DELIVERED,FAILED}`),
-/// and — on a failure — the classified `error_code`
+/// and, on a failure, the classified `error_code`
 /// (`EMPYREAN_PROPAGATE_FAILURE_*` / `EMPYREAN_EPHEMERIS_FAILURE_*`) plus
-/// the engine's `error_message`, or — on delivery — the
+/// the engine's `error_message`, or, on delivery, the
 /// `[first_row, first_row + num_rows)` block the orbit occupies in the
 /// flat row table. `-1` marks "not applicable": a delivered orbit has no
 /// error code, a failed orbit occupies no row block. The Python layer
@@ -1870,7 +2492,7 @@ fn outcomes_dict<'py>(
 
 /// Map a wrapper [`empyrean::CovarianceKind`] to its C-ABI integer code
 /// (`EMPYREAN_COVARIANCE_KIND_*`): Linear=0 … SigmaPoint=5. Explicit
-/// match — never an enum-as-int cast — so a reordering of the wrapper
+/// match, never an enum-as-int cast, so a reordering of the wrapper
 /// enum can't silently desync the Python-side code.
 fn covariance_kind_to_u8(kind: empyrean::CovarianceKind) -> u8 {
     match kind {
@@ -1886,7 +2508,7 @@ fn covariance_kind_to_u8(kind: empyrean::CovarianceKind) -> u8 {
 
 /// Decode a C-ABI covariance-kind code into the wrapper enum. The retired
 /// third-order tag (2) and any unknown value are refused by name rather than
-/// defaulted — the distribution never silently coerces a covariance kind.
+/// defaulted; the distribution never silently coerces a covariance kind.
 fn covariance_kind_from_u8(code: u8) -> PyResult<empyrean::CovarianceKind> {
     Ok(match code {
         0 => empyrean::CovarianceKind::Linear,
@@ -1904,7 +2526,7 @@ fn covariance_kind_from_u8(code: u8) -> PyResult<empyrean::CovarianceKind> {
 }
 
 /// Map a wrapper [`empyrean::JointQuality`] to its
-/// `(code, rank, null_axes, min_eig_corr)` wire tuple — mirroring the C
+/// `(code, rank, null_axes, min_eig_corr)` wire tuple, mirroring the C
 /// `EmpyreanPackedJoint` quality columns. PositiveDefinite=0,
 /// PositiveSemidefinite=1, Indefinite=2, Repaired=3. Each variant carries
 /// only the payload its tag names; the rest are zero / NaN.
@@ -2035,8 +2657,136 @@ fn joint_asserted_source_from_u8(
     }
 }
 
+/// A formed nonlinearity as the flat dict the Python `ExpansionIndex`
+/// consumes: its verdict (`"formed"`), the kind named, and its one or two
+/// values (`second` is `None` for the kinds that carry one).
+fn nonlinearity_to_pydict<'py>(
+    py: Python<'py>,
+    n: &empyrean::Nonlinearity,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (first, second) = n.values();
+    let d = PyDict::new(py);
+    d.set_item("verdict", "formed")?;
+    d.set_item("kind", n.kind_name())?;
+    d.set_item("first", first)?;
+    d.set_item("second", second)?;
+    Ok(d)
+}
+
+/// An expansion index as a dict: a value with its kind, or the named reason
+/// none was formed (then `kind`, `first` and `second` are `None`, never NaN).
+fn expansion_index_to_pydict<'py>(
+    py: Python<'py>,
+    i: &empyrean::ExpansionIndex,
+) -> PyResult<Bound<'py, PyDict>> {
+    match i {
+        empyrean::ExpansionIndex::Formed(n) => nonlinearity_to_pydict(py, n),
+        reason => {
+            let d = PyDict::new(py);
+            d.set_item("verdict", reason.verdict_name())?;
+            d.set_item("kind", py.None())?;
+            d.set_item("first", py.None())?;
+            d.set_item("second", py.None())?;
+            Ok(d)
+        }
+    }
+}
+
+/// An expansion index from the flat dict the Python `ExpansionIndex` supplies
+/// (its inverse is [`expansion_index_to_pydict`]): `None` where the row carries
+/// none. A verdict or kind name outside the table, a formed index without its
+/// values and a reason carrying a value are refused by name, never defaulted.
+fn expansion_index_from_pyobj(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Option<empyrean::ExpansionIndex>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    let dict = obj.downcast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err("an expansion index must be a mapping of verdict, kind, first, second")
+    })?;
+    let field = |key: &str| -> PyResult<Bound<'_, PyAny>> {
+        dict.get_item(key)?
+            .ok_or_else(|| PyValueError::new_err(format!("expansion index is missing {key:?}")))
+    };
+    let verdict: String = field("verdict")?.extract()?;
+    let kind: Option<String> = field("kind")?.extract()?;
+    let first: Option<f64> = field("first")?.extract()?;
+    let second: Option<f64> = field("second")?.extract()?;
+    use empyrean::ExpansionIndex as E;
+    if verdict != "formed" {
+        if kind.is_some() || first.is_some() || second.is_some() {
+            return Err(PyValueError::new_err(format!(
+                "an expansion index with verdict {verdict:?} carries no value"
+            )));
+        }
+        return Ok(Some(match verdict.as_str() {
+            "no_curvature_propagated" => E::NoCurvaturePropagated,
+            "curvature_not_retained" => E::CurvatureNotRetained,
+            "assessment_failed" => E::AssessmentFailed,
+            "position_block_not_positive_definite" => E::LinearBlockNotPositiveDefinite {
+                position: true,
+                velocity: false,
+            },
+            "velocity_block_not_positive_definite" => E::LinearBlockNotPositiveDefinite {
+                position: false,
+                velocity: true,
+            },
+            "both_blocks_not_positive_definite" => E::LinearBlockNotPositiveDefinite {
+                position: true,
+                velocity: true,
+            },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown expansion index verdict {other:?}"
+                )));
+            }
+        }));
+    }
+    let (Some(kind), Some(first)) = (kind, first) else {
+        return Err(PyValueError::new_err(
+            "a formed expansion index must carry its kind and first value",
+        ));
+    };
+    let two = |what: &str| -> PyResult<f64> {
+        second.ok_or_else(|| {
+            PyValueError::new_err(format!("a {what} expansion index needs its second value"))
+        })
+    };
+    use empyrean::Nonlinearity as N;
+    let n = match kind.as_str() {
+        "state_expansion_whitened" => N::StateExpansionWhitened {
+            position: first,
+            velocity: two("state")?,
+        },
+        "target_plane_curvature" => N::TargetPlaneCurvature {
+            xi: first,
+            zeta: two("target-plane")?,
+        },
+        "sky_curvature" => N::SkyCurvature {
+            lon: first,
+            lat: two("sky")?,
+        },
+        "delay_doppler_curvature" => N::DelayDopplerCurvature {
+            delay: first,
+            doppler: two("delay-Doppler")?,
+        },
+        "periapsis_distance_curvature" => N::PeriapsisDistanceCurvature { value: first },
+        "target_plane_entropy_gain" => N::TargetPlaneEntropyGain { value: first },
+        "target_plane_curvature_summed" => N::TargetPlaneCurvatureSummed { value: first },
+        "position_trace_growth" => N::PositionTraceGrowth { value: first },
+        "event_time_expansion" => N::EventTimeExpansion { value: first },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown expansion index kind {other:?}"
+            )));
+        }
+    };
+    Ok(Some(E::Formed(n)))
+}
+
 /// Serialize a wrapper [`empyrean::PackedJoint`] into the flat dict the Python
-/// `PackedJoint` consumes — the single covariance home, mirroring the C ABI's
+/// `PackedJoint` consumes, the single covariance home, mirroring the C ABI's
 /// `EmpyreanPackedJoint` field by field (layout bitsets, width, the packed
 /// lower triangle, and the kind/quality/functional/provenance tags).
 fn packed_joint_to_pydict<'py>(
@@ -2061,6 +2811,11 @@ fn packed_joint_to_pydict<'py>(
         "asserted_source",
         joint_asserted_source_to_u8(joint.asserted_source),
     )?;
+    // The engine's index for this joint, or `None` where none is carried.
+    match &joint.expansion_index {
+        Some(i) => dict.set_item("expansion_index", expansion_index_to_pydict(py, i)?)?,
+        None => dict.set_item("expansion_index", py.None())?,
+    }
     Ok(dict)
 }
 
@@ -2100,6 +2855,13 @@ fn packed_joint_from_pyobj(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::PackedJ
         functional: joint_functional_from_u8(get("functional")?.extract()?)?,
         provenance,
         asserted_source,
+        // Carried so a file writer records the row's own index; an input
+        // prior ignores it (the engine stamps that index). A wire dict that
+        // predates the key reads as no index.
+        expansion_index: match dict.get_item("expansion_index")? {
+            Some(v) => expansion_index_from_pyobj(&v)?,
+            None => None,
+        },
     })
 }
 
@@ -2109,7 +2871,7 @@ fn packed_joint_from_pyobj(obj: &Bound<'_, PyAny>) -> PyResult<empyrean::PackedJ
 /// For each INPUT orbit it calls the wrapper accessor
 /// [`empyrean::PropagationResult::covariance_series_cartesian`]; on `Ok`
 /// the per-epoch entries are written at the orbit's own rows
-/// `first_row + k` — the flat base taken from the orbit's `Delivered`
+/// `first_row + k`, the flat base taken from the orbit's `Delivered`
 /// outcome, NOT a uniform `orbit_index * n_times` grid, which once a failed
 /// or short earlier orbit shifts the blocks would write each later orbit's
 /// tagged rows at the wrong offset (silently losing them past the end). A
@@ -2159,7 +2921,7 @@ fn fill_tagged_covariance(
             empyrean::OrbitOutcome::Failed { .. } => continue,
         };
         // An orbit with no covariance makes the accessor error; that's
-        // expected, not fatal — leave its epochs flagged false.
+        // expected, not fatal; leave its epochs flagged false.
         let series = match prop_result.covariance_series_cartesian(orbit_index) {
             Ok(s) => s,
             Err(_) => continue,
@@ -2202,8 +2964,8 @@ fn fill_tagged_covariance(
             joint_rows[i] = Some(tagged.joint.clone());
         }
     }
-    // Rows the loop above never reached — an orbit with no covariance at
-    // all — carry no joint either.
+    // Rows the loop above never reached, an orbit with no covariance at
+    // all, carry no joint either.
     for row in joint_rows {
         joint.push(row);
     }
@@ -2236,7 +2998,7 @@ fn fill_tagged_covariance(
     tagged_dict.set_item("origin", PyArray1::from_owned_array(py, origin))?;
     tagged_dict.set_item("frame", PyArray1::from_owned_array(py, frame))?;
     tagged_dict.set_item("has_tagged", PyArray1::from_owned_array(py, has_tagged))?;
-    // The one packed joint per row — the covariance authority. No key at all
+    // The one packed joint per row, the covariance authority. No key at all
     // when no row carried a joint.
     joint.set_on(py, &tagged_dict, "")?;
 
@@ -2245,12 +3007,10 @@ fn fill_tagged_covariance(
 }
 
 /// The stable wire name of an AGM component's resolution status and its
-/// side-value payload. The side value is `Some` only for the two refusal
-/// statuses, which measure DIFFERENT quantities: `CurvatureRefused` carries
-/// the dimensionless quadratic/linear ratio ρ, while `SkyLinearizationRefused`
-/// carries the on-sky angular extent in RADIANS that overflowed the flat-sky
-/// linearization bound. Every other status carries `None`, never a fabricated
-/// zero. The name mirrors the wrapper's
+/// side-value payload. The side value is `Some` only for
+/// `SkyLinearizationRefused`, which carries the on-sky angular extent in
+/// RADIANS that overflowed the flat-sky linearization bound. Every other
+/// status carries `None`, never a fabricated zero. The name mirrors the wrapper's
 /// [`empyrean::propagate::ComponentStatus`] variants so the Python
 /// `ComponentStatus` decodes it by name at the other side of the wire.
 fn component_status_to_wire(
@@ -2259,15 +3019,16 @@ fn component_status_to_wire(
     use empyrean::propagate::ComponentStatus as S;
     match status {
         S::Resolved => ("Resolved", None),
-        S::CurvatureRefused { rho } => ("CurvatureRefused", Some(rho)),
+        S::CurvedDiscRefused => ("CurvedDiscRefused", None),
         S::Unresolved => ("Unresolved", None),
         S::Failed => ("Failed", None),
+        S::PeriapsisBelowSurface => ("PeriapsisBelowSurface", None),
         S::SkyLinearizationRefused { extent } => ("SkyLinearizationRefused", Some(extent)),
     }
 }
 
 /// Fill the retained AGM mixture components into `dict` as flat,
-/// join-ready columns — one row per `(orbit, CA epoch, component)`.
+/// join-ready columns, one row per `(orbit, CA epoch, component)`.
 ///
 /// Unlike the tagged covariance above, this costs no extra engine call:
 /// the components are already on
@@ -2275,13 +3036,13 @@ fn component_status_to_wire(
 /// marshal time. It is therefore always on.
 ///
 /// An orbit whose splitter never fired contributes **zero rows**, not a
-/// placeholder row — an empty table is the honest answer, and a
+/// placeholder row; an empty table is the honest answer, and a
 /// zero-filled row would read as a one-component mixture of weight 0.
 /// A `FIRST_ORDER` propagation therefore emits an empty table.
 ///
 /// `caller_orbit_ids` are the ids the caller supplied. The chain's own
 /// `orbit_id` comes from the C ABI, which fabricates a positional
-/// `"orbit_N"` when the flat-array input path attached none — so the
+/// `"orbit_N"` when the flat-array input path attached none, so the
 /// caller's id is recovered by index here, exactly as the states loop
 /// does, rather than exposing the fabricated one as a join key.
 fn fill_mixtures(
@@ -2302,7 +3063,7 @@ fn fill_mixtures(
     let mut component_index = Array1::<u32>::zeros(n_rows);
     let mut weight = Array1::<f64>::zeros(n_rows);
     let mut mean = Array2::<f64>::zeros((n_rows, 6));
-    // The component covariance is the one packed joint — the Python side
+    // The component covariance is the one packed joint; the Python side
     // derives the flat 6×6 from its state block, so no flat matrix is emitted
     // here as a sibling. `status` / `rho` carry how each component resolved.
     let mut joint = JointColumns::with_capacity(n_rows);
@@ -2310,6 +3071,12 @@ fn fill_mixtures(
     let mut rho: Vec<Option<f64>> = Vec::with_capacity(n_rows);
     let mut frame = Array1::<i32>::zeros(n_rows);
     let mut origin = Array1::<i32>::zeros(n_rows);
+    // The switch statistic, the validity index and the disc radius of each
+    // component: a value with its kind or the named reason, `None` where the
+    // engine formed none.
+    let switch_index = PyList::empty(py);
+    let validity_index = PyList::empty(py);
+    let mut disc_radius_km: Vec<Option<f64>> = Vec::with_capacity(n_rows);
 
     let mut row = 0usize;
     for (oi, chain) in prop_result.mixtures.iter().enumerate() {
@@ -2350,12 +3117,21 @@ fn fill_mixtures(
                 }
                 // The whole packed joint rides the covariance list; the flat
                 // 6×6 is the Python side's derived state block, never a sibling.
-                joint.push(Some(comp.joint.clone()));
+                joint.push(comp.joint.clone());
                 let (status_name, rho_value) = component_status_to_wire(comp.status);
                 status.push(status_name.to_string());
                 rho.push(rho_value);
                 frame[row] = empyrean::frame_to_int(comp.frame);
                 origin[row] = comp.origin.naif_id();
+                match &comp.expansion_index {
+                    Some(n) => switch_index.append(nonlinearity_to_pydict(py, n)?)?,
+                    None => switch_index.append(py.None())?,
+                }
+                match &comp.validity_index {
+                    Some(i) => validity_index.append(expansion_index_to_pydict(py, i)?)?,
+                    None => validity_index.append(py.None())?,
+                }
+                disc_radius_km.push(comp.disc_radius_km);
                 row += 1;
             }
         }
@@ -2379,13 +3155,16 @@ fn fill_mixtures(
     mix.set_item("mixture_mean", PyArray2::from_owned_array(py, mean))?;
     // One packed joint per component under `mixture_covariance` (the same
     // per-row list shape every other joint uses); the flat 6×6 is derived on
-    // the Python side. Always set for a non-empty mixture — every component
-    // carries a joint — and absent only when nothing split.
+    // the Python side. Always set for a non-empty mixture, every component
+    // carries a joint, and absent only when nothing split.
     joint.set_on(py, &mix, "mixture_")?;
     mix.set_item("mixture_status", status)?;
     mix.set_item("mixture_rho", rho)?;
     mix.set_item("mixture_frame", PyArray1::from_owned_array(py, frame))?;
     mix.set_item("mixture_origin", PyArray1::from_owned_array(py, origin))?;
+    mix.set_item("mixture_expansion_index", switch_index)?;
+    mix.set_item("mixture_validity_index", validity_index)?;
+    mix.set_item("mixture_disc_radius_km", disc_radius_km)?;
 
     dict.set_item("mixtures", mix)?;
     Ok(())
@@ -2394,7 +3173,7 @@ fn fill_mixtures(
 // ══════════════════════════════════════════════════════════
 //  _compute_impact_probabilities / _compute_b_planes
 //
-//  Multi-method IP and B-plane wrappers — one full propagation per
+//  Multi-method IP and B-plane wrappers: one full propagation per
 //  supplied UncertaintyMethod, results returned as flat numpy arrays
 //  tagged with the method that produced each row. Mirrors
 //  empyrean::Context::compute_impact_probabilities /
@@ -2415,7 +3194,7 @@ fn fill_mixtures(
 /// Re-seat the caller's own `orbit_id` on a failure that names a batch
 /// row, replacing the positional `orbit_N` the boundary substituted.
 ///
-/// This layer marshals orbits without their ids — it hands the boundary
+/// This layer marshals orbits without their ids; it hands the boundary
 /// bare states and joins the caller's ids back on by position afterwards
 /// ([`parse_fabricated_orbit_index`] is the other half of the same
 /// convention). So a failure comes back naming `orbit_2` where the
@@ -2440,6 +3219,99 @@ fn with_caller_orbit_id(mut e: empyrean::Error, caller_orbit_ids: &[String]) -> 
     e
 }
 
+/// What `Auto` chose, as three lists of flat dicts (decisions, windows and row
+/// bases); empty lists when no orbit ran `Auto`. A field the engine did not
+/// form is omitted (a null in the table).
+fn auto_to_pydict<'py>(
+    py: Python<'py>,
+    prop_result: &empyrean::PropagationResult,
+    orbit_ids: &[String],
+    row_to_orbit: &[usize],
+) -> PyResult<Bound<'py, PyDict>> {
+    let decisions = PyList::empty(py);
+    let windows = PyList::empty(py);
+    let row_bases = PyList::empty(py);
+    for (k, decision) in prop_result.auto_decisions.iter().enumerate() {
+        let Some(a) = decision else { continue };
+        let orbit_id = orbit_ids
+            .get(k)
+            .cloned()
+            .unwrap_or_else(|| format!("orbit_{k}"));
+        let d = PyDict::new(py);
+        d.set_item("orbit_id", &orbit_id)?;
+        d.set_item("orbit_index", k)?;
+        d.set_item("n_rows_condemned", a.n_rows_condemned)?;
+        if let Some(g) = &a.gate {
+            d.set_item("gate_threshold", g.threshold)?;
+            if let Some(v) = g.max_ip_linear {
+                d.set_item("gate_max_ip_linear", v)?;
+            }
+            d.set_item("gate_n_withheld_ip", g.n_withheld_ip)?;
+            d.set_item("gate_opened", g.opened)?;
+            let (pass2, reason) = match g.pass2 {
+                empyrean::AutoPass2::NotRun => ("not_run", None),
+                empyrean::AutoPass2::Windowed => ("windowed", None),
+                empyrean::AutoPass2::WholeArc(r) => ("whole_arc", Some(r.name())),
+            };
+            d.set_item("pass2", pass2)?;
+            if let Some(r) = reason {
+                d.set_item("whole_arc_reason", r)?;
+            }
+        }
+        if let Some(m) = &a.monte_carlo {
+            d.set_item("mc_seed", m.seed)?;
+            d.set_item("mc_n", m.n)?;
+            d.set_item("mc_n_runs", m.n_runs)?;
+            d.set_item("mc_member_flights", m.member_flights)?;
+            d.set_item("mc_achieved", m.achieved)?;
+            d.set_item("mc_tolerance", m.tolerance)?;
+            d.set_item("mc_converged", m.converged)?;
+            d.set_item("mc_legs", m.legs.name())?;
+        }
+        decisions.append(d)?;
+        for (w_index, w) in a.windows.iter().enumerate() {
+            let wd = PyDict::new(py);
+            wd.set_item("orbit_id", &orbit_id)?;
+            wd.set_item("orbit_index", k)?;
+            wd.set_item("window_index", w_index)?;
+            wd.set_item("body", w.body.to_string())?;
+            wd.set_item("start_mjd_tdb", w.start.mjd_tdb().map_err(to_pyerr)?)?;
+            wd.set_item("end_mjd_tdb", w.end.mjd_tdb().map_err(to_pyerr)?)?;
+            if let Some(v) = w.max_ip_linear {
+                wd.set_item("max_ip_linear", v)?;
+            }
+            if let Some(v) = w.kappa_d {
+                wd.set_item("kappa_d", v)?;
+            }
+            wd.set_item("kappa_source", w.kappa_source.name())?;
+            wd.set_item("resolved", w.resolved.name())?;
+            wd.set_item("delivered", w.delivered.name())?;
+            windows.append(wd)?;
+        }
+    }
+    for (row_index, state) in prop_result.states.iter().enumerate() {
+        let Some(b) = &state.auto_basis else { continue };
+        let k = row_to_orbit[row_index];
+        let rd = PyDict::new(py);
+        rd.set_item(
+            "orbit_id",
+            orbit_ids
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| format!("orbit_{k}")),
+        )?;
+        rd.set_item("orbit_index", k)?;
+        rd.set_item("row_index", row_index)?;
+        fill_auto_basis_dict(py, &rd, b)?;
+        row_bases.append(rd)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("decisions", decisions)?;
+    out.set_item("windows", windows)?;
+    out.set_item("row_bases", row_bases)?;
+    Ok(out)
+}
+
 /// Parse an index out of the fabricated `"orbit_N"` strings that the
 /// C ABI emits in event `orbit_id` fields (see
 /// `empyrean-c/src/propagate.rs:512`). Returns `None` for anything
@@ -2454,8 +3326,8 @@ fn parse_fabricated_orbit_index(orbit_id: &str) -> Option<usize> {
 /// Single construction chokepoint for every wrapper [`empyrean::Orbit`] the
 /// Python extension marshals from arrays/dicts. The body ends in an
 /// exhaustive `Orbit { .. }` literal with NO `..` rest pattern, so adding a
-/// field to the wrapper `Orbit` becomes a compile error here — at the marshal
-/// boundary — instead of a silent per-field drop, the failure class where a
+/// field to the wrapper `Orbit` becomes a compile error here, at the marshal
+/// boundary, instead of a silent per-field drop, the failure class where a
 /// newly added field never reaches the engine and nothing says so. Every orbit builder routes its final construction through this fn;
 /// each keeps its own array-extraction logic and passes the per-orbit values.
 /// Optional inputs carry the wrapper's own "absent" convention (g(r) → the
@@ -2486,7 +3358,7 @@ fn assemble_orbit(
     // packed joint, not this slot.
     srp: Option<(f64, f64)>,
     // The orbit's covariance over the state and solved parameters, as one
-    // packed joint — the single covariance home. `None` for every path that
+    // packed joint, the single covariance home. `None` for every path that
     // builds an orbit from flat arrays with no joint, `Some` where a caller
     // supplied or a fit returned one.
     covariance: Option<empyrean::PackedJoint>,
@@ -2538,7 +3410,7 @@ fn assemble_orbit(
 }
 
 /// Build orbit `i`'s SRP force slot from the marshaled arrays, or `None` when
-/// no arrays were passed or the row's explicit `has_srp` switch is 0 — SRP is
+/// no arrays were passed or the row's explicit `has_srp` switch is 0; SRP is
 /// never value-inferred, the switch is the sole trigger. The AMRAT prior rides
 /// the orbit's packed joint, not this slot. `amrat` / `cr` validation (finite,
 /// > 0) is enforced at the C ABI and surfaces loudly through the FFI.
@@ -2558,7 +3430,7 @@ fn srp_at(
 
 /// Copy orbit `i`'s 3×3 parameter covariance out of the marshaled
 /// `(has, cov)` arrays, honoring the per-row presence mask. `None` when the
-/// caller passed no arrays or the row's mask is false — the same nullable
+/// caller passed no arrays or the row's mask is false; the same nullable
 /// `(n,) bool` + `(n,3,3) f64` shape the OD output path uses.
 ///
 /// Shared by the non-grav (A1, A2, A3) and photometric
@@ -2585,7 +3457,7 @@ fn covariance_3x3_at(
 /// Build one orbit's photometry tuple from the batch dict's string
 /// phase-function tag plus its parameter slots and optional 3×3.
 ///
-/// `None` tag or a non-finite H is "no photometry" — the same absence
+/// `None` tag or a non-finite H is "no photometry"; the same absence
 /// convention the flat-array paths use. An unrecognized tag is a typed
 /// error rather than a silent downgrade to no photometry: the tag is
 /// written by this crate's own marshal, so a name this reader cannot
@@ -2658,7 +3530,7 @@ impl JointRows {
     /// Refuse a supplied list whose length is not the orbit count.
     ///
     /// The list is positional against the orbit batch, so a short list would
-    /// attach one orbit's covariance to another — every number finite, every
+    /// attach one orbit's covariance to another: every number finite, every
     /// gate passed, and the covariance on the wrong object.
     fn validate_lengths(&self, n: usize) -> PyResult<()> {
         if let Some(rows) = self.rows.as_ref()
@@ -2683,7 +3555,7 @@ impl JointRows {
 /// The joint's off-diagonal terms on the way OUT, accumulated row by row
 /// into the same six parallel lists [`JointRows`] reads.
 ///
-/// A row the engine produced no joint for pushes `None` on every list —
+/// A row the engine produced no joint for pushes `None` on every list,
 /// the null that says "this row has no cross terms", as distinct from a
 /// row of zeros.
 struct JointColumns {
@@ -2711,7 +3583,7 @@ impl JointColumns {
 
     /// Write the per-row packed-joint list into `dict` under `prefix`, or
     /// write nothing when no row carried a joint. A row the engine produced
-    /// no joint for is a Python `None` — never a zero-filled joint.
+    /// no joint for is a Python `None`, never a zero-filled joint.
     fn set_on(self, py: Python<'_>, dict: &Bound<'_, PyDict>, prefix: &str) -> PyResult<()> {
         if !self.any {
             return Ok(());
@@ -2752,7 +3624,7 @@ fn joint_rows_from_list(covariance: Option<Vec<Option<Bound<'_, PyAny>>>>) -> Py
 /// that take a whole orbit table as one dict rather than as loose arrays.
 fn joint_rows_from_dict(orbit_dict: &Bound<'_, PyDict>) -> PyResult<JointRows> {
     // A `covariance` key that is absent OR present-but-`None` both mean "this
-    // batch carries no joint" — the Python side spells a no-joint batch as an
+    // batch carries no joint"; the Python side spells a no-joint batch as an
     // explicit `None` value, while the extension's own writer omits the key, so
     // read both the same way rather than extracting `None` into a `Vec`.
     let covariance = match orbit_dict.get_item("covariance")? {
@@ -2784,8 +3656,8 @@ fn build_orbits_from_arrays(
     srp_cr: Option<&numpy::ndarray::Array1<f64>>,
     // The per-orbit packed joints, when the caller's orbits carry them.
     // Default (no `covariance` column) for a batch that carries none. The
-    // prior covariance — state 6×6, Marsden 3×3, DT / AMRAT variances, and
-    // the state↔parameter border — all ride this one joint now.
+    // prior covariance (state 6×6, Marsden 3×3, DT / AMRAT variances, and
+    // the state↔parameter border) all ride this one joint now.
     joint: &JointRows,
 ) -> PyResult<Vec<empyrean::Orbit>> {
     let n = epochs.len();
@@ -2865,30 +3737,17 @@ fn check_method_column_len(name: &str, len: usize, n_tags: usize) -> PyResult<()
 /// reaches the engine with the parameters the caller supplied rather than
 /// engine defaults.
 /// Decoding delegates to [`build_uncertainty_method`], the single tag decoder
-/// shared with `_propagate` — one decoder, one error message, no drift.
+/// shared with `_propagate`, one decoder, one error message, no drift.
 #[allow(clippy::too_many_arguments)]
 fn methods_from_flat(
     tags: &[i32],
-    sigma_n_sigma: &[f64],
-    sigma_samples_per_plane: &[usize],
     mc_n_samples: &[usize],
     mc_seed: &[Option<u64>],
     gm_threshold: &[f64],
     gm_max_depth: &[usize],
     gm_components_per_split: &[usize],
-    auto_threshold_first: &[f64],
-    auto_threshold_mixture: &[f64],
-    auto_threshold_ip_skip: &[f64],
-    auto_gmm_max_depth: &[usize],
-    auto_gmm_components_per_split: &[usize],
 ) -> PyResult<Vec<empyrean::UncertaintyMethod>> {
     let n = tags.len();
-    check_method_column_len("method_sigma_n_sigma", sigma_n_sigma.len(), n)?;
-    check_method_column_len(
-        "method_sigma_samples_per_plane",
-        sigma_samples_per_plane.len(),
-        n,
-    )?;
     check_method_column_len("method_mc_n_samples", mc_n_samples.len(), n)?;
     check_method_column_len("method_mc_seed", mc_seed.len(), n)?;
     check_method_column_len("method_gm_threshold", gm_threshold.len(), n)?;
@@ -2898,40 +3757,16 @@ fn methods_from_flat(
         gm_components_per_split.len(),
         n,
     )?;
-    check_method_column_len("method_auto_threshold_first", auto_threshold_first.len(), n)?;
-    check_method_column_len(
-        "method_auto_threshold_mixture",
-        auto_threshold_mixture.len(),
-        n,
-    )?;
-    check_method_column_len(
-        "method_auto_threshold_ip_skip",
-        auto_threshold_ip_skip.len(),
-        n,
-    )?;
-    check_method_column_len("method_auto_gmm_max_depth", auto_gmm_max_depth.len(), n)?;
-    check_method_column_len(
-        "method_auto_gmm_components_per_split",
-        auto_gmm_components_per_split.len(),
-        n,
-    )?;
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         out.push(build_uncertainty_method(
             tags[i],
-            sigma_n_sigma[i],
-            sigma_samples_per_plane[i],
             mc_n_samples[i],
             mc_seed[i],
             gm_threshold[i],
             gm_max_depth[i],
             gm_components_per_split[i],
-            auto_threshold_first[i],
-            auto_threshold_mixture[i],
-            auto_threshold_ip_skip[i],
-            auto_gmm_max_depth[i],
-            auto_gmm_components_per_split[i],
         )?);
     }
     Ok(out)
@@ -2943,18 +3778,11 @@ fn methods_from_flat(
     end_mjd_tdb,
     a1s, a2s, a3s,
     method_tags,
-    method_sigma_n_sigma,
-    method_sigma_samples_per_plane,
     method_mc_n_samples,
     method_mc_seed,
     method_gm_threshold,
     method_gm_max_depth,
     method_gm_components_per_split,
-    method_auto_threshold_first,
-    method_auto_threshold_mixture,
-    method_auto_threshold_ip_skip,
-    method_auto_gmm_max_depth,
-    method_auto_gmm_components_per_split,
     body_filter_naif=None,
     ng_alphas=None, ng_r0s=None, ng_ms=None, ng_ns=None, ng_ks=None,
     non_grav_dts=None,
@@ -2983,18 +3811,11 @@ fn _compute_impact_probabilities<'py>(
     // channel is a silent-default channel, and these are exactly what makes a
     // `MonteCarlo(n_samples=...)` / `GaussianMixture(threshold=...)` /
     // non-default `SigmaPoint(...)` spec reach the engine as written.
-    method_sigma_n_sigma: Vec<f64>,
-    method_sigma_samples_per_plane: Vec<usize>,
     method_mc_n_samples: Vec<usize>,
     method_mc_seed: Vec<Option<u64>>,
     method_gm_threshold: Vec<f64>,
     method_gm_max_depth: Vec<usize>,
     method_gm_components_per_split: Vec<usize>,
-    method_auto_threshold_first: Vec<f64>,
-    method_auto_threshold_mixture: Vec<f64>,
-    method_auto_threshold_ip_skip: Vec<f64>,
-    method_auto_gmm_max_depth: Vec<usize>,
-    method_auto_gmm_components_per_split: Vec<usize>,
     body_filter_naif: Option<Vec<i32>>,
     ng_alphas: Option<PyReadonlyArray1<'py, f64>>,
     ng_r0s: Option<PyReadonlyArray1<'py, f64>>,
@@ -3010,8 +3831,8 @@ fn _compute_impact_probabilities<'py>(
     srp_cr: Option<PyReadonlyArray1<'py, f64>>,
     // The per-orbit packed joints: one optional mapping of the
     // `EmpyreanPackedJoint` fields per orbit (or `None`). The whole prior
-    // covariance — state 6×6, Marsden 3×3, DT / AMRAT variances, and the
-    // state↔parameter border — rides this one joint.
+    // covariance (state 6×6, Marsden 3×3, DT / AMRAT variances, and the
+    // state↔parameter border) rides this one joint.
     covariance: Option<Vec<Option<Bound<'py, PyAny>>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = get_context()?;
@@ -3043,18 +3864,11 @@ fn _compute_impact_probabilities<'py>(
     )?;
     let methods = methods_from_flat(
         &method_tags,
-        &method_sigma_n_sigma,
-        &method_sigma_samples_per_plane,
         &method_mc_n_samples,
         &method_mc_seed,
         &method_gm_threshold,
         &method_gm_max_depth,
         &method_gm_components_per_split,
-        &method_auto_threshold_first,
-        &method_auto_threshold_mixture,
-        &method_auto_threshold_ip_skip,
-        &method_auto_gmm_max_depth,
-        &method_auto_gmm_components_per_split,
     )?;
     let filter: Vec<empyrean::Origin> = body_filter_naif
         .unwrap_or_default()
@@ -3086,12 +3900,14 @@ fn _compute_impact_probabilities<'py>(
     let mut out_nonlin = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_ip_agm = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_ip_mc = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut out_ip_sigma_point = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_mc_n = Array1::<u64>::zeros(n);
     let mut out_mc_imp = Array1::<u64>::zeros(n);
     let mut out_impact_lat = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_impact_lon = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_impact_alt = Array1::<f64>::from_elem(n, f64::NAN);
-    let mut out_mc_ci = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut out_mc_lo = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut out_mc_hi = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_mean_d2 = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_sigma_d2 = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_skew = Array1::<f64>::from_elem(n, f64::NAN);
@@ -3102,9 +3918,9 @@ fn _compute_impact_probabilities<'py>(
         out_method[i] = match &r.method {
             empyrean::UncertaintyMethod::FirstOrder => 0,
             empyrean::UncertaintyMethod::SecondOrder => 1,
-            empyrean::UncertaintyMethod::SigmaPoint { .. } => 2,
+            empyrean::UncertaintyMethod::SigmaPoint => 2,
             empyrean::UncertaintyMethod::MonteCarlo { .. } => 3,
-            empyrean::UncertaintyMethod::Auto { .. } => 4,
+            empyrean::UncertaintyMethod::Auto => 4,
             empyrean::UncertaintyMethod::Mixture { .. } => 5,
         };
         out_orbit_id.push(r.orbit_id.clone());
@@ -3132,7 +3948,8 @@ fn _compute_impact_probabilities<'py>(
         out_impact_lat[i] = r.impact_latitude_deg;
         out_impact_lon[i] = r.impact_longitude_deg;
         out_impact_alt[i] = r.impact_altitude_km;
-        out_mc_ci[i] = r.mc_confidence_interval;
+        out_mc_lo[i] = r.mc_interval_lo;
+        out_mc_hi[i] = r.mc_interval_hi;
         out_mean_d2[i] = r.mean_distance_second_order_au;
         out_sigma_d2[i] = r.sigma_distance_second_order_au;
         out_skew[i] = r.skewness;
@@ -3143,6 +3960,7 @@ fn _compute_impact_probabilities<'py>(
             }
         }
         out_agm_n[i] = r.agm_components;
+        out_ip_sigma_point[i] = r.ip_sigma_point;
     }
 
     let dict = PyDict::new(py);
@@ -3158,6 +3976,10 @@ fn _compute_impact_probabilities<'py>(
     dict.set_item("effective_radius_km", out_eff_radius_km.into_pyarray(py))?;
     dict.set_item("sigma_distance_au", out_sigma_au.into_pyarray(py))?;
     dict.set_item("sigma_distance_km", out_sigma_km.into_pyarray(py))?;
+    dict.set_item(
+        "warnings",
+        method_warnings_to_pylist(py, &records.warnings)?,
+    )?;
     dict.set_item("ip_linear", out_ip_linear.into_pyarray(py))?;
     dict.set_item("relative_velocity_au_day", out_v_rel.into_pyarray(py))?;
     dict.set_item("ip_second_order", out_ip_second.into_pyarray(py))?;
@@ -3169,7 +3991,8 @@ fn _compute_impact_probabilities<'py>(
     dict.set_item("impact_latitude_deg", out_impact_lat.into_pyarray(py))?;
     dict.set_item("impact_longitude_deg", out_impact_lon.into_pyarray(py))?;
     dict.set_item("impact_altitude_km", out_impact_alt.into_pyarray(py))?;
-    dict.set_item("mc_confidence_interval", out_mc_ci.into_pyarray(py))?;
+    dict.set_item("mc_interval_lo", out_mc_lo.into_pyarray(py))?;
+    dict.set_item("mc_interval_hi", out_mc_hi.into_pyarray(py))?;
     dict.set_item(
         "mean_distance_second_order_au",
         out_mean_d2.into_pyarray(py),
@@ -3185,6 +4008,7 @@ fn _compute_impact_probabilities<'py>(
         PyArray3::from_owned_array(py, out_hessian),
     )?;
     dict.set_item("agm_components", out_agm_n.into_pyarray(py))?;
+    dict.set_item("ip_sigma_point", out_ip_sigma_point.into_pyarray(py))?;
     Ok(dict)
 }
 
@@ -3194,18 +4018,11 @@ fn _compute_impact_probabilities<'py>(
     end_mjd_tdb,
     a1s, a2s, a3s,
     method_tags,
-    method_sigma_n_sigma,
-    method_sigma_samples_per_plane,
     method_mc_n_samples,
     method_mc_seed,
     method_gm_threshold,
     method_gm_max_depth,
     method_gm_components_per_split,
-    method_auto_threshold_first,
-    method_auto_threshold_mixture,
-    method_auto_threshold_ip_skip,
-    method_auto_gmm_max_depth,
-    method_auto_gmm_components_per_split,
     body_filter_naif=None,
     ng_alphas=None, ng_r0s=None, ng_ms=None, ng_ns=None, ng_ks=None,
     non_grav_dts=None,
@@ -3234,18 +4051,11 @@ fn _compute_b_planes<'py>(
     // channel is a silent-default channel, and these are exactly what makes a
     // `MonteCarlo(n_samples=...)` / `GaussianMixture(threshold=...)` /
     // non-default `SigmaPoint(...)` spec reach the engine as written.
-    method_sigma_n_sigma: Vec<f64>,
-    method_sigma_samples_per_plane: Vec<usize>,
     method_mc_n_samples: Vec<usize>,
     method_mc_seed: Vec<Option<u64>>,
     method_gm_threshold: Vec<f64>,
     method_gm_max_depth: Vec<usize>,
     method_gm_components_per_split: Vec<usize>,
-    method_auto_threshold_first: Vec<f64>,
-    method_auto_threshold_mixture: Vec<f64>,
-    method_auto_threshold_ip_skip: Vec<f64>,
-    method_auto_gmm_max_depth: Vec<usize>,
-    method_auto_gmm_components_per_split: Vec<usize>,
     body_filter_naif: Option<Vec<i32>>,
     ng_alphas: Option<PyReadonlyArray1<'py, f64>>,
     ng_r0s: Option<PyReadonlyArray1<'py, f64>>,
@@ -3261,8 +4071,8 @@ fn _compute_b_planes<'py>(
     srp_cr: Option<PyReadonlyArray1<'py, f64>>,
     // The per-orbit packed joints: one optional mapping of the
     // `EmpyreanPackedJoint` fields per orbit (or `None`). The whole prior
-    // covariance — state 6×6, Marsden 3×3, DT / AMRAT variances, and the
-    // state↔parameter border — rides this one joint.
+    // covariance (state 6×6, Marsden 3×3, DT / AMRAT variances, and the
+    // state↔parameter border) rides this one joint.
     covariance: Option<Vec<Option<Bound<'py, PyAny>>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = get_context()?;
@@ -3294,18 +4104,11 @@ fn _compute_b_planes<'py>(
     )?;
     let methods = methods_from_flat(
         &method_tags,
-        &method_sigma_n_sigma,
-        &method_sigma_samples_per_plane,
         &method_mc_n_samples,
         &method_mc_seed,
         &method_gm_threshold,
         &method_gm_max_depth,
         &method_gm_components_per_split,
-        &method_auto_threshold_first,
-        &method_auto_threshold_mixture,
-        &method_auto_threshold_ip_skip,
-        &method_auto_gmm_max_depth,
-        &method_auto_gmm_components_per_split,
     )?;
     let filter: Vec<empyrean::Origin> = body_filter_naif
         .unwrap_or_default()
@@ -3320,6 +4123,8 @@ fn _compute_b_planes<'py>(
 
     let n = records.len();
     let mut out_method = Array1::<i32>::zeros(n);
+    let mut out_orbit_id: Vec<String> = Vec::with_capacity(n);
+    let mut out_status: Vec<&'static str> = Vec::with_capacity(n);
     let mut out_body: Vec<String> = Vec::with_capacity(n);
     let mut out_epoch = Array1::<f64>::zeros(n);
     let mut out_b_dot_t = Array1::<f64>::zeros(n);
@@ -3335,15 +4140,32 @@ fn _compute_b_planes<'py>(
     let mut out_smin = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_angle = Array1::<f64>::from_elem(n, f64::NAN);
     let mut out_ip_linear = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut out_refusal: Vec<Option<&'static str>> = Vec::with_capacity(n);
+    let mut out_disc: Vec<Option<&'static str>> = Vec::with_capacity(n);
+    let mut out_refusal_msg: Vec<Option<String>> = Vec::with_capacity(n);
     for (i, r) in records.iter().enumerate() {
+        match &r.plane_refusal {
+            Some(f) => {
+                out_refusal.push(Some(f.kind.name()));
+                out_disc.push(f.disc.map(|d| d.name()));
+                out_refusal_msg.push(Some(f.message.clone()));
+            }
+            None => {
+                out_refusal.push(None);
+                out_disc.push(None);
+                out_refusal_msg.push(None);
+            }
+        }
         out_method[i] = match &r.method {
             empyrean::UncertaintyMethod::FirstOrder => 0,
             empyrean::UncertaintyMethod::SecondOrder => 1,
-            empyrean::UncertaintyMethod::SigmaPoint { .. } => 2,
+            empyrean::UncertaintyMethod::SigmaPoint => 2,
             empyrean::UncertaintyMethod::MonteCarlo { .. } => 3,
-            empyrean::UncertaintyMethod::Auto { .. } => 4,
+            empyrean::UncertaintyMethod::Auto => 4,
             empyrean::UncertaintyMethod::Mixture { .. } => 5,
         };
+        out_orbit_id.push(r.orbit_id.clone());
+        out_status.push(r.uncertainty_status.as_str());
         out_body.push(r.body.to_string());
         out_epoch[i] = r.epoch.mjd_tdb().map_err(to_pyerr)?;
         out_b_dot_t[i] = r.b_dot_t_km;
@@ -3363,6 +4185,8 @@ fn _compute_b_planes<'py>(
 
     let dict = PyDict::new(py);
     dict.set_item("method_tag", out_method.into_pyarray(py))?;
+    dict.set_item("orbit_id", out_orbit_id)?;
+    dict.set_item("uncertainty_status", out_status)?;
     dict.set_item("body", out_body)?;
     dict.set_item("epoch_mjd_tdb", out_epoch.into_pyarray(py))?;
     dict.set_item("b_dot_t_km", out_b_dot_t.into_pyarray(py))?;
@@ -3378,12 +4202,36 @@ fn _compute_b_planes<'py>(
     dict.set_item("semi_minor_3sig_km", out_smin.into_pyarray(py))?;
     dict.set_item("ellipse_angle_rad", out_angle.into_pyarray(py))?;
     dict.set_item("ip_linear", out_ip_linear.into_pyarray(py))?;
+    dict.set_item("plane_refusal", out_refusal)?;
+    dict.set_item("plane_disc_refusal", out_disc)?;
+    dict.set_item("plane_refusal_message", out_refusal_msg)?;
+    dict.set_item(
+        "warnings",
+        method_warnings_to_pylist(py, &records.warnings)?,
+    )?;
     Ok(dict)
 }
 
 // ══════════════════════════════════════════════════════════
 //  _get_observers
 // ══════════════════════════════════════════════════════════
+
+/// The epoch an observer is requested at, from the wire: scale 0 is the TDB
+/// value in `tdb_mjd`, 1 and 2 are a UTC or UT stamp in `stamp_mjd`.
+fn observer_epoch_from_wire(
+    scale: i32,
+    stamp_mjd: f64,
+    tdb_mjd: f64,
+) -> PyResult<empyrean::ObserverEpoch> {
+    match scale {
+        0 => Ok(empyrean::ObserverEpoch::Tdb(tdb_mjd)),
+        1 => Ok(empyrean::ObserverEpoch::Utc(stamp_mjd)),
+        2 => Ok(empyrean::ObserverEpoch::Ut(stamp_mjd)),
+        other => Err(PyValueError::new_err(format!(
+            "unknown observer stamp scale {other}: expected 0 (none), 1 (UTC) or 2 (UT)"
+        ))),
+    }
+}
 
 /// Observer states for the cross product `obs_codes × epochs` in a
 /// caller-chosen `(frame, origin)` basis.
@@ -3394,26 +4242,30 @@ fn _compute_b_planes<'py>(
 /// each returned state rather than echoed, so a row always reports the
 /// basis that actually produced it.
 #[pyfunction]
-#[pyo3(signature = (obs_codes, epochs_mjd_tdb, frame, origin))]
+#[pyo3(signature = (obs_codes, epochs_mjd_tdb, frame, origin, stamp_scale = None))]
 fn _get_observers<'py>(
     py: Python<'py>,
     obs_codes: Vec<String>,
     epochs_mjd_tdb: PyReadonlyArray1<'py, f64>,
     frame: i32,
     origin: i32,
+    // 0 (no stamp, the values are MJD TDB), 1 (UTC stamps) or 2 (UT stamps),
+    // one scale for the whole request; `None` is 0.
+    stamp_scale: Option<i32>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = get_context()?;
     let epochs_arr = epochs_mjd_tdb.as_array().to_owned();
     let code_refs: Vec<&str> = obs_codes.iter().map(|s| s.as_str()).collect();
-    let epochs_vec: Vec<empyrean::Epoch> = epochs_arr
+    let scale = stamp_scale.unwrap_or(0);
+    let epochs_vec: Vec<empyrean::ObserverEpoch> = epochs_arr
         .iter()
-        .map(|&t| empyrean::Epoch::from_mjd_tdb(t))
-        .collect();
+        .map(|&t| observer_epoch_from_wire(scale, t, t))
+        .collect::<PyResult<_>>()?;
     let target_frame = empyrean::int_to_frame(frame).map_err(to_pyerr)?;
     let target_origin = origin_from_naif(origin)?;
 
     let observers = py.detach(|| {
-        ctx.get_observers(&code_refs, &epochs_vec, target_frame, target_origin)
+        ctx.get_observers_at(&code_refs, &epochs_vec, target_frame, target_origin)
             .map_err(to_pyerr)
     })?;
 
@@ -3429,8 +4281,21 @@ fn _get_observers<'py>(
     let mut out_nights = Array1::<i32>::zeros(total);
     let mut out_frames = Array1::<i32>::zeros(total);
     let mut out_origins = Array1::<i32>::zeros(total);
+    let mut out_stamp_scales = Array1::<i32>::zeros(total);
+    let mut out_stamp_mjds = Array1::<f64>::zeros(total);
 
     for (i, obs) in observers.iter().enumerate() {
+        match obs.stamp {
+            None => {}
+            Some(empyrean::ObservationStamp::Utc(m)) => {
+                out_stamp_scales[i] = 1;
+                out_stamp_mjds[i] = m;
+            }
+            Some(empyrean::ObservationStamp::Ut(m)) => {
+                out_stamp_scales[i] = 2;
+                out_stamp_mjds[i] = m;
+            }
+        }
         out_codes.push(obs.obs_code.clone());
         out_epochs[i] = obs.epoch.mjd_tdb().map_err(to_pyerr)?;
         out_x[i] = obs.position[0];
@@ -3459,6 +4324,11 @@ fn _get_observers<'py>(
     )?;
     dict.set_item("frame", PyArray1::from_owned_array(py, out_frames))?;
     dict.set_item("origin", PyArray1::from_owned_array(py, out_origins))?;
+    dict.set_item(
+        "stamp_scale",
+        PyArray1::from_owned_array(py, out_stamp_scales),
+    )?;
+    dict.set_item("stamp_mjd", PyArray1::from_owned_array(py, out_stamp_mjds))?;
     Ok(dict)
 }
 
@@ -3504,17 +4374,12 @@ fn _get_observers<'py>(
     gm_threshold = 1.0,
     gm_max_depth = 3,
     gm_components_per_split = 3,
-    sigma_n_sigma = 1.0,
-    sigma_samples_per_plane = 8,
     mc_n_samples = 1000,
     mc_seed = None,
-    auto_threshold_first = 0.1,
-    auto_threshold_mixture = 10.0,
-    auto_threshold_ip_skip = 1e-12,
-    auto_gmm_max_depth = 3,
-    auto_gmm_components_per_split = 3,
     ephemeris_config_dict = None,
     builtsystem = None,
+    obs_stamp_scale = None,
+    obs_stamp_mjd = None,
 ))]
 fn _generate_ephemeris<'py>(
     py: Python<'py>,
@@ -3557,26 +4422,16 @@ fn _generate_ephemeris<'py>(
     phot_cov: Option<PyReadonlyArray3<'py, f64>>,
     // The per-orbit packed joints: one optional mapping of the
     // `EmpyreanPackedJoint` fields per orbit (or `None`). The whole prior
-    // covariance — state 6×6, Marsden 3×3, DT / AMRAT variances, and the
-    // state↔parameter border — rides this one joint.
+    // covariance (state 6×6, Marsden 3×3, DT / AMRAT variances, and the
+    // state↔parameter border) rides this one joint.
     covariance: Option<Vec<Option<Bound<'py, PyAny>>>>,
     phot_slope2: Option<PyReadonlyArray1<'py, f64>>,
     gm_threshold: f64,
     gm_max_depth: usize,
     gm_components_per_split: usize,
-    sigma_n_sigma: f64,
-    sigma_samples_per_plane: usize,
     mc_n_samples: usize,
     mc_seed: Option<u64>,
-    // AUTO's five caller-tunable knobs (see `_propagate`). A
-    // default-constructed `Auto()` lowers to these engine defaults; a
-    // parameterized `Auto(...)` threads its thresholds through instead of
-    // collapsing to `auto()` defaults.
-    auto_threshold_first: f64,
-    auto_threshold_mixture: f64,
-    auto_threshold_ip_skip: f64,
-    auto_gmm_max_depth: usize,
-    auto_gmm_components_per_split: usize,
+    // `Auto` takes no settings (see `_propagate`).
     ephemeris_config_dict: Option<&Bound<'py, PyDict>>,
     // Optional reusable pre-built force-model handle (see `_propagate`).
     // The ephemeris pipeline integrates in EclipticJ2000, so an
@@ -3584,6 +4439,12 @@ fn _generate_ephemeris<'py>(
     // the engine-default divisor; a mismatching handle is rejected loudly
     // by the identity guard rather than served under the wrong dynamics.
     builtsystem: Option<Py<PyBuiltSystem>>,
+    // The observation stamp each observer was built from, parallel to
+    // `obs_epochs`: scale 0 = no stamp (a TDB epoch), 1 = UTC, 2 = UT; the
+    // stamp as stated. A stamped observer is rebuilt from the stamp, not from
+    // its TDB instant, so the Earth's rotation reads a UT stamp as UT1.
+    obs_stamp_scale: Option<PyReadonlyArray1<'py, i32>>,
+    obs_stamp_mjd: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // `epsilon` is accepted for ABI compatibility but unused on the
     // ephemeris path in this distribution. `uncertainty_method`, the
@@ -3591,8 +4452,8 @@ fn _generate_ephemeris<'py>(
     // params are all consumed below (built into the method and validated)
     // rather than silently discarded. Every method flows onto the config
     // as requested: the engine honors the canonical sampling methods on
-    // this seam (sampled sky moments, villeneuve 1.25.0, bd
-    // empyrean-848gm.1) and refuses by name what it does not deliver —
+    // this seam (sampled sky moments, villeneuve 1.25.0) and refuses by name
+    // what it does not deliver:
     // non-canonical sigma knobs, sub-floor Monte-Carlo draws, and
     // GaussianMixture (analytic, but without a per-observation sky
     // projection yet: bd empyrean-oihdg). Pinned by
@@ -3634,9 +4495,27 @@ fn _generate_ephemeris<'py>(
     // The observer table's own state columns are deliberately NOT taken
     // here: every observer is recomputed from its (code, epoch) below, so
     // passing them across the boundary would only offer a second, silently
-    // divergent source for the same numbers — which is exactly what the
+    // divergent source for the same numbers, which is exactly what the
     // removed lookup-failure fallback used them for.
     let obs_epochs_arr = obs_epochs.as_array().to_owned();
+    let obs_stamp_scale_arr = obs_stamp_scale.as_ref().map(|a| a.as_array().to_owned());
+    let obs_stamp_mjd_arr = obs_stamp_mjd.as_ref().map(|a| a.as_array().to_owned());
+    for (name, len) in [
+        (
+            "obs_stamp_scale",
+            obs_stamp_scale_arr.as_ref().map(|a| a.len()),
+        ),
+        ("obs_stamp_mjd", obs_stamp_mjd_arr.as_ref().map(|a| a.len())),
+    ] {
+        if let Some(len) = len
+            && len != obs_epochs_arr.len()
+        {
+            return Err(PyValueError::new_err(format!(
+                "{name} has {len} rows but obs_epochs has {}",
+                obs_epochs_arr.len()
+            )));
+        }
+    }
 
     let n = epochs_arr.len();
     joint_in.validate_lengths(n)?;
@@ -3679,7 +4558,7 @@ fn _generate_ephemeris<'py>(
             srp_cr_arr.as_ref(),
             i,
         );
-        // Photometry — when phot_system[i] is one of {0, 1, 2} the
+        // Photometry: when phot_system[i] is one of {0, 1, 2} the
         // ephemeris pipeline produces apparent magnitude from H +
         // slope params. -1 (the absent sentinel) leaves
         // `phot_system = None` and the row's mag = NaN.
@@ -3700,7 +4579,7 @@ fn _generate_ephemeris<'py>(
             // HG1G2 uses G2 in slot 2; HG and HG12 ignore it. The
             // caller-supplied phot_slope2 array carries G2 when set;
             // otherwise default to 0.0 (which is correct for HG/HG12
-            // and a wrong-but-non-crashing fallback for HG1G2 — file
+            // and a wrong-but-non-crashing fallback for HG1G2; file
             // a clear array if HG1G2 fits matter).
             let s2 = phot_slope2_arr.as_ref().map_or(0.0, |a| a[i]);
             Some((
@@ -3713,9 +4592,15 @@ fn _generate_ephemeris<'py>(
         } else {
             None
         };
+        // The caller's id goes to the engine boundary so a warning that names
+        // the orbit, in its record and in the engine's sentence, names it by
+        // the id the caller gave. Rows come back under the positional id, which
+        // the loop below maps to the input arrays.
+        let caller_id = orbit_ids.get(i).filter(|s| !s.is_empty()).cloned();
+        let caller_object_id = object_ids.get(i).filter(|s| !s.is_empty()).cloned();
         orbits.push(assemble_orbit(
-            None,
-            None,
+            caller_id,
+            caller_object_id,
             state,
             a1s_arr[i],
             a2s_arr[i],
@@ -3732,13 +4617,23 @@ fn _generate_ephemeris<'py>(
     let n_obs = obs_epochs_arr.len();
     let mut observers: Vec<empyrean::Observer> = Vec::with_capacity(n_obs);
     for i in 0..n_obs {
+        // An epoch that is not a number is refused by name here, before the
+        // kernels are asked for the observer: they answer "no SPK segment
+        // covers epoch NaN", which names neither the observer nor the cause.
+        // The C layer refuses it in the same words for the other channels.
+        if !obs_epochs_arr[i].is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "observer {i}: epoch is {}: expected a finite MJD TDB",
+                obs_epochs_arr[i]
+            )));
+        }
         // Recompute the observer fully through `ctx.get_observers` so we
         // get the same `observing_night` and any internal rounding the
         // rust validation runner sees.
         //
         // A failure here is surfaced, never substituted. This used to
         // fall back to the caller's own position/velocity columns with
-        // `observing_night = -1` on ANY error — which meant a state
+        // `observing_night = -1` on ANY error, which meant a state
         // outside the loaded BPC's coverage, or an unknown observatory
         // code, produced astrometry computed from a stale table with a
         // clean success and no warning, and silently discarded the
@@ -3746,13 +4641,27 @@ fn _generate_ephemeris<'py>(
         // errors are split by remedy ("retry with different arguments"
         // vs "fetch the kernel"); both were being thrown away here, at
         // the last hop before the user.
-        let (pos, vel, night) = match ctx.get_observers(
+        let at = match (obs_stamp_scale_arr.as_ref(), obs_stamp_mjd_arr.as_ref()) {
+            (Some(sc), Some(mj)) => observer_epoch_from_wire(sc[i], mj[i], obs_epochs_arr[i])?,
+            (None, None) => empyrean::ObserverEpoch::Tdb(obs_epochs_arr[i]),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "obs_stamp_scale and obs_stamp_mjd are given together or not at all",
+                ));
+            }
+        };
+        let (pos, vel, night, stamp) = match ctx.get_observers_at(
             &[obs_codes[i].as_str()],
-            &[empyrean::Epoch::from_mjd_tdb(obs_epochs_arr[i])],
+            &[at],
             empyrean::Frame::ICRF,
             empyrean::Origin::SSB,
         ) {
-            Ok(v) if !v.is_empty() => (v[0].position, v[0].velocity, v[0].observing_night),
+            Ok(v) if !v.is_empty() => (
+                v[0].position,
+                v[0].velocity,
+                v[0].observing_night,
+                v[0].stamp,
+            ),
             Ok(_) => {
                 return Err(PyRuntimeError::new_err(format!(
                     "observer lookup for code {:?} at MJD TDB {} returned no state; the \
@@ -3776,6 +4685,7 @@ fn _generate_ephemeris<'py>(
             observing_night: night,
             frame: empyrean::Frame::ICRF,
             origin: empyrean::Origin::SSB,
+            stamp,
         });
     }
 
@@ -3805,28 +4715,21 @@ fn _generate_ephemeris<'py>(
     // authoritative over the (lossy) wire dict, exactly as `_propagate`
     // does. generate_ephemeris previously discarded the flat
     // `uncertainty_method` entirely and let the wire dict decide, silently
-    // downgrading SIGMA_POINT / MONTE_CARLO to FirstOrder — a hidden
+    // downgrading SIGMA_POINT / MONTE_CARLO to FirstOrder, a hidden
     // fallback. Build the method explicitly instead.
     let uncertainty = build_uncertainty_method(
         uncertainty_method,
-        sigma_n_sigma,
-        sigma_samples_per_plane,
         mc_n_samples,
         mc_seed,
         gm_threshold,
         gm_max_depth,
         gm_components_per_split,
-        auto_threshold_first,
-        auto_threshold_mixture,
-        auto_threshold_ip_skip,
-        auto_gmm_max_depth,
-        auto_gmm_components_per_split,
     )?;
     // The sampling methods are the engine's to honor or refuse: canonical
     // SigmaPoint and MonteCarlo (>= 8 draws) fly the member set through
     // the generation pipeline and deliver the ensemble's sky moments; a
     // non-canonical knob or a sub-floor draw count comes back as the
-    // engine's typed refusal naming the method and the seam — the same
+    // engine's typed refusal naming the method and the seam, the same
     // route GaussianMixture takes. No pre-flight here: this layer must
     // not be stricter than the C ABI and the Rust wrapper beneath it.
     eph_config.propagation.uncertainty_method = uncertainty;
@@ -3868,7 +4771,7 @@ fn _generate_ephemeris<'py>(
     let mut out_sky_rate = Array1::<f64>::zeros(m);
     let mut out_obs_codes_v: Vec<String> = Vec::with_capacity(m);
     // Sky-plane covariance + aberrated state/covariance:
-    // NaN-filled rows where absent, with explicit per-row presence flags —
+    // NaN-filled rows where absent, with explicit per-row presence flags,
     // same contract as `_propagate`'s covariances/has_covariance pair.
     let mut out_covariance = Array3::<f64>::from_elem((m, 6, 6), f64::NAN);
     let mut out_has_cov: Vec<bool> = Vec::with_capacity(m);
@@ -3877,12 +4780,12 @@ fn _generate_ephemeris<'py>(
     let mut out_has_aberrated_cov: Vec<bool> = Vec::with_capacity(m);
     // The row's sky-covariance kind tag (the `EMPYREAN_COVARIANCE_KIND_*` wire
     // code, LINEAR=0 when absent) and the self-describing packed joint beside
-    // the bare 6×6 — the same covariance home the propagation rows carry.
+    // the bare 6×6, the same covariance home the propagation rows carry.
     let mut out_cov_kind = Array1::<u8>::zeros(m);
     let mut out_joint_rows: Vec<Option<empyrean::PackedJoint>> = Vec::with_capacity(m);
     // The engine's pre-retention mixture tallies per ephemeris row, by the
     // validation schema's column names (1:1 with the propagation states table).
-    // Absent rows keep the `-1` / NaN sentinels — never a fabricated 0.
+    // Absent rows keep the `-1` / NaN sentinels, never a fabricated 0.
     let mut mix_n_components_total = Array1::<i64>::from_elem(m, -1);
     let mut mix_weight_delivered = Array1::<f64>::from_elem(m, f64::NAN);
     let mut mix_n_failed = Array1::<i64>::from_elem(m, -1);
@@ -3890,20 +4793,11 @@ fn _generate_ephemeris<'py>(
     let mut mix_n_curvature_refused = Array1::<i64>::from_elem(m, -1);
     let mut mix_n_sky_linearization_refused = Array1::<i64>::from_elem(m, -1);
 
-    // Same mechanism as in `_propagate`'s events output: the C ABI
-    // fabricates per-entry `orbit_id` as `"orbit_{i}"` because
-    // `EmpyreanOrbit` carries no orbit_id field. Recover the user's
-    // orbit_id and object_id by parsing the index and looking it up
-    // in the input arrays. (TODO: drop this once the
-    // C struct carries orbit_id / object_id directly.)
+    // The C ABI hands back each entry under the caller's own orbit id and
+    // object id (the input row it belongs to), so they are read as given.
     for (i, e) in entries.iter().enumerate() {
-        let user_idx = parse_fabricated_orbit_index(&e.orbit_id);
-        let orbit_id = user_idx
-            .and_then(|j| orbit_ids.get(j).cloned())
-            .unwrap_or_else(|| e.orbit_id.clone());
-        let object_id = user_idx
-            .and_then(|j| object_ids.get(j).cloned())
-            .unwrap_or_default();
+        let orbit_id = e.orbit_id.clone();
+        let object_id = e.object_id.clone().unwrap_or_default();
         out_orbit_ids.push(orbit_id);
         out_object_ids.push(object_id);
         out_epochs_arr[i] = e.epoch.mjd_tdb().map_err(to_pyerr)?;
@@ -4013,12 +4907,12 @@ fn _generate_ephemeris<'py>(
     dict.set_item("has_aberrated_covariance", out_has_aberrated_cov)?;
     // The sky covariance's kind tag per row, and the one packed joint per row
     // (a flat `EmpyreanPackedJoint`-shaped mapping, or `None` for a row that
-    // carried no covariance) — the same joint accessors the propagation
+    // carried no covariance), the same joint accessors the propagation
     // result exposes, so a consumer reads the sky covariance's provenance the
     // same way it reads a propagated state's.
     dict.set_item("cov_kind", PyArray1::from_owned_array(py, out_cov_kind))?;
     // The six mixture tallies, by the validation schema's column names. `-1`
-    // counts / NaN weight mean "absent" — read absence by name, never as 0.
+    // counts / NaN weight mean "absent"; read absence by name, never as 0.
     dict.set_item(
         "mix_n_components_total",
         PyArray1::from_owned_array(py, mix_n_components_total),
@@ -4049,19 +4943,19 @@ fn _generate_ephemeris<'py>(
     }
     dict.set_item("joint", joint_list)?;
 
-    // ── Observation sensitivities — one row per
+    // ── Observation sensitivities: one row per
     // (orbit, observer, epoch). jacobian/hessian are row-major-flattened
     // (6×n_params / 6×n_params²); hessian is None unless a second-order
     // method ran. Empty on the f64-only path. The six observable rows
-    // pass through in engine order — range, RA, Dec, and their rates
+    // pass through in engine order: range, RA, Dec, and their rates
     // (empyrean::SENSITIVITY_ROW_*, mirrored on the Python side as
-    // empyrean.SENSITIVITY_ROW_*) — no reorder here. ──
+    // empyrean.SENSITIVITY_ROW_*); no reorder here. ──
     let ns = eph_result.sensitivity.len();
     let mut s_orbit_id: Vec<String> = Vec::with_capacity(ns);
     let mut s_object_id: Vec<Option<String>> = Vec::with_capacity(ns);
     let mut s_obs_code: Vec<String> = Vec::with_capacity(ns);
     let mut s_epoch: Vec<f64> = Vec::with_capacity(ns);
-    // u32 (not u8) — PyO3 maps Vec<u8> to Python `bytes`, not a list of ints.
+    // u32 (not u8); PyO3 maps Vec<u8> to Python `bytes`, not a list of ints.
     let mut s_n_params: Vec<u32> = Vec::with_capacity(ns);
     let mut s_jacobian: Vec<Option<Vec<f64>>> = Vec::with_capacity(ns);
     let mut s_hessian: Vec<Option<Vec<f64>>> = Vec::with_capacity(ns);
@@ -4069,7 +4963,7 @@ fn _generate_ephemeris<'py>(
         // Same fabricated-index recovery the entries loop above performs.
         // Without it the sensitivity table carries the C ABI's synthetic
         // `"orbit_{i}"` while the ephemeris table beside it carries the
-        // caller's real id — and the documented per-chain filter,
+        // caller's real id, and the documented per-chain filter,
         // `sens.select("orbit_id", oid)`, silently returns an EMPTY table
         // for every real orbit id.
         let user_idx = parse_fabricated_orbit_index(&row.orbit_id);
@@ -4098,8 +4992,11 @@ fn _generate_ephemeris<'py>(
     dict.set_item("sensitivity_jacobian", s_jacobian)?;
     dict.set_item("sensitivity_hessian", s_hessian)?;
 
-    // Run-level generation warnings, engine emission order (list[str]).
-    dict.set_item("warnings", eph_result.warnings.clone())?;
+    // Run-level typed generation warnings, engine emission order.
+    dict.set_item(
+        "warnings",
+        warnings::warnings_to_pylist(py, &eph_result.warnings, &orbit_ids)?,
+    )?;
 
     // Per-input-orbit delivery accounting (same channel as `_propagate`).
     // A failed orbit is carried here rather than vanishing from the shorter
@@ -4188,15 +5085,37 @@ fn build_observations<'py>(
     ctx: &empyrean::Context,
     obs_dict: &Bound<'py, PyDict>,
 ) -> PyResult<empyrean::Observations> {
-    // Optical-only entry point (evaluate / refine). The legacy ``ades``
-    // key path carries radar internally; the flat-dict path is
-    // optical-only and builds the radar array null/empty.
+    // The ``ades`` key carries optical and radar rows through `read_ades`; the
+    // flat-dict path builds the optical rows, and the radar rows come in beside
+    // them through `build_observations_with_radar`.
     if let Some(item) = obs_dict.get_item("ades")? {
         let ades: String = item.extract()?;
         return ctx.read_ades(&ades).map_err(to_pyerr);
     }
     let observations = build_observation_vec(obs_dict)?;
     empyrean::Observations::from_array(&observations).map_err(to_pyerr)
+}
+
+/// The optical rows of `obs_dict` and the radar rows of `radar_dict` as one
+/// observation set, as `_determine` builds it. The legacy `ades` key carries
+/// both families through `read_ades`, and a radar dict beside it is refused by
+/// name rather than ignored.
+fn build_observations_with_radar(
+    ctx: &empyrean::Context,
+    obs_dict: &Bound<'_, PyDict>,
+    radar_dict: Option<&Bound<'_, PyDict>>,
+) -> PyResult<empyrean::Observations> {
+    if obs_dict.get_item("ades")?.is_some() {
+        if radar_dict.is_some() {
+            return Err(PyRuntimeError::new_err(
+                "radar rows were given beside an ADES document, which carries its own: pass one or the other",
+            ));
+        }
+        return build_observations(ctx, obs_dict);
+    }
+    let optical = build_observation_vec(obs_dict)?;
+    let radar = build_radar_observations(radar_dict)?;
+    empyrean::Observations::from_arrays(&optical, &radar).map_err(to_pyerr)
 }
 
 /// Build a `Vec<Observation>` from the flat-column optical dict shape.
@@ -4265,11 +5184,22 @@ fn build_observation_vec(obs_dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean:
     let progs = opt_strs(obs_dict, "prog", n)?;
     let notes_v = opt_strs(obs_dict, "notes", n)?;
     let remarks_v = opt_strs(obs_dict, "remarks", n)?;
+    let trk_mpc_v = opt_strs(obs_dict, "trk_mpc", n)?;
+    let reference_v = opt_strs(obs_dict, "reference", n)?;
+    let disc_v = opt_strs(obs_dict, "disc", n)?;
+    let sub_frm_v = opt_strs(obs_dict, "sub_frm", n)?;
+    let sub_fmt_v = opt_strs(obs_dict, "sub_fmt", n)?;
+    let deprecated_v = opt_strs(obs_dict, "deprecated", n)?;
+    let prec_ra_v = opt_floats(obs_dict, "prec_ra", n)?;
+    let prec_dec_v = opt_floats(obs_dict, "prec_dec", n)?;
+    let unc_time_v = opt_floats(obs_dict, "unc_time", n)?;
     let ctr_v = opt_floats(obs_dict, "ctr", n)?;
     let pos1_v = opt_floats(obs_dict, "pos1", n)?;
     let pos2_v = opt_floats(obs_dict, "pos2", n)?;
     let pos3_v = opt_floats(obs_dict, "pos3", n)?;
     let rms_corr_v = opt_floats(obs_dict, "rms_corr", n)?;
+    let rms_time_v = opt_floats(obs_dict, "rms_time", n)?;
+    let prec_time_v = opt_floats(obs_dict, "prec_time", n)?;
     let mag_v = opt_floats(obs_dict, "mag", n)?;
     let rms_mag_v = opt_floats(obs_dict, "rms_mag", n)?;
     let phot_ap_v = opt_floats(obs_dict, "phot_ap", n)?;
@@ -4330,6 +5260,8 @@ fn build_observation_vec(obs_dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean:
             rms_ra_arcsec: rms_ra[i],
             rms_dec_arcsec: rms_dec[i],
             rms_corr: nan_to_opt(rms_corr_v[i]),
+            rms_time_s: nan_to_opt(rms_time_v[i]),
+            prec_time_microday: nan_to_opt(prec_time_v[i]),
             ast_cat: s_to_opt(ast_cats[i].clone()),
             mag: nan_to_opt(mag_v[i]),
             rms_mag: nan_to_opt(rms_mag_v[i]),
@@ -4347,24 +5279,33 @@ fn build_observation_vec(obs_dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean:
             },
             notes: s_to_opt(notes_v[i].clone()),
             remarks: s_to_opt(remarks_v[i].clone()),
+            trk_mpc: s_to_opt(trk_mpc_v[i].clone()),
+            prec_ra: nan_to_opt(prec_ra_v[i]),
+            prec_dec: nan_to_opt(prec_dec_v[i]),
+            unc_time: nan_to_opt(unc_time_v[i]),
+            reference: s_to_opt(reference_v[i].clone()),
+            disc: s_to_opt(disc_v[i].clone()),
+            sub_frm: s_to_opt(sub_frm_v[i].clone()),
+            sub_fmt: s_to_opt(sub_fmt_v[i].clone()),
+            deprecated: s_to_opt(deprecated_v[i].clone()),
         });
     }
     Ok(observations)
 }
 
-/// Build a `Vec<RadarObservation>` from a Python radar dict — the radar
+/// Build a `Vec<RadarObservation>` from a Python radar dict, the radar
 /// analogue of [`build_observations`].
 ///
 /// The dict is the flat-column shape produced by `_radar_to_dict` on the
 /// Python side: string column lists (`perm_id`/`prov_id`/`trk_sub`/`trx`/
 /// `rcv`/`obs_time`/`observable`/`remarks`) plus float arrays (`delay`/
 /// `rms_delay`/`doppler`/`rms_doppler`/`frq`/`log_snr`) and an i8 `com`
-/// array. All values are ADES-native — delay in **s**, rmsDelay in **µs**,
-/// doppler/rmsDoppler in **Hz**, frq in **MHz** — and no conversion is
+/// array. All values are ADES-native (delay in **s**, rmsDelay in **µs**,
+/// doppler/rmsDoppler in **Hz**, frq in **MHz**), and no conversion is
 /// applied here.
 ///
-/// The `observable` discriminator (`"delay"` / `"doppler"`) — *not* a NaN
-/// probe — selects the [`RadarMeasurement`] variant, so a genuine 0.0-Hz
+/// The `observable` discriminator (`"delay"` / `"doppler"`), *not* a NaN
+/// probe, selects the [`RadarMeasurement`] variant, so a genuine 0.0-Hz
 /// Doppler is never confused with an absent one. An absent or empty radar
 /// dict (`None`, or no `obs_time`) yields an empty `Vec`.
 fn build_radar_observations(
@@ -4451,7 +5392,7 @@ fn build_radar_observations(
     let mut radar = Vec::with_capacity(n);
     for i in 0..n {
         // The `observable` discriminator chooses the variant; it must be
-        // one of the two known kinds — there is no silent default.
+        // one of the two known kinds; there is no silent default.
         let measurement = match observables[i].as_str() {
             "delay" => empyrean::RadarMeasurement::Delay {
                 delay_seconds: delay_v[i],
@@ -4541,7 +5482,7 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
     }
 
     // The seed orbit's joint, if it carries one. Only row 0 is read
-    // here — this entry point takes a single orbit — but the lists are
+    // here (this entry point takes a single orbit), but the lists are
     // length-checked against the whole dict so a malformed table is
     // refused rather than partly consumed.
     let joint_in = joint_rows_from_dict(orbit_dict)?;
@@ -4590,7 +5531,7 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
     // case); the fit PRIORS (a declared non-grav covariance or DT
     // value/variance) are read on their own explicit presence so a Marsden /
     // DT solve can be seeded from A1=A2=A3=0. The C ABI then decides non-grav
-    // presence via `has_non_grav_covariance` / DT — never value-inferred away.
+    // presence via `has_non_grav_covariance` / DT, never value-inferred away.
     let mut a1 = 0.0;
     let mut a2 = 0.0;
     let mut a3 = 0.0;
@@ -4618,7 +5559,7 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
             non_grav_dt = Some(dt[0]);
         }
     }
-    // SRP force slot (optional, independent of the Marsden non-grav above — a
+    // SRP force slot (optional, independent of the Marsden non-grav above; a
     // State+AMRAT fit has no A1/A2/A3). `has_srp` is the explicit switch; the
     // amrat/cr are read only when it is 1. The AMRAT prior rides the joint.
     let mut srp = None;
@@ -4632,7 +5573,7 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
     }
     // Photometry (optional): the (phase function, H, slope1, slope2) quad
     // plus its optional 3×3, decoded through the same shared `phot_at` /
-    // `covariance_3x3_at` helpers the batch orbits-table reader uses — so
+    // `covariance_3x3_at` helpers the batch orbits-table reader uses, so
     // this seam and that one cannot drift. Only row 0 is read (this entry
     // point takes a single orbit). A `None` tag or a non-finite H is "no
     // photometry"; an unrecognized tag is a typed error, never a silent
@@ -4663,9 +5604,19 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
         arr1("phot_slope2")?.map_or(0.0, |v| v[0]),
         covariance_3x3_at(has_phot_cov_owned.as_ref(), phot_cov_owned.as_ref(), 0),
     )?;
+    // The object the orbit belongs to, when the table names one: a radar row of
+    // another object is refused against it.
+    let object_id: Option<String> = match orbit_dict.get_item("object_ids")? {
+        Some(v) => v
+            .extract::<Vec<String>>()
+            .ok()
+            .and_then(|ids| ids.into_iter().next())
+            .filter(|s| !s.is_empty()),
+        None => None,
+    };
     Ok(assemble_orbit(
         None,
-        None,
+        object_id,
         state,
         a1,
         a2,
@@ -4682,13 +5633,12 @@ fn build_orbit_from_dict<'py>(orbit_dict: &Bound<'py, PyDict>) -> PyResult<empyr
 /// Map a [`empyrean::RejectionReason`] to a stable wire string for the
 /// Python side. Matches the variant naming exactly so Python consumers
 /// can pattern-match without going through the integer encoding.
-fn rejection_reason_str(r: empyrean::RejectionReason) -> &'static str {
+fn rejection_reason_str(r: empyrean::RejectionReason) -> String {
     use empyrean::RejectionReason as R;
-    match r {
+    let name = match r {
         R::Accepted => "accepted",
         R::ChiSquared => "chi_squared",
         R::SigmaClip => "sigma_clip",
-        R::CooksDistance => "cooks_distance",
         R::Adaptive => "adaptive",
         R::UnsupportedObservatory => "unsupported_observatory",
         R::CMC2003 => "cmc2003",
@@ -4698,8 +5648,15 @@ fn rejection_reason_str(r: empyrean::RejectionReason) -> &'static str {
         R::OutsideArc => "outside_arc",
         R::NonFiniteChi2 => "non_finite_chi2",
         R::MissingJacobian => "missing_jacobian",
+        R::DeprecatedObservation => "deprecated_observation",
+        R::SpacecraftKernelMissing => "spacecraft_kernel_missing",
+        R::ObserverConstructionFailed => "observer_construction_failed",
+        R::NeverAbsorbed => "never_absorbed",
+        R::PerObservationSiteRequired => "per_observation_site_required",
         R::NotEvaluated => "not_evaluated",
-    }
+        R::Unknown(code) => return format!("unknown_{code}"),
+    };
+    name.to_string()
 }
 
 fn add_residuals_to_dict(
@@ -4729,7 +5686,7 @@ fn add_residuals_to_dict(
     let mut residual_cov_decs = Vec::with_capacity(n);
     let mut residual_cov_corrs = Vec::with_capacity(n);
     // Rejection
-    let mut rejection_reasons: Vec<&'static str> = Vec::with_capacity(n);
+    let mut rejection_reasons: Vec<String> = Vec::with_capacity(n);
     let mut rejection_criterions = Vec::with_capacity(n);
     let mut rejection_thresholds = Vec::with_capacity(n);
     let mut rejection_effective_thresholds = Vec::with_capacity(n);
@@ -4748,6 +5705,29 @@ fn add_residuals_to_dict(
     let mut along_cross_covariances = Vec::with_capacity(n);
     // Radar residual block (None on optical rows)
     let mut radar_kinds: Vec<Option<&'static str>> = Vec::with_capacity(n);
+    // The reading behind a row's observation type (None unless a VFCC2017
+    // rule weighted the row and the row did not state one of the paper's
+    // types itself).
+    let mut type_readings: Vec<Option<&'static str>> = Vec::with_capacity(n);
+    // Radar redundancy numbers and the reason an optical row was not debiased.
+    let mut radar_mdbs: Vec<f64> = Vec::with_capacity(n);
+    let mut radar_set_stats: Vec<f64> = Vec::with_capacity(n);
+    let mut rms_times: Vec<f64> = Vec::with_capacity(n);
+    let mut stamp_resolutions: Vec<f64> = Vec::with_capacity(n);
+    let mut sigma_ra_pre_timings: Vec<f64> = Vec::with_capacity(n);
+    let mut sigma_dec_pre_timings: Vec<f64> = Vec::with_capacity(n);
+    let mut sigma_radar_pre_timings: Vec<f64> = Vec::with_capacity(n);
+    let mut not_debiaseds: Vec<Option<&'static str>> = Vec::with_capacity(n);
+    // The weight each row was fitted with.
+    let mut noise_models: Vec<&'static str> = Vec::with_capacity(n);
+    let mut noise_model_nus = Vec::with_capacity(n);
+    let mut robust_weights = Vec::with_capacity(n);
+    let mut sigma_ra_useds = Vec::with_capacity(n);
+    let mut sigma_dec_useds = Vec::with_capacity(n);
+    let mut sigma_eff_ras = Vec::with_capacity(n);
+    let mut sigma_eff_decs = Vec::with_capacity(n);
+    let mut sigma_sources: Vec<&'static str> = Vec::with_capacity(n);
+    let mut sigma_scales = Vec::with_capacity(n);
     let mut radar_residuals = Vec::with_capacity(n);
     let mut radar_chi2s = Vec::with_capacity(n);
     let mut radar_dofs: Vec<Option<u32>> = Vec::with_capacity(n);
@@ -4784,6 +5764,24 @@ fn add_residuals_to_dict(
         track_position_angles.push(r.track_position_angle_deg);
         influence_information_losses.push(r.influence_information_loss);
         along_cross_covariances.push(r.along_cross_covariance_arcsec2);
+        type_readings.push(r.type_reading.map(|t| t.name()));
+        radar_mdbs.push(r.radar_minimal_detectable_bias.unwrap_or(f64::NAN));
+        radar_set_stats.push(r.radar_set_statistic.unwrap_or(f64::NAN));
+        rms_times.push(r.rms_time_s.unwrap_or(f64::NAN));
+        stamp_resolutions.push(r.stamp_resolution_s.unwrap_or(f64::NAN));
+        sigma_ra_pre_timings.push(r.sigma_ra_pre_timing_arcsec);
+        sigma_dec_pre_timings.push(r.sigma_dec_pre_timing_arcsec);
+        sigma_radar_pre_timings.push(r.sigma_radar_pre_timing.unwrap_or(f64::NAN));
+        not_debiaseds.push(r.not_debiased.map(|t| t.name()));
+        noise_models.push(r.noise_model.name());
+        noise_model_nus.push(r.noise_model.nu());
+        robust_weights.push(r.robust_weight);
+        sigma_ra_useds.push(r.sigma_ra_used_arcsec);
+        sigma_dec_useds.push(r.sigma_dec_used_arcsec);
+        sigma_eff_ras.push(r.sigma_eff_ra_arcsec);
+        sigma_eff_decs.push(r.sigma_eff_dec_arcsec);
+        sigma_sources.push(r.sigma_source.name());
+        sigma_scales.push(r.sigma_scale_applied);
         radar_kinds.push(r.radar.as_ref().map(|x| match x.kind {
             empyrean::RadarResidualKind::Delay => "delay",
             empyrean::RadarResidualKind::Doppler => "doppler",
@@ -4866,6 +5864,42 @@ fn add_residuals_to_dict(
         PyArray1::from_vec(py, along_cross_covariances),
     )?;
     dict.set_item("radar_kinds", radar_kinds)?;
+    dict.set_item("type_readings", type_readings)?;
+    dict.set_item(
+        "radar_minimal_detectable_biases",
+        PyArray1::from_vec(py, radar_mdbs),
+    )?;
+    dict.set_item(
+        "radar_set_statistics",
+        PyArray1::from_vec(py, radar_set_stats),
+    )?;
+    dict.set_item("rms_time_s", PyArray1::from_vec(py, rms_times))?;
+    dict.set_item(
+        "stamp_resolution_s",
+        PyArray1::from_vec(py, stamp_resolutions),
+    )?;
+    dict.set_item(
+        "sigma_ra_pre_timing",
+        PyArray1::from_vec(py, sigma_ra_pre_timings),
+    )?;
+    dict.set_item(
+        "sigma_dec_pre_timing",
+        PyArray1::from_vec(py, sigma_dec_pre_timings),
+    )?;
+    dict.set_item(
+        "sigma_radar_pre_timing",
+        PyArray1::from_vec(py, sigma_radar_pre_timings),
+    )?;
+    dict.set_item("not_debiased", not_debiaseds)?;
+    dict.set_item("noise_models", noise_models)?;
+    dict.set_item("noise_model_nus", PyArray1::from_vec(py, noise_model_nus))?;
+    dict.set_item("robust_weights", PyArray1::from_vec(py, robust_weights))?;
+    dict.set_item("sigma_ra_used", PyArray1::from_vec(py, sigma_ra_useds))?;
+    dict.set_item("sigma_dec_used", PyArray1::from_vec(py, sigma_dec_useds))?;
+    dict.set_item("sigma_eff_ra", PyArray1::from_vec(py, sigma_eff_ras))?;
+    dict.set_item("sigma_eff_dec", PyArray1::from_vec(py, sigma_eff_decs))?;
+    dict.set_item("sigma_sources", sigma_sources)?;
+    dict.set_item("sigma_scales", PyArray1::from_vec(py, sigma_scales))?;
     dict.set_item("radar_residuals", PyArray1::from_vec(py, radar_residuals))?;
     dict.set_item("radar_chi2s", PyArray1::from_vec(py, radar_chi2s))?;
     dict.set_item("radar_dofs", radar_dofs)?;
@@ -4875,6 +5909,21 @@ fn add_residuals_to_dict(
     )?;
     dict.set_item("radar_variances", PyArray1::from_vec(py, radar_variances))?;
     Ok(())
+}
+
+/// The not-debiased counts as a list of `{reason, n_obs}` dicts.
+fn not_debiased_counts_to_pylist<'py>(
+    py: Python<'py>,
+    counts: &[empyrean::NotDebiasedCount],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for c in counts {
+        let d = PyDict::new(py);
+        d.set_item("reason", c.reason.name())?;
+        d.set_item("n_obs", c.n_obs)?;
+        list.append(d)?;
+    }
+    Ok(list)
 }
 
 fn add_summary_to_dict(
@@ -4911,6 +5960,37 @@ fn add_summary_to_dict(
     dict.set_item(
         format!("{prefix}rms_cross_track"),
         summary.rms_cross_track_arcsec,
+    )?;
+    dict.set_item(format!("{prefix}optical_chi2"), summary.optical_chi2)?;
+    dict.set_item(format!("{prefix}optical_dof"), summary.optical_dof)?;
+    dict.set_item(
+        format!("{prefix}optical_effective_dof"),
+        summary.optical_effective_dof,
+    )?;
+    dict.set_item(
+        format!("{prefix}optical_reduced_chi2"),
+        summary.optical_reduced_chi2,
+    )?;
+    dict.set_item(
+        format!("{prefix}optical_noise_dof"),
+        summary.optical_noise_dof,
+    )?;
+    dict.set_item(
+        format!("{prefix}optical_noise_reduced_chi2"),
+        summary.optical_noise_reduced_chi2,
+    )?;
+    dict.set_item(format!("{prefix}radar_chi2"), summary.radar_chi2)?;
+    dict.set_item(
+        format!("{prefix}num_radar_selected"),
+        summary.num_radar_selected,
+    )?;
+    dict.set_item(
+        format!("{prefix}num_radar_rejected"),
+        summary.num_radar_rejected,
+    )?;
+    dict.set_item(
+        format!("{prefix}radar_effective_dof"),
+        summary.radar_effective_dof,
     )?;
     Ok(())
 }
@@ -5011,6 +6091,19 @@ fn add_acceptability_to_dict(
     if let Some(v) = acc.radar_fit_ok {
         dict.set_item(format!("{prefix}radar_fit_ok"), v)?;
     }
+    dict.set_item(
+        format!("{prefix}residuals_acceptable"),
+        acc.residuals_acceptable,
+    )?;
+    dict.set_item(format!("{prefix}kept_coverage_ok"), acc.kept_coverage_ok)?;
+    dict.set_item(
+        format!("{prefix}kept_coverage_value"),
+        acc.kept_coverage_value,
+    )?;
+    dict.set_item(
+        format!("{prefix}kept_coverage_threshold"),
+        acc.kept_coverage_threshold,
+    )?;
     Ok(())
 }
 
@@ -5080,6 +6173,17 @@ fn _read_ades<'py>(py: Python<'py>, path_or_content: &str) -> PyResult<Bound<'py
     let mut rms_ra_arr = Vec::with_capacity(n);
     let mut rms_dec_arr = Vec::with_capacity(n);
     let mut rms_corr_arr = Vec::with_capacity(n);
+    let mut rms_time_arr = Vec::with_capacity(n);
+    let mut prec_time_arr = Vec::with_capacity(n);
+    let mut trk_mpcs: Vec<String> = Vec::with_capacity(n);
+    let mut prec_ra_arr = Vec::with_capacity(n);
+    let mut prec_dec_arr = Vec::with_capacity(n);
+    let mut unc_time_arr = Vec::with_capacity(n);
+    let mut references: Vec<String> = Vec::with_capacity(n);
+    let mut discs: Vec<String> = Vec::with_capacity(n);
+    let mut sub_frms: Vec<String> = Vec::with_capacity(n);
+    let mut sub_fmts: Vec<String> = Vec::with_capacity(n);
+    let mut deprecateds: Vec<String> = Vec::with_capacity(n);
     let mut ast_cats: Vec<String> = Vec::with_capacity(n);
     let mut mag_arr = Vec::with_capacity(n);
     let mut rms_mag_arr = Vec::with_capacity(n);
@@ -5117,6 +6221,8 @@ fn _read_ades<'py>(py: Python<'py>, path_or_content: &str) -> PyResult<Bound<'py
         rms_ra_arr.push(obs.rms_ra_arcsec);
         rms_dec_arr.push(obs.rms_dec_arcsec);
         rms_corr_arr.push(opt_to_nan(obs.rms_corr));
+        rms_time_arr.push(opt_to_nan(obs.rms_time_s));
+        prec_time_arr.push(opt_to_nan(obs.prec_time_microday));
         ast_cats.push(obs.ast_cat.unwrap_or_default());
         mag_arr.push(opt_to_nan(obs.mag));
         rms_mag_arr.push(opt_to_nan(obs.rms_mag));
@@ -5130,6 +6236,15 @@ fn _read_ades<'py>(py: Python<'py>, path_or_content: &str) -> PyResult<Bound<'py
         n_stars_arr.push(obs.n_stars.map(|v| v as i32).unwrap_or(-1));
         notes_v.push(obs.notes.unwrap_or_default());
         remarks_v.push(obs.remarks.unwrap_or_default());
+        trk_mpcs.push(obs.trk_mpc.unwrap_or_default());
+        prec_ra_arr.push(opt_to_nan(obs.prec_ra));
+        prec_dec_arr.push(opt_to_nan(obs.prec_dec));
+        unc_time_arr.push(opt_to_nan(obs.unc_time));
+        references.push(obs.reference.unwrap_or_default());
+        discs.push(obs.disc.unwrap_or_default());
+        sub_frms.push(obs.sub_frm.unwrap_or_default());
+        sub_fmts.push(obs.sub_fmt.unwrap_or_default());
+        deprecateds.push(obs.deprecated.unwrap_or_default());
     }
 
     let dict = PyDict::new(py);
@@ -5153,6 +6268,8 @@ fn _read_ades<'py>(py: Python<'py>, path_or_content: &str) -> PyResult<Bound<'py
     dict.set_item("rms_ra", PyArray1::from_vec(py, rms_ra_arr))?;
     dict.set_item("rms_dec", PyArray1::from_vec(py, rms_dec_arr))?;
     dict.set_item("rms_corr", PyArray1::from_vec(py, rms_corr_arr))?;
+    dict.set_item("rms_time", PyArray1::from_vec(py, rms_time_arr))?;
+    dict.set_item("prec_time", PyArray1::from_vec(py, prec_time_arr))?;
     dict.set_item("ast_cat", ast_cats)?;
     dict.set_item("mag", PyArray1::from_vec(py, mag_arr))?;
     dict.set_item("rms_mag", PyArray1::from_vec(py, rms_mag_arr))?;
@@ -5166,13 +6283,22 @@ fn _read_ades<'py>(py: Python<'py>, path_or_content: &str) -> PyResult<Bound<'py
     dict.set_item("n_stars", PyArray1::from_vec(py, n_stars_arr))?;
     dict.set_item("notes", notes_v)?;
     dict.set_item("remarks", remarks_v)?;
+    dict.set_item("trk_mpc", trk_mpcs)?;
+    dict.set_item("prec_ra", PyArray1::from_vec(py, prec_ra_arr))?;
+    dict.set_item("prec_dec", PyArray1::from_vec(py, prec_dec_arr))?;
+    dict.set_item("unc_time", PyArray1::from_vec(py, unc_time_arr))?;
+    dict.set_item("reference", references)?;
+    dict.set_item("disc", discs)?;
+    dict.set_item("sub_frm", sub_frms)?;
+    dict.set_item("sub_fmt", sub_fmts)?;
+    dict.set_item("deprecated", deprecateds)?;
 
     // ── Radar table (nested under "radar") ───────────────────────────
     // Parallel to the optical columns above: ADES models radar as its
     // own table. The `observable` discriminator ("delay" / "doppler")
     // crosses the boundary explicitly so a 0.0-Hz Doppler is never
     // mistaken for an absent one. Values stay ADES-native (delay s,
-    // rmsDelay µs, doppler/rmsDoppler Hz, frq MHz) — no conversion.
+    // rmsDelay µs, doppler/rmsDoppler Hz, frq MHz); no conversion.
     dict.set_item("radar", radar_table_to_pydict(py, &observations.radar())?)?;
 
     Ok(dict)
@@ -5276,7 +6402,7 @@ fn _determine<'py>(
     radar_dict: Option<&Bound<'py, PyDict>>,
     // Optional reusable pre-built force-model handle, exactly as on
     // `_propagate` / `_generate_ephemeris`. When present the fit runs
-    // through the frozen handle — validated by key and by source-data
+    // through the frozen handle, validated by key and by source-data
     // identity on every call, a mismatch being a loud, distinct error
     // rather than a silent per-solve rebuild. Bit-identical to the
     // handle-less path on a matching key; only *when* the force model is
@@ -5287,13 +6413,7 @@ fn _determine<'py>(
     // The legacy ``ades`` key path carries both optical and radar through
     // `read_ades`; the flat-dict path builds the optical vec here and
     // combines it with the radar vec via `Observations::from_arrays`.
-    let observations = if obs_dict.get_item("ades")?.is_some() {
-        build_observations(ctx, obs_dict)?
-    } else {
-        let optical = build_observation_vec(obs_dict)?;
-        let radar = build_radar_observations(radar_dict)?;
-        empyrean::Observations::from_arrays(&optical, &radar).map_err(to_pyerr)?
-    };
+    let observations = build_observations_with_radar(ctx, obs_dict, radar_dict)?;
 
     let initial_orbits: Option<Vec<empyrean::Orbit>> = if let Some(init_dict) = initial_orbits_dict
     {
@@ -5320,7 +6440,7 @@ fn _determine<'py>(
 
     // Batch-first: one entry per ADES object, delivered or failed. A
     // failed object is an entry with `delivered = False` and an `error`,
-    // never a missing entry — Python assembles the tables from this.
+    // never a missing entry; Python assembles the tables from this.
     let out = PyDict::new(py);
     let objects = PyList::empty(py);
     for entry in batch.iter() {
@@ -5335,6 +6455,24 @@ fn _determine<'py>(
                 d.set_item("delivered", false)?;
                 d.set_item("error", &failure.message)?;
                 d.set_item("error_kind", determine_failure_kind_str(failure.kind))?;
+                match &failure.iod_error {
+                    Some(cause) => d.set_item("iod_error", iod_error_to_pydict(py, cause)?)?,
+                    None => d.set_item("iod_error", py.None())?,
+                }
+                match &failure.od_detail {
+                    Some(detail) => d.set_item("od_detail", od_detail_to_pydict(py, detail)?)?,
+                    None => d.set_item("od_detail", py.None())?,
+                }
+                match &failure.category {
+                    Some(c) => {
+                        let cd = PyDict::new(py);
+                        cd.set_item("name", c.name())?;
+                        cd.set_item("code", c.error_code())?;
+                        cd.set_item("message", c.message())?;
+                        d.set_item("category", cd)?;
+                    }
+                    None => d.set_item("category", py.None())?,
+                }
                 d
             }
         };
@@ -5344,6 +6482,50 @@ fn _determine<'py>(
     out.set_item("objects", objects)?;
     out.set_item("unmatched_orbit_ids", batch.unmatched_orbit_ids().to_vec())?;
     Ok(out)
+}
+
+/// The typed initial-orbit cause as `{"variant": name, "fields": {...}}`;
+/// an absent field is `None`, a count an `int`, a real a `float`.
+fn iod_error_to_pydict<'py>(
+    py: Python<'py>,
+    cause: &empyrean::IodError,
+) -> PyResult<Bound<'py, PyDict>> {
+    let fields = PyDict::new(py);
+    for (name, value) in cause.fields() {
+        match value {
+            empyrean::IodValue::Count(n) => fields.set_item(name, n)?,
+            empyrean::IodValue::Real(x) => fields.set_item(name, x)?,
+            empyrean::IodValue::Text(t) => fields.set_item(name, t)?,
+            empyrean::IodValue::Absent => fields.set_item(name, py.None())?,
+            // `IodValue` is `#[non_exhaustive]`-free today; a value kind added
+            // later must be named here, not dropped.
+        }
+    }
+    let d = PyDict::new(py);
+    d.set_item("variant", cause.variant_name())?;
+    d.set_item("fields", fields)?;
+    Ok(d)
+}
+
+/// The typed fields of a failure beyond its message as
+/// `{"variant": name, "fields": {...}}`, the shape of [`iod_error_to_pydict`].
+fn od_detail_to_pydict<'py>(
+    py: Python<'py>,
+    detail: &empyrean::OdErrorDetail,
+) -> PyResult<Bound<'py, PyDict>> {
+    let fields = PyDict::new(py);
+    for (name, value) in detail.fields() {
+        match value {
+            empyrean::IodValue::Count(n) => fields.set_item(name, n)?,
+            empyrean::IodValue::Real(x) => fields.set_item(name, x)?,
+            empyrean::IodValue::Text(t) => fields.set_item(name, t)?,
+            empyrean::IodValue::Absent => fields.set_item(name, py.None())?,
+        }
+    }
+    let d = PyDict::new(py);
+    d.set_item("variant", detail.variant_name())?;
+    d.set_item("fields", fields)?;
+    Ok(d)
 }
 
 /// Stable snake_case name for a per-object failure cause, so Python can
@@ -5361,6 +6543,9 @@ fn determine_failure_kind_str(kind: empyrean::DetermineFailureKind) -> String {
         K::DuplicateObsIds => "duplicate_obs_ids".to_string(),
         K::RadarOnly => "radar_only".to_string(),
         K::NonGravNotRecovered => "non_grav_not_recovered".to_string(),
+        K::ThreadBudget => "thread_budget".to_string(),
+        K::MissingObjectIdentifier => "missing_object_identifier".to_string(),
+        K::Influence => "influence".to_string(),
         K::Unknown(code) => format!("unknown_{code}"),
     }
 }
@@ -5370,18 +6555,19 @@ fn determine_failure_kind_str(kind: empyrean::DetermineFailureKind) -> String {
 // ══════════════════════════════════════════════════════════
 
 #[pyfunction]
-#[pyo3(signature = (orbit_dict, obs_dict, config_dict, builtsystem = None))]
+#[pyo3(signature = (orbit_dict, obs_dict, config_dict, radar_dict = None, builtsystem = None))]
 fn _evaluate_single<'py>(
     py: Python<'py>,
     orbit_dict: &Bound<'py, PyDict>,
     obs_dict: &Bound<'py, PyDict>,
     config_dict: &Bound<'py, PyDict>,
+    radar_dict: Option<&Bound<'py, PyDict>>,
     // See `_determine`.
     builtsystem: Option<Py<PyBuiltSystem>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = get_context()?;
     let orbit = build_orbit_from_dict(orbit_dict)?;
-    let observations = build_observations(ctx, obs_dict)?;
+    let observations = build_observations_with_radar(ctx, obs_dict, radar_dict)?;
     let od_config = build_od_config_from_dict(config_dict)?;
     let handle_ref: Option<&empyrean::BuiltSystem> = builtsystem.as_ref().map(|b| &b.get().inner);
     let eval_result = py.detach(|| match handle_ref {
@@ -5396,6 +6582,15 @@ fn _evaluate_single<'py>(
     let dict = PyDict::new(py);
     add_residuals_to_dict(&dict, &eval_result.residuals)?;
     add_summary_to_dict(&dict, &eval_result.summary, "summary_")?;
+    let typed = PyList::empty(py);
+    for w in &eval_result.warnings {
+        typed.append(od_warning_to_pydict(py, w)?)?;
+    }
+    dict.set_item("od_warnings", typed)?;
+    dict.set_item(
+        "not_debiased_counts",
+        not_debiased_counts_to_pylist(py, &eval_result.not_debiased)?,
+    )?;
     Ok(dict)
 }
 
@@ -5404,19 +6599,20 @@ fn _evaluate_single<'py>(
 // ══════════════════════════════════════════════════════════
 
 #[pyfunction]
-#[pyo3(signature = (orbit_dict, obs_dict, config_dict, builtsystem = None))]
+#[pyo3(signature = (orbit_dict, obs_dict, config_dict, radar_dict = None, builtsystem = None))]
 fn _refine_single<'py>(
     py: Python<'py>,
     orbit_dict: &Bound<'py, PyDict>,
     obs_dict: &Bound<'py, PyDict>,
     config_dict: &Bound<'py, PyDict>,
+    radar_dict: Option<&Bound<'py, PyDict>>,
     // See `_determine`. This is the measure-and-extend loop's entry
     // point: assemble one handle, refine many times through it.
     builtsystem: Option<Py<PyBuiltSystem>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = get_context()?;
     let orbit = build_orbit_from_dict(orbit_dict)?;
-    let observations = build_observations(ctx, obs_dict)?;
+    let observations = build_observations_with_radar(ctx, obs_dict, radar_dict)?;
     let od_config = build_od_config_from_dict(config_dict)?;
     let handle_ref: Option<&empyrean::BuiltSystem> = builtsystem.as_ref().map(|b| &b.get().inner);
     let od_result = py.detach(|| match handle_ref {
@@ -5434,6 +6630,261 @@ fn _refine_single<'py>(
 // ══════════════════════════════════════════════════════════
 //  PlanningConfig dict ↔ Rust struct
 // ══════════════════════════════════════════════════════════
+
+/// Build a [`empyrean::WeightingConfig`] from a Python-side `weighting` dict.
+/// Shared by the orbit-determination and planning configurations: one reading
+/// of the dict, so a key means the same on both.
+fn weighting_from_dict(w: &Bound<'_, PyDict>) -> PyResult<empyrean::WeightingConfig> {
+    fn get_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+        match d.get_item(key)? {
+            Some(v) => Ok(Some(v.extract()?)),
+            None => Ok(None),
+        }
+    }
+    fn get_f64(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<f64>> {
+        match d.get_item(key)? {
+            Some(v) => Ok(Some(v.extract()?)),
+            None => Ok(None),
+        }
+    }
+    fn get_bool(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<bool>> {
+        match d.get_item(key)? {
+            Some(v) => Ok(Some(v.extract()?)),
+            None => Ok(None),
+        }
+    }
+    let mut wc = empyrean::WeightingConfig::default();
+    if let Some(v) = get_bool(w, "enabled")? {
+        wc.enabled = v;
+    }
+    if let Some(s) = get_str(w, "preset")? {
+        wc.preset = match s.to_ascii_lowercase().as_str() {
+            "none" => empyrean::WeightingPreset::None,
+            "vfcc2017" => empyrean::WeightingPreset::VFCC2017,
+            "empyrean" => empyrean::WeightingPreset::Empyrean,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown weighting preset: {other}"
+                )));
+            }
+        };
+    }
+    if let Some(v) = get_f64(w, "default_sigma_arcsec")? {
+        wc.default_sigma_arcsec = v;
+    }
+    if let Some(sp) = w.get_item("sigma_policy")?
+        && !sp.is_none()
+    {
+        let s: String = sp.extract()?;
+        wc.sigma_policy = Some(match s.to_ascii_lowercase().as_str() {
+            "default_only" => empyrean::SigmaPolicy::DefaultOnly,
+            "floor" => empyrean::SigmaPolicy::Floor,
+            "replace" => empyrean::SigmaPolicy::Replace,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown sigma_policy: {other}"
+                )));
+            }
+        });
+    }
+    if let Some(v) = get_bool(w, "preset_nightly")? {
+        wc.preset_nightly = v;
+    }
+    if let Some(nm) = w.get_item("noise_model")?
+        && !nm.is_none()
+    {
+        wc.noise_model = noise_model_from_wire(&nm, "weighting.noise_model")?;
+    }
+    if let Some(s) = get_str(w, "covariance_information")? {
+        wc.covariance_information = match s.to_ascii_lowercase().as_str() {
+            "observed" => empyrean::CovarianceInformation::Observed,
+            "expected" => empyrean::CovarianceInformation::Expected,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown covariance_information: {other} (expected \"observed\" or \
+                     \"expected\")"
+                )));
+            }
+        };
+    }
+    if let Some(layers_obj) = w.get_item("additional_layers")?
+        && !layers_obj.is_none()
+    {
+        let mut additional: Vec<empyrean::WeightingLayer> = Vec::new();
+        for (idx, item) in layers_obj.try_iter()?.enumerate() {
+            let layer: Bound<'_, PyDict> = item?.extract()?;
+            let kind = get_str(&layer, "kind")?
+                .ok_or_else(|| PyValueError::new_err("weighting layer missing 'kind'"))?;
+            let layer_value = match kind.to_ascii_lowercase().as_str() {
+                "observatory_rule" => {
+                    // Symmetric strictness: max_gap_days and nightly_scope
+                    // belong to nightly_deweighting only.
+                    for key in ["max_gap_days", "nightly_scope", "nightly_scheme"] {
+                        if let Some(v) = layer.get_item(key)?
+                            && !v.is_none()
+                        {
+                            return Err(PyValueError::new_err(format!(
+                                "weighting layer {idx} (observatory_rule): field \
+                                 \"{key}\" is not read by this layer kind; remove it or \
+                                 use a nightly_deweighting layer"
+                            )));
+                        }
+                    }
+                    let obs_code = get_str(&layer, "obs_code")?.ok_or_else(|| {
+                        PyValueError::new_err("observatory_rule layer missing obs_code")
+                    })?;
+                    // A rule may carry no sigma (a scale-only or law-only
+                    // rule): `None` on the wire.
+                    let sigma = match layer.get_item("sigma")? {
+                        Some(v) if !v.is_none() => {
+                            let sigma_vec: Vec<f64> = v.extract()?;
+                            if sigma_vec.len() != 2 {
+                                return Err(PyValueError::new_err(format!(
+                                    "observatory_rule sigma must be 2-element list, got {}",
+                                    sigma_vec.len()
+                                )));
+                            }
+                            // Defense-in-depth for raw-dict callers (the
+                            // dataclass validates too): non-finite or
+                            // non-positive sigmas produce NaN / infinite
+                            // weights downstream.
+                            if !sigma_vec.iter().all(|s| s.is_finite() && *s > 0.0) {
+                                return Err(PyValueError::new_err(format!(
+                                    "weighting layer {idx} (observatory_rule, obs_code \
+                                     {obs_code:?}): sigma must be finite and > 0 arcsec, \
+                                     got {sigma_vec:?}"
+                                )));
+                            }
+                            Some([sigma_vec[0], sigma_vec[1]])
+                        }
+                        _ => None,
+                    };
+                    let sigma_scope = match get_str(&layer, "sigma_scope")? {
+                        None => empyrean::SigmaScope::EveryRow,
+                        Some(name) => match name.to_ascii_lowercase().as_str() {
+                            "every_row" => empyrean::SigmaScope::EveryRow,
+                            "stated_only" => empyrean::SigmaScope::StatedOnly,
+                            other => {
+                                return Err(PyValueError::new_err(format!(
+                                    "weighting layer {idx} (observatory_rule): unknown \
+                                     sigma_scope {other:?} (expected \"every_row\" or \
+                                     \"stated_only\")"
+                                )));
+                            }
+                        },
+                    };
+                    let noise_model = match layer.get_item("noise_model")? {
+                        Some(v) if !v.is_none() => Some(noise_model_from_wire(
+                            &v,
+                            &format!("weighting layer {idx} noise_model"),
+                        )?),
+                        _ => None,
+                    };
+                    let start = match layer.get_item("start_epoch_mjd_tdb")? {
+                        Some(v) if !v.is_none() => Some(v.extract::<f64>()?),
+                        _ => None,
+                    };
+                    let end = match layer.get_item("end_epoch_mjd_tdb")? {
+                        Some(v) if !v.is_none() => Some(v.extract::<f64>()?),
+                        _ => None,
+                    };
+                    let scale = get_f64(&layer, "scale")?.unwrap_or(1.0);
+                    empyrean::WeightingLayer::ObservatoryRule {
+                        obs_code,
+                        sigma,
+                        sigma_scope,
+                        // The wire carries the time range as MJD TDB; wrap
+                        // as TDB `Epoch`s (the wrapper converts at the FFI).
+                        start_epoch: start.map(empyrean::Epoch::from_mjd_tdb),
+                        end_epoch: end.map(empyrean::Epoch::from_mjd_tdb),
+                        scale,
+                        noise_model,
+                    }
+                }
+                "nightly_deweighting" => {
+                    // Strict per-kind validation: NightlyDeweighting
+                    // reads ONLY max_gap_days. ObservatoryRule fields
+                    // on a nightly layer used to be accepted and
+                    // silently ignored; the caller believed they had
+                    // scoped the layer. Reject loudly instead.
+                    if let Some(code) = get_str(&layer, "obs_code")?
+                        && !code.is_empty()
+                    {
+                        return Err(PyValueError::new_err(format!(
+                            "weighting layer {idx} (nightly_deweighting): obs_code {code:?} \
+                             is not supported, nightly de-weighting groups per station \
+                             internally and always applies to every station; use an \
+                             observatory_rule layer for per-station sigmas"
+                        )));
+                    }
+                    for key in [
+                        "sigma",
+                        "sigma_scope",
+                        "noise_model",
+                        "start_epoch_mjd_tdb",
+                        "end_epoch_mjd_tdb",
+                        "scale",
+                    ] {
+                        if let Some(v) = layer.get_item(key)?
+                            && !v.is_none()
+                        {
+                            return Err(PyValueError::new_err(format!(
+                                "weighting layer {idx} (nightly_deweighting): field {key:?} \
+                                 is not read by this layer kind; remove it or use an \
+                                 observatory_rule layer"
+                            )));
+                        }
+                    }
+                    let max_gap_days = get_f64(&layer, "max_gap_days")?.unwrap_or(0.5);
+                    // The engine's own default scope when the key is
+                    // absent; an unknown name is refused, never read as
+                    // the default.
+                    let scope = match get_str(&layer, "nightly_scope")? {
+                        None => empyrean::NightlyScope::EveryRow,
+                        Some(name) => match name.to_ascii_lowercase().as_str() {
+                            "every_row" => empyrean::NightlyScope::EveryRow,
+                            "ccd_rows" => empyrean::NightlyScope::CcdRows,
+                            other => {
+                                return Err(PyValueError::new_err(format!(
+                                    "weighting layer {idx} (nightly_deweighting): unknown \
+                                     nightly_scope {other:?} (expected \"every_row\" or \
+                                     \"ccd_rows\")"
+                                )));
+                            }
+                        },
+                    };
+                    let scheme = match get_str(&layer, "nightly_scheme")? {
+                        None => empyrean::NightlyScheme::VFCC2017,
+                        Some(name) => match name.to_ascii_lowercase().as_str() {
+                            "vfcc2017" => empyrean::NightlyScheme::VFCC2017,
+                            "full_batch" => empyrean::NightlyScheme::FullBatch,
+                            other => {
+                                return Err(PyValueError::new_err(format!(
+                                    "weighting layer {idx} (nightly_deweighting): unknown \
+                                     nightly_scheme {other:?} (expected \"vfcc2017\" or \
+                                     \"full_batch\")"
+                                )));
+                            }
+                        },
+                    };
+                    empyrean::WeightingLayer::NightlyDeweighting {
+                        max_gap_days,
+                        scope,
+                        scheme,
+                    }
+                }
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unknown weighting layer kind: {other}"
+                    )));
+                }
+            };
+            additional.push(layer_value);
+        }
+        wc.additional_layers = additional;
+    }
+    Ok(wc)
+}
 
 /// Build an [`empyrean::PlanningConfig`] from a Python-side dict.
 ///
@@ -5459,6 +6910,9 @@ fn build_planning_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::
     }
     if let Some(v) = d.get_item("epsilon")? {
         cfg.epsilon = v.extract()?;
+    }
+    if let Some(v) = d.get_item("assess_expansion_validity")? {
+        cfg.assess_expansion_validity = v.extract()?;
     }
     if let Some(v) = d.get_item("num_threads")? {
         let n: i32 = v.extract()?;
@@ -5546,6 +7000,9 @@ fn build_planning_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::
     if let Some(m) = uncertainty_method_from_subdict(d)? {
         cfg.uncertainty_method = m;
     }
+    if let Some(v) = d.get_item("weighting")? {
+        cfg.weighting = weighting_from_dict(&v.extract::<Bound<'_, PyDict>>()?)?;
+    }
 
     Ok(cfg)
 }
@@ -5597,6 +7054,10 @@ fn build_planned_observations(
     let epochs = col_f64(d, "epochs", n)?;
     let optical_codes: Vec<String> = req(d, "optical_codes")?.extract()?;
     check_planned_column_len("optical_codes", optical_codes.len(), n)?;
+    let optical_catalogs: Vec<Option<String>> = req(d, "optical_catalogs")?.extract()?;
+    check_planned_column_len("optical_catalogs", optical_catalogs.len(), n)?;
+    let optical_programs: Vec<Option<String>> = req(d, "optical_programs")?.extract()?;
+    check_planned_column_len("optical_programs", optical_programs.len(), n)?;
     let optical_sigma_ra = col_f64(d, "optical_sigma_ra_arcsec", n)?;
     let optical_sigma_dec = col_f64(d, "optical_sigma_dec_arcsec", n)?;
     let tx = col_u8(d, "radar_transmit_stations", n)?;
@@ -5628,11 +7089,15 @@ fn build_planned_observations(
     for i in 0..n {
         let epoch = empyrean::Epoch::from_mjd_tdb(epochs[i]);
         match kinds[i] {
-            0 => planned.push(empyrean::PlannedObservation::optical(
-                optical_codes[i].as_str(),
-                [optical_sigma_ra[i], optical_sigma_dec[i]],
-                epoch,
-            )),
+            0 => planned.push(
+                empyrean::PlannedObservation::optical(
+                    optical_codes[i].as_str(),
+                    [optical_sigma_ra[i], optical_sigma_dec[i]],
+                    epoch,
+                )
+                .with_catalog(optical_catalogs[i].clone())
+                .with_program(optical_programs[i].clone()),
+            ),
             1 => {
                 let mode = match modes[i] {
                     0 => empyrean::RadarMode::Delay,
@@ -5749,6 +7214,259 @@ fn add_covariance_metrics_to_dict(
     Ok(())
 }
 
+/// One destruction-probability statement as `(destruction_probability, destruction_probability_upper, rung code,
+/// conditioned)`: NaN, NaN, -1 and false when none was made. NaN is the wire's
+/// "not stated", read back as null; never a zero probability.
+fn destruction_probability_wire(
+    m: Option<&empyrean::DestructionProbability>,
+) -> (f64, f64, i64, bool) {
+    match m {
+        None => (f64::NAN, f64::NAN, -1, false),
+        Some(m) => (
+            m.destruction_probability,
+            m.destruction_probability_upper,
+            covariance_kind_code(m.rung),
+            m.conditioned,
+        ),
+    }
+}
+
+fn census_dict<'py>(py: Python<'py>, c: &empyrean::SurvivalCensus) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("drawn", c.drawn)?;
+    d.set_item("destroyed", c.destroyed)?;
+    d.set_item("survived", c.survived)?;
+    Ok(d)
+}
+
+fn tdb_mjd(e: &empyrean::Epoch) -> PyResult<f64> {
+    e.mjd_tdb().map_err(to_pyerr)
+}
+
+fn plan_products_list(py: Python<'_>, ps: &[empyrean::PlanProduct]) -> PyResult<Py<PyAny>> {
+    let out = pyo3::types::PyList::empty(py);
+    for p in ps {
+        let d = PyDict::new(py);
+        match p {
+            empyrean::PlanProduct::Candidate(i) => {
+                d.set_item("kind", "candidate")?;
+                d.set_item("candidate_index", *i)?;
+            }
+            empyrean::PlanProduct::ReportPair => d.set_item("kind", "report_pair")?,
+            empyrean::PlanProduct::EncounterBlock => d.set_item("kind", "encounter_block")?,
+        }
+        out.append(d)?;
+    }
+    Ok(out.into_any().unbind())
+}
+
+/// The plan's destruction-probability statements as nested wire values: the survival
+/// statement, the triggers, the conditioning window, the support census, the
+/// branch gains, the detection bound and the planning warnings.
+fn add_plan_destruction_to_dict(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    plan: &empyrean::PlanResult,
+) -> PyResult<()> {
+    match &plan.survival {
+        None => dict.set_item("survival", py.None())?,
+        Some(s) => {
+            let d = PyDict::new(py);
+            d.set_item("destruction_probability", s.destruction_probability)?;
+            d.set_item(
+                "destruction_probability_upper",
+                s.destruction_probability_upper,
+            )?;
+            d.set_item("conditioned", s.conditioned)?;
+            match &s.census {
+                None => d.set_item("census", py.None())?,
+                Some(c) => d.set_item("census", census_dict(py, c)?)?,
+            }
+            let encs = pyo3::types::PyList::empty(py);
+            for e in &s.encounters {
+                let ed = PyDict::new(py);
+                ed.set_item("body", e.body.to_string())?;
+                ed.set_item("epoch_mjd_tdb", tdb_mjd(&e.epoch)?)?;
+                ed.set_item("onset_epoch_mjd_tdb", tdb_mjd(&e.onset_epoch)?)?;
+                ed.set_item("leg", e.leg.name())?;
+                ed.set_item("destruction_probability", e.destruction_probability)?;
+                ed.set_item(
+                    "destruction_probability_upper",
+                    e.destruction_probability_upper,
+                )?;
+                ed.set_item("rung", covariance_kind_code(e.rung))?;
+                encs.append(ed)?;
+            }
+            d.set_item("encounters", encs)?;
+            dict.set_item("survival", d)?;
+        }
+    }
+    let triggers = pyo3::types::PyList::empty(py);
+    for t in &plan.escalation_triggers {
+        let d = PyDict::new(py);
+        d.set_item("kind", t.name())?;
+        match t {
+            empyrean::EscalationTrigger::MeasurementCurvature { kappa_probe } => {
+                d.set_item("kappa_probe", *kappa_probe)?;
+            }
+            empyrean::EscalationTrigger::TransportCurvature { kappa_2, kappa_3 } => {
+                d.set_item("kappa_2", *kappa_2)?;
+                d.set_item("kappa_3", *kappa_3)?;
+            }
+            empyrean::EscalationTrigger::DestructionProbability {
+                epoch,
+                body,
+                destruction_probability,
+                destruction_probability_upper,
+            } => {
+                d.set_item("epoch_mjd_tdb", tdb_mjd(epoch)?)?;
+                d.set_item("body", body.to_string())?;
+                d.set_item("destruction_probability", *destruction_probability)?;
+                d.set_item(
+                    "destruction_probability_upper",
+                    *destruction_probability_upper,
+                )?;
+            }
+            empyrean::EscalationTrigger::SigmaNodeStruck { node, epoch, body } => {
+                d.set_item("node", *node)?;
+                d.set_item("epoch_mjd_tdb", tdb_mjd(epoch)?)?;
+                d.set_item("body", body.to_string())?;
+            }
+            empyrean::EscalationTrigger::EngineCertification(climb) => {
+                // The climb rides the same flat names a row's `Auto` basis
+                // uses, so one reader decodes both.
+                let basis = empyrean::AutoRowBasis {
+                    base: empyrean::AutoBase::InsideWindow,
+                    window: None,
+                    climb: Some(climb.clone()),
+                };
+                fill_auto_basis_dict(py, &d, &basis)?;
+                d.del_item("base")?;
+            }
+        }
+        triggers.append(d)?;
+    }
+    dict.set_item("escalation_triggers", triggers)?;
+    match &plan.conditioned_through {
+        None => dict.set_item("conditioned_through", py.None())?,
+        Some(w) => {
+            let d = PyDict::new(py);
+            d.set_item(
+                "forward_mjd_tdb",
+                w.forward.as_ref().map(tdb_mjd).transpose()?,
+            )?;
+            d.set_item(
+                "backward_mjd_tdb",
+                w.backward.as_ref().map(tdb_mjd).transpose()?,
+            )?;
+            dict.set_item("conditioned_through", d)?;
+        }
+    }
+    match &plan.posterior_support_census {
+        None => dict.set_item("posterior_support_census", py.None())?,
+        Some(c) => dict.set_item("posterior_support_census", census_dict(py, c)?)?,
+    }
+    let gains = pyo3::types::PyList::empty(py);
+    for g in &plan.branch_gains {
+        let d = PyDict::new(py);
+        d.set_item("through", g.through)?;
+        d.set_item("weight", g.weight)?;
+        d.set_item("gain_nats", g.gain_nats)?;
+        gains.append(d)?;
+    }
+    dict.set_item("branch_gains", gains)?;
+    let empyrean::DetectionInformation::NotModelled { bound_nats } = plan.detection_information;
+    dict.set_item("detection_bound_nats", bound_nats)?;
+    dict.set_item(
+        "resolved_report_method",
+        covariance_kind_code(plan.resolved_report_method),
+    )?;
+    let warns = pyo3::types::PyList::empty(py);
+    for w in &plan.planning_warnings {
+        let d = PyDict::new(py);
+        d.set_item("kind", w.name())?;
+        d.set_item("message", w.message())?;
+        match w {
+            empyrean::PlanningWarning::MonteCarloConditionedOnSurvival {
+                stage,
+                candidate_index,
+                epoch,
+                samples_survived,
+                samples_impacted,
+                samples_expected,
+                ..
+            } => {
+                d.set_item("stage", stage.name())?;
+                d.set_item("candidate_index", *candidate_index)?;
+                d.set_item("epoch_mjd_tdb", tdb_mjd(epoch)?)?;
+                d.set_item("samples_survived", *samples_survived)?;
+                d.set_item("samples_impacted", *samples_impacted)?;
+                d.set_item("samples_expected", *samples_expected)?;
+            }
+            empyrean::PlanningWarning::MonteCarloConditionedOnPhysicalHistory {
+                members_conditioned,
+                members_total,
+                egress_epoch,
+                body,
+                ..
+            } => {
+                d.set_item("members_conditioned", *members_conditioned)?;
+                d.set_item("members_total", *members_total)?;
+                d.set_item("egress_epoch_mjd_tdb", tdb_mjd(egress_epoch)?)?;
+                d.set_item("body", body.to_string())?;
+            }
+            empyrean::PlanningWarning::ProductsPastPossibleDestruction {
+                encounter_epoch,
+                onset_epoch,
+                body,
+                destruction_probability,
+                destruction_probability_upper,
+                rung,
+                products,
+                ..
+            } => {
+                d.set_item("encounter_epoch_mjd_tdb", tdb_mjd(encounter_epoch)?)?;
+                d.set_item("onset_epoch_mjd_tdb", tdb_mjd(onset_epoch)?)?;
+                d.set_item("body", body.to_string())?;
+                d.set_item("destruction_probability", *destruction_probability)?;
+                d.set_item(
+                    "destruction_probability_upper",
+                    *destruction_probability_upper,
+                )?;
+                d.set_item("rung", covariance_kind_code(*rung))?;
+                d.set_item("products", plan_products_list(py, products)?)?;
+            }
+            empyrean::PlanningWarning::ProductsDestructionProbabilityNotMeasured {
+                encounter_epoch,
+                body,
+                rung,
+                products,
+                ..
+            } => {
+                d.set_item("encounter_epoch_mjd_tdb", tdb_mjd(encounter_epoch)?)?;
+                d.set_item("body", body.to_string())?;
+                d.set_item("rung", covariance_kind_code(*rung))?;
+                d.set_item("products", plan_products_list(py, products)?)?;
+            }
+            // A kind a newer wrapper adds is a compile break at the first
+            // arm that lacks it, never a row with nothing but a message.
+            _ => {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "the extension does not know the planning warning {}",
+                    w.name()
+                )));
+            }
+        }
+        warns.append(d)?;
+    }
+    dict.set_item("planning_warnings", warns)?;
+    dict.set_item(
+        "warnings",
+        warnings::warnings_to_pylist(py, &plan.warnings, std::slice::from_ref(&plan.orbit_id))?,
+    )?;
+    Ok(())
+}
+
 #[pyfunction]
 #[pyo3(signature = (orbit_dict, planned_dict, config_dict, orbit_id = None))]
 fn _evaluate_plan<'py>(
@@ -5792,8 +7510,63 @@ fn _evaluate_plan<'py>(
     // -1 is the C ABI's optical sentinel for the radar mode tag.
     let mut radar_mode = Array1::<i32>::from_elem(n, -1);
     let mut radar_provenance: Vec<Vec<String>> = Vec::with_capacity(n);
+    let mut destruction_probability = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut destruction_probability_upper = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut destruction_probability_rung: Vec<i64> = Vec::with_capacity(n);
+    let mut destruction_probability_conditioned: Vec<bool> = Vec::with_capacity(n);
+    // Two numbers per candidate, NaN in both where the engine did not measure
+    // them; the Python layer turns a NaN pair into a null row.
+    let mut sky_mean_shift = Array2::<f64>::from_elem((n, 2), f64::NAN);
+    let mut curvature_index = Array2::<f64>::from_elem((n, 2), f64::NAN);
+    // How each optical candidate was weighted (NaN / None on a radar one).
+    let mut w_sigma_ra_stated = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut w_sigma_dec_stated = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut w_sigma_ra_used = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut w_sigma_dec_used = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut w_scale_applied = Array1::<f64>::from_elem(n, f64::NAN);
+    let mut w_source: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut w_catalog: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut w_program: Vec<Option<String>> = Vec::with_capacity(n);
 
     for (i, c) in plan.candidates.iter().enumerate() {
+        match &c.weighting {
+            Some(w) => {
+                w_sigma_ra_stated[i] = w.sigma_ra_stated_arcsec;
+                w_sigma_dec_stated[i] = w.sigma_dec_stated_arcsec;
+                w_sigma_ra_used[i] = w.sigma_ra_used_arcsec;
+                w_sigma_dec_used[i] = w.sigma_dec_used_arcsec;
+                w_scale_applied[i] = w.sigma_scale_applied;
+                w_source.push(Some(w.sigma_source.name().to_string()));
+                w_catalog.push(w.catalog.clone());
+                w_program.push(w.program.clone());
+            }
+            None => {
+                w_source.push(None);
+                w_catalog.push(None);
+                w_program.push(None);
+            }
+        }
+        for (k, v) in c
+            .sky_mean_shift_arcsec
+            .unwrap_or([f64::NAN; 2])
+            .iter()
+            .enumerate()
+        {
+            sky_mean_shift[[i, k]] = *v;
+        }
+        for (k, v) in c
+            .curvature_index
+            .unwrap_or([f64::NAN; 2])
+            .iter()
+            .enumerate()
+        {
+            curvature_index[[i, k]] = *v;
+        }
+        let (lm, lmu, lmr, lmc) = destruction_probability_wire(c.destruction_probability.as_ref());
+        destruction_probability[i] = lm;
+        destruction_probability_upper[i] = lmu;
+        destruction_probability_rung.push(lmr);
+        destruction_probability_conditioned.push(lmc);
         index[i] = c.index as u64;
         obs_code.push(c.obs_code.clone());
         observable[i] = c.observable;
@@ -5851,9 +7624,22 @@ fn _evaluate_plan<'py>(
     }
 
     let dict = PyDict::new(py);
-    dict.set_item("orbit_id", plan.orbit_id)?;
+    dict.set_item("orbit_id", plan.orbit_id.clone())?;
     dict.set_item("active_width", plan.active_width)?;
     dict.set_item("log_det_gain", plan.log_det_gain)?;
+    // The epochs the covariance-bearing fields are reported at and the prior
+    // is stated at (MJD TDB), and the A2 prior and posterior (au/day^2),
+    // `None` for a state-only plan.
+    dict.set_item(
+        "report_epoch_mjd_tdb",
+        plan.report_epoch.mjd_tdb().map_err(to_pyerr)?,
+    )?;
+    dict.set_item(
+        "prior_epoch_mjd_tdb",
+        plan.prior_epoch.mjd_tdb().map_err(to_pyerr)?,
+    )?;
+    dict.set_item("prior_sigma_a2", plan.prior_sigma_a2)?;
+    dict.set_item("posterior_sigma_a2", plan.posterior_sigma_a2)?;
     // The resolved covariance kind the fold ran under, as its
     // `EMPYREAN_COVARIANCE_KIND_*` tag (Python decodes it to CovarianceKind).
     dict.set_item(
@@ -5863,6 +7649,23 @@ fn _evaluate_plan<'py>(
     add_covariance_metrics_to_dict(&dict, &plan.prior, "prior_")?;
     add_covariance_metrics_to_dict(&dict, &plan.posterior, "posterior_")?;
 
+    dict.set_item(
+        "candidate_destruction_probability",
+        destruction_probability.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_destruction_probability_upper",
+        destruction_probability_upper.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_destruction_probability_rung",
+        destruction_probability_rung,
+    )?;
+    dict.set_item(
+        "candidate_destruction_probability_conditioned",
+        destruction_probability_conditioned,
+    )?;
+    add_plan_destruction_to_dict(py, &dict, &plan)?;
     dict.set_item("candidate_index", index.into_pyarray(py))?;
     dict.set_item("candidate_obs_code", obs_code)?;
     dict.set_item("candidate_kind", kind.into_pyarray(py))?;
@@ -5915,6 +7718,37 @@ fn _evaluate_plan<'py>(
     )?;
     dict.set_item("candidate_cumulative_log_det", cum_log_det.into_pyarray(py))?;
     dict.set_item("candidate_active_width", active_width.into_pyarray(py))?;
+    dict.set_item(
+        "candidate_sky_mean_shift_arcsec",
+        sky_mean_shift.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_curvature_index",
+        curvature_index.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_sigma_ra_stated_arcsec",
+        w_sigma_ra_stated.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_sigma_dec_stated_arcsec",
+        w_sigma_dec_stated.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_sigma_ra_used_arcsec",
+        w_sigma_ra_used.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_sigma_dec_used_arcsec",
+        w_sigma_dec_used.into_pyarray(py),
+    )?;
+    dict.set_item(
+        "candidate_sigma_scale_applied",
+        w_scale_applied.into_pyarray(py),
+    )?;
+    dict.set_item("candidate_sigma_source", w_source)?;
+    dict.set_item("candidate_weighting_catalog", w_catalog)?;
+    dict.set_item("candidate_weighting_program", w_program)?;
     dict.set_item("candidate_radar_snr", radar_snr.into_pyarray(py))?;
     dict.set_item("candidate_radar_range_km", radar_range_km.into_pyarray(py))?;
     dict.set_item("candidate_radar_mode", radar_mode.into_pyarray(py))?;
@@ -6010,6 +7844,11 @@ fn _compute_visibility<'py>(
     let mut p_moon_az: Vec<f64> = Vec::new();
     let mut p_moon_illum: Vec<f64> = Vec::new();
     let mut p_lunar_elong: Vec<f64> = Vec::new();
+    let mut p_cov_kind: Vec<i64> = Vec::new();
+    let mut p_destruction_probability: Vec<f64> = Vec::new();
+    let mut p_destruction_probability_upper: Vec<f64> = Vec::new();
+    let mut p_destruction_probability_rung: Vec<i64> = Vec::new();
+    let mut p_destruction_probability_conditioned: Vec<bool> = Vec::new();
 
     // Windows (whole-survey, night_index = -1; night intervals, night_index >= 0).
     let mut w_obs: Vec<String> = Vec::new();
@@ -6103,6 +7942,13 @@ fn _compute_visibility<'py>(
             p_moon_az.push(nan_to_value(p.moon_azimuth_deg));
             p_moon_illum.push(nan_to_value(p.moon_illuminated_fraction));
             p_lunar_elong.push(p.lunar_elongation_deg);
+            p_cov_kind.push(p.covariance_kind.map_or(-1, covariance_kind_code));
+            let (lm, lmu, lmr, lmc) =
+                destruction_probability_wire(p.destruction_probability.as_ref());
+            p_destruction_probability.push(lm);
+            p_destruction_probability_upper.push(lmu);
+            p_destruction_probability_rung.push(lmr);
+            p_destruction_probability_conditioned.push(lmc);
         }
 
         let mut push_window = |obs: &str, night: i64, w: &empyrean::VisibilityWindow| {
@@ -6201,7 +8047,7 @@ fn _compute_visibility<'py>(
     }
 
     let out = PyDict::new(py);
-    // The resolved orbit id the engine keyed the survey under — the scalar
+    // The resolved orbit id the engine keyed the survey under: the scalar
     // every row of this single-orbit result is tagged with on the Python side.
     out.set_item("orbit_id", result.orbit_id.clone())?;
     // points
@@ -6220,6 +8066,20 @@ fn _compute_visibility<'py>(
     out.set_item("point_moon_azimuth_deg", p_moon_az)?;
     out.set_item("point_moon_illuminated_fraction", p_moon_illum)?;
     out.set_item("point_lunar_elongation_deg", p_lunar_elong)?;
+    out.set_item("point_covariance_kind", p_cov_kind)?;
+    out.set_item("point_destruction_probability", p_destruction_probability)?;
+    out.set_item(
+        "point_destruction_probability_upper",
+        p_destruction_probability_upper,
+    )?;
+    out.set_item(
+        "point_destruction_probability_rung",
+        p_destruction_probability_rung,
+    )?;
+    out.set_item(
+        "point_destruction_probability_conditioned",
+        p_destruction_probability_conditioned,
+    )?;
     // windows
     out.set_item("window_obs_code", w_obs)?;
     out.set_item("window_night_index", w_night)?;
@@ -6297,6 +8157,39 @@ fn _compute_visibility<'py>(
 /// Missing keys default to `ODConfig::default()` (which mirrors
 /// scott's upstream defaults exactly). The Python ODConfig dataclass'
 /// `to_dict()` produces the canonical input shape.
+/// Read an observation-error law from its wire dict: `{"tag": "gaussian" |
+/// "student_t" | "night_scale", "nu": float | None}`. An unknown tag, a `nu`
+/// on the Gaussian and a missing `nu` on a heavy-tailed law are refused by
+/// name here; the engine refuses a `nu` of 2 or less at the C boundary.
+fn noise_model_from_wire(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<empyrean::NoiseModel> {
+    let dict: Bound<'_, PyDict> = obj
+        .extract()
+        .map_err(|_| PyValueError::new_err(format!("{what} must be a dict with tag and nu")))?;
+    let tag: String = dict
+        .get_item("tag")?
+        .ok_or_else(|| PyValueError::new_err(format!("{what} is missing its tag")))?
+        .extract()?;
+    let nu: Option<f64> = match dict.get_item("nu")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+    match (tag.to_ascii_lowercase().as_str(), nu) {
+        ("gaussian", None) => Ok(empyrean::NoiseModel::Gaussian),
+        ("gaussian", Some(nu)) => Err(PyValueError::new_err(format!(
+            "{what}: the Gaussian law takes no degrees of freedom, but nu = {nu} was set"
+        ))),
+        ("student_t", Some(nu)) => Ok(empyrean::NoiseModel::StudentT { nu }),
+        ("night_scale", Some(nu)) => Ok(empyrean::NoiseModel::NightScale { nu }),
+        (name @ ("student_t" | "night_scale"), None) => Err(PyValueError::new_err(format!(
+            "{what}: the {name} law needs its degrees of freedom nu (> 2)"
+        ))),
+        (other, _) => Err(PyValueError::new_err(format!(
+            "{what}: unknown error law {other:?} (expected \"gaussian\", \"student_t\" or \
+             \"night_scale\")"
+        ))),
+    }
+}
+
 fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConfig> {
     let mut cfg = empyrean::ODConfig::default();
 
@@ -6360,9 +8253,6 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
     if let Some(v) = get_f64(d, "epsilon")? {
         cfg.epsilon = v;
     }
-    if let Some(v) = get_usize(d, "max_light_time_iterations")? {
-        cfg.max_light_time_iterations = v;
-    }
     if let Some(v) = get_usize(d, "num_threads")? {
         cfg.num_threads = std::num::NonZeroUsize::new(v).map_or(0, |n| n.get());
     }
@@ -6378,147 +8268,7 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
     }
     // ── Weighting (structured) ────────────────────────────────────
     if let Some(w) = get_dict(d, "weighting")? {
-        let mut wc = empyrean::WeightingConfig::default();
-        if let Some(v) = get_bool(&w, "enabled")? {
-            wc.enabled = v;
-        }
-        if let Some(s) = get_str(&w, "preset")? {
-            wc.preset = match s.to_ascii_lowercase().as_str() {
-                "none" => empyrean::WeightingPreset::None,
-                "vfcc2017" => empyrean::WeightingPreset::VFCC2017,
-                "neodys" => empyrean::WeightingPreset::NEODYS,
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "unknown weighting preset: {other}"
-                    )));
-                }
-            };
-        }
-        if let Some(v) = get_f64(&w, "default_sigma_arcsec")? {
-            wc.default_sigma_arcsec = v;
-        }
-        if let Some(sp) = w.get_item("sigma_policy")?
-            && !sp.is_none()
-        {
-            let s: String = sp.extract()?;
-            wc.sigma_policy = Some(match s.to_ascii_lowercase().as_str() {
-                "default_only" => empyrean::SigmaPolicy::DefaultOnly,
-                "floor" => empyrean::SigmaPolicy::Floor,
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "unknown sigma_policy: {other}"
-                    )));
-                }
-            });
-        }
-        if let Some(layers_obj) = w.get_item("additional_layers")?
-            && !layers_obj.is_none()
-        {
-            let mut additional: Vec<empyrean::WeightingLayer> = Vec::new();
-            for (idx, item) in layers_obj.try_iter()?.enumerate() {
-                let layer: Bound<'_, PyDict> = item?.extract()?;
-                let kind = get_str(&layer, "kind")?
-                    .ok_or_else(|| PyValueError::new_err("weighting layer missing 'kind'"))?;
-                let layer_value = match kind.to_ascii_lowercase().as_str() {
-                    "observatory_rule" => {
-                        // Symmetric strictness: max_gap_days belongs to
-                        // nightly_deweighting only.
-                        if let Some(v) = layer.get_item("max_gap_days")?
-                            && !v.is_none()
-                        {
-                            return Err(PyValueError::new_err(format!(
-                                "weighting layer {idx} (observatory_rule): field \
-                                 \"max_gap_days\" is not read by this layer kind; remove it or \
-                                 use a nightly_deweighting layer"
-                            )));
-                        }
-                        let obs_code = get_str(&layer, "obs_code")?.ok_or_else(|| {
-                            PyValueError::new_err("observatory_rule layer missing obs_code")
-                        })?;
-                        let sigma_obj = layer.get_item("sigma")?.ok_or_else(|| {
-                            PyValueError::new_err("observatory_rule layer missing sigma")
-                        })?;
-                        let sigma_vec: Vec<f64> = sigma_obj.extract()?;
-                        if sigma_vec.len() != 2 {
-                            return Err(PyValueError::new_err(format!(
-                                "observatory_rule sigma must be 2-element list, got {}",
-                                sigma_vec.len()
-                            )));
-                        }
-                        // Defense-in-depth for raw-dict callers (the
-                        // dataclass validates too): non-finite or
-                        // non-positive sigmas produce NaN / infinite
-                        // weights downstream.
-                        if !sigma_vec.iter().all(|s| s.is_finite() && *s > 0.0) {
-                            return Err(PyValueError::new_err(format!(
-                                "weighting layer {idx} (observatory_rule, obs_code \
-                                 {obs_code:?}): sigma must be finite and > 0 arcsec, got \
-                                 {sigma_vec:?}"
-                            )));
-                        }
-                        let start = match layer.get_item("start_epoch_mjd_tdb")? {
-                            Some(v) if !v.is_none() => Some(v.extract::<f64>()?),
-                            _ => None,
-                        };
-                        let end = match layer.get_item("end_epoch_mjd_tdb")? {
-                            Some(v) if !v.is_none() => Some(v.extract::<f64>()?),
-                            _ => None,
-                        };
-                        let scale = get_f64(&layer, "scale")?.unwrap_or(1.0);
-                        empyrean::WeightingLayer::ObservatoryRule {
-                            obs_code,
-                            sigma: [sigma_vec[0], sigma_vec[1]],
-                            // The wire carries the time range as MJD TDB; wrap
-                            // as TDB `Epoch`s (the wrapper converts at the FFI).
-                            start_epoch: start.map(empyrean::Epoch::from_mjd_tdb),
-                            end_epoch: end.map(empyrean::Epoch::from_mjd_tdb),
-                            scale,
-                            // Per-station noise model is a follow-up on the
-                            // Python surface; inherit the global law.
-                            noise_model: None,
-                        }
-                    }
-                    "nightly_deweighting" => {
-                        // Strict per-kind validation: NightlyDeweighting
-                        // reads ONLY max_gap_days. ObservatoryRule fields
-                        // on a nightly layer used to be accepted and
-                        // silently ignored — the caller believed they had
-                        // scoped the layer. Reject loudly instead.
-                        if let Some(code) = get_str(&layer, "obs_code")?
-                            && !code.is_empty()
-                        {
-                            return Err(PyValueError::new_err(format!(
-                                "weighting layer {idx} (nightly_deweighting): obs_code {code:?} \
-                                 is not supported — nightly de-weighting groups per station \
-                                 internally and always applies to every station; use an \
-                                 observatory_rule layer for per-station sigmas"
-                            )));
-                        }
-                        for key in ["sigma", "start_epoch_mjd_tdb", "end_epoch_mjd_tdb", "scale"] {
-                            if let Some(v) = layer.get_item(key)?
-                                && !v.is_none()
-                            {
-                                return Err(PyValueError::new_err(format!(
-                                    "weighting layer {idx} (nightly_deweighting): field {key:?} \
-                                     is not read by this layer kind; remove it or use an \
-                                     observatory_rule layer"
-                                )));
-                            }
-                        }
-                        let max_gap_days = get_f64(&layer, "max_gap_days")?.unwrap_or(0.5);
-                        empyrean::WeightingLayer::NightlyDeweighting { max_gap_days }
-                    }
-                    other => {
-                        return Err(PyValueError::new_err(format!(
-                            "unknown weighting layer kind: {other}"
-                        )));
-                    }
-                };
-                additional.push(layer_value);
-            }
-            wc.additional_layers = additional;
-        }
-        cfg.weighting = wc;
+        cfg.weighting = weighting_from_dict(&w)?;
     }
 
     // ── Debiasing (structured) ────────────────────────────────────
@@ -6653,8 +8403,8 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
     // Explicit per-axis solve request (overrides the coarse `solve_for`).
     if let Some(sf) = get_dict(d, "solve_for_flags")? {
         // Dispositions, not flags. A bool cannot say whether an
-        // unsolved axis is CONSIDERED — its uncertainty inflating the
-        // posterior through its measurement partials — or FIXED, which
+        // unsolved axis is CONSIDERED, its uncertainty inflating the
+        // posterior through its measurement partials, or FIXED, which
         // contributes nothing. The two produce different covariances,
         // so the tag is required to say which and a bool is refused by
         // name rather than coerced.
@@ -6665,7 +8415,7 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
                     if v.is_instance_of::<pyo3::types::PyBool>() {
                         return Err(PyValueError::new_err(format!(
                             "solve_for_flags[{key}] is a bool; pass \"solved\", \
-                             \"considered\" or \"fixed\" — True/False cannot say \
+                             \"considered\" or \"fixed\", True/False cannot say \
                              whether an unsolved axis is considered (its uncertainty \
                              reaches the posterior) or fixed (it contributes nothing)"
                         )));
@@ -6683,13 +8433,40 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
                 }
             }
         };
+        // The Marsden block is three independent coefficients (A1, A2, A3),
+        // so its disposition is a list of exactly three tags.
+        let mut marsden = [empyrean::ParamDisposition::Fixed; 3];
+        if let Some(list) = sf.get_item("marsden")? {
+            let tags: Vec<String> = list.extract()?;
+            if tags.len() != 3 {
+                return Err(PyValueError::new_err(format!(
+                    "solve_for_flags['marsden'] has {} entries; it must name the \
+                     disposition of each of A1, A2 and A3 (three entries)",
+                    tags.len()
+                )));
+            }
+            for (i, tag) in tags.iter().enumerate() {
+                marsden[i] = match tag.as_str() {
+                    "fixed" => empyrean::ParamDisposition::Fixed,
+                    "solved" => empyrean::ParamDisposition::Solved,
+                    "considered" => empyrean::ParamDisposition::Considered,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "solve_for_flags['marsden'][{i}]: unknown disposition \
+                             {other:?}; expected \"fixed\", \"solved\" or \
+                             \"considered\""
+                        )));
+                    }
+                };
+            }
+        }
         let mut thrust = [empyrean::ParamDisposition::Fixed; empyrean::MAX_THRUST_SEGMENTS];
         if let Some(list) = sf.get_item("thrust")? {
             let tags: Vec<String> = list.extract()?;
             if tags.len() > empyrean::MAX_THRUST_SEGMENTS {
                 return Err(PyValueError::new_err(format!(
                     "solve_for_flags['thrust'] has {} entries but the engine's \
-                     maximum is {} — the 17-column wide budget is shared across the \
+                     maximum is {}, the 17-column wide budget is shared across the \
                      state, Marsden, DT, AMRAT and thrust axes",
                     tags.len(),
                     empyrean::MAX_THRUST_SEGMENTS
@@ -6711,7 +8488,7 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
             }
         }
         cfg.solve_for = empyrean::SolveForParams::Explicit(empyrean::SolveFor {
-            marsden: disposition("marsden")?,
+            marsden,
             dt: disposition("dt")?,
             amrat: disposition("amrat")?,
             thrust,
@@ -6719,6 +8496,14 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
     }
     if let Some(v) = get_bool(d, "allow_unbracketed_maneuvers")? {
         cfg.allow_unbracketed_maneuvers = v;
+    }
+    if let Some(v) = get_bool(d, "assess_expansion_validity")? {
+        cfg.assess_expansion_validity = v;
+    }
+    if let Some(name) = get_str(d, "seed_prior")? {
+        cfg.seed_prior = name
+            .parse::<empyrean::SeedPrior>()
+            .map_err(PyValueError::new_err)?;
     }
     if let Some(ph) = get_dict(d, "photometry")? {
         let mut pc = empyrean::PhotometryConfig::default();
@@ -6760,7 +8545,7 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
                         "photometry.band_conversions keys must be band-code strings",
                     )
                 })?;
-                // The value is an (offset_to_v, sigma) pair — accepted as any
+                // The value is an (offset_to_v, sigma) pair, accepted as any
                 // 2-element sequence (the wire carries a list; a caller's tuple
                 // works too).
                 let pair: Vec<f64> = value.extract().map_err(|_| {
@@ -6819,6 +8604,15 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
         if let Some(v) = get_f64(&ac, "fractional_sigma_a")? {
             cfg.acceptability.fractional_sigma_a = v;
         }
+        if let Some(v) = get_f64(&ac, "min_selected_fraction")? {
+            cfg.acceptability.min_selected_fraction = v;
+        }
+        if let Some(v) = get_f64(&ac, "min_selected_arc_fraction")? {
+            cfg.acceptability.min_selected_arc_fraction = v;
+        }
+        if let Some(v) = get_f64(&ac, "max_trailing_gap_days")? {
+            cfg.acceptability.max_trailing_gap_days = v;
+        }
     }
     if let Some(v) = get_bool(d, "fit_station_biases")? {
         cfg.fit_station_biases = v;
@@ -6837,20 +8631,25 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
 
     // ── Rejection ─────────────────────────────────────────────────
     if let Some(rej) = get_dict(d, "rejection")? {
-        if let Some(v) = get_bool(&rej, "enabled")? {
-            // The wrapper's `enabled` is a tri-state (`Option<bool>`); the
-            // Python surface exposes the boolean, so an explicit value maps
-            // to `Some`. (Selecting the engine-default `None`, and the
-            // noise-model surface, are a follow-up.)
-            cfg.rejection.enabled = Some(v);
+        // The wrapper's `enabled` is a tri-state (`Option<bool>`): a bool
+        // declares it, `None` leaves it to the engine (which refuses it
+        // beside a heavy-tailed law rather than choose).
+        if let Some(v) = rej.get_item("enabled")? {
+            cfg.rejection.enabled = if v.is_none() {
+                None
+            } else {
+                Some(v.extract::<bool>()?)
+            };
         }
         if let Some(s) = get_str(&rej, "kind")? {
             cfg.rejection.kind = match s.to_ascii_lowercase().as_str() {
                 "adaptive" => empyrean::RejectionKind::Adaptive,
                 "cmc2003" => empyrean::RejectionKind::CMC2003,
+                "blunder" => empyrean::RejectionKind::Blunder,
                 other => {
                     return Err(PyValueError::new_err(format!(
-                        "rejection.kind must be 'adaptive' or 'cmc2003' (got '{other}')"
+                        "rejection.kind must be 'adaptive', 'cmc2003' or 'blunder' (got \
+                         '{other}')"
                     )));
                 }
             };
@@ -6870,8 +8669,25 @@ fn build_od_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean::ODConf
         if let Some(v) = get_f64(&rej, "chi2_rec")? {
             cfg.rejection.chi2_rec = v;
         }
-        if let Some(v) = get_u32(&rej, "max_passes")? {
-            cfg.rejection.max_passes = v;
+        if let Some(v) = rej.get_item("schedule")?
+            && !v.is_none()
+        {
+            let name: String = v.extract()?;
+            cfg.rejection.schedule = Some(match name.to_ascii_lowercase().as_str() {
+                "worst_first" => empyrean::RejectionSchedule::WorstFirst,
+                "simultaneous" => empyrean::RejectionSchedule::Simultaneous,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "rejection.schedule must be None, 'worst_first' or 'simultaneous' (got \
+                         '{other}')"
+                    )));
+                }
+            });
+        }
+        if let Some(v) = rej.get_item("max_rejected_rows")?
+            && !v.is_none()
+        {
+            cfg.rejection.max_rejected_rows = Some(v.extract::<usize>()?);
         }
     }
     if let Some(v) = get_bool(d, "auto_force_model")? {
@@ -6978,14 +8794,14 @@ fn apply_propagation_config_dict(
             "second_order" => empyrean::UncertaintyMethod::SecondOrder,
             // The AUTO uncertainty method. Matches the flat-arg tag-4 path so both the
             // `uncertainty_method=AUTO` sugar and a config carrying it
-            // resolve to the same wrapper variant — without this arm the
+            // resolve to the same wrapper variant; without this arm the
             // wire dict silently overrode the flat-arg auto() with
             // first_order.
             "auto" => empyrean::UncertaintyMethod::auto(),
             // Sigma-point / Monte Carlo build the real wrapper variants
             // with their DEFAULT parameters. The wire dict cannot carry the
             // per-variant params (n_sigma / samples_per_plane / n_samples /
-            // seed) — those travel on the flat `_propagate` /
+            // seed); those travel on the flat `_propagate` /
             // `_generate_ephemeris` args, which are re-applied AFTER this
             // dict so a parametric request is never lost. Mapping to the
             // real variant here (instead of the old silent downgrade to
@@ -6997,7 +8813,7 @@ fn apply_propagation_config_dict(
             "monte_carlo" => empyrean::UncertaintyMethod::monte_carlo(1000),
             // Adaptive Gaussian mixture (AGM) with its DEFAULT parameters.
             // The wire dict cannot carry the per-variant params (threshold /
-            // max_depth / components_per_split) — those travel on the flat
+            // max_depth / components_per_split); those travel on the flat
             // `gm_*` args, which are re-applied AFTER this dict so a
             // parametric request is never lost. Mapping to the real variant
             // here (instead of a silent downgrade to FirstOrder) keeps a
@@ -7061,7 +8877,7 @@ fn apply_propagation_config_dict(
         }
         // The two enum fields arrive as the engine's own variant names,
         // lowercased. An unrecognised value is refused by name rather
-        // than falling back to the default — a config string that is
+        // than falling back to the default; a config string that is
         // silently ignored is the failure this whole reader guards
         // against.
         if let Some(s) = get_str(&events, "dense_origin")? {
@@ -7109,7 +8925,7 @@ fn apply_propagation_config_dict(
         if let Some(v) = get_usize(&diag, "sample_stride")? {
             cfg.diagnostics.sample_stride = v;
         }
-        // Threshold fields are Optional<f64> — Python None becomes None,
+        // Threshold fields are Optional<f64>: Python None becomes None,
         // a number becomes Some(value).
         cfg.diagnostics.sensitivity_threshold =
             get_f64(&diag, "sensitivity_threshold")?.or(cfg.diagnostics.sensitivity_threshold);
@@ -7123,7 +8939,7 @@ fn apply_propagation_config_dict(
     }
     if let Some(adv) = get_dict(d, "advanced")? {
         if let Some(v) = get_str(&adv, "integrator")? {
-            // Case-insensitive match — accepts "GR15", "gr15", "Gr15".
+            // Case-insensitive match, accepts "GR15", "gr15", "Gr15".
             cfg.advanced.integrator = match v.to_lowercase().as_str() {
                 "gr15" => empyrean::IntegratorChoice::GR15,
                 "dop853" => empyrean::IntegratorChoice::DOP853,
@@ -7137,7 +8953,7 @@ fn apply_propagation_config_dict(
             };
         }
         if let Some(v) = get_f64(&adv, "epsilon")? {
-            cfg.advanced.epsilon = v;
+            cfg.advanced.epsilon = Some(v);
         }
         cfg.advanced.dt_initial = get_f64(&adv, "dt_initial")?.or(cfg.advanced.dt_initial);
         cfg.advanced.dt_min = get_f64(&adv, "dt_min")?.or(cfg.advanced.dt_min);
@@ -7158,6 +8974,9 @@ fn apply_propagation_config_dict(
                 cfg.advanced.origin_switching.hysteresis = v;
             }
         }
+    }
+    if let Some(v) = get_bool(d, "assess_expansion_validity")? {
+        cfg.assess_expansion_validity = v;
     }
     if let Some(s) = get_str(d, "ephemeris_overlap_policy")? {
         cfg.ephemeris_overlap_policy = match s.to_ascii_lowercase().as_str() {
@@ -7182,20 +9001,14 @@ fn build_ephemeris_config_from_dict(d: &Bound<'_, PyDict>) -> PyResult<empyrean:
         let prop_d: Bound<'_, PyDict> = prop.extract()?;
         apply_propagation_config_dict(&mut cfg.propagation, &prop_d)?;
     }
-    if let Some(v) = d.get_item("max_light_time_iterations")? {
-        cfg.max_light_time_iterations = v.extract()?;
-    }
-    if let Some(v) = d.get_item("light_time_tolerance_days")? {
-        cfg.light_time_tolerance_days = v.extract()?;
-    }
     if let Some(v) = d.get_item("compute_diagnostics")? {
         cfg.compute_diagnostics = v.extract()?;
     }
     // `propagation` is the shared PropagationConfig, so it carries
     // `events` / `diagnostics` blocks that ephemeris generation has no
-    // home for. Surface that here as a ValueError — the same class the
+    // home for. Surface that here as a ValueError, the same class the
     // other unsupported-request rejections on this path use, and the
-    // one `generate_ephemeris`'s own docs promise — rather than letting
+    // one `generate_ephemeris`'s own docs promise, rather than letting
     // it arrive later as a RuntimeError from the FFI call.
     cfg.validate()
         .map_err(|e| PyValueError::new_err(e.message))?;
@@ -7226,13 +9039,8 @@ fn _convert_epochs<'py>(
         return Ok(out.into_pyarray(py));
     }
     for (i, m) in arr.iter().enumerate() {
-        // Round-trip via ISO is overkill for an array conversion. We
-        // instead format → re-parse only when we have to: the raw
-        // MJD-scale converters live behind ISO-format. For TDB↔UTC
-        // we use the native converter via ISO formatted at the source
-        // and re-read at the destination.
-        let iso = empyrean::mjd_to_iso(*m, from).map_err(to_pyerr)?;
-        out[i] = empyrean::iso_to_mjd(&iso, to).map_err(to_pyerr)?;
+        // Numeric conversion: no text is formed on the way.
+        out[i] = empyrean::mjd_to_mjd(*m, from, to).map_err(to_pyerr)?;
     }
     Ok(out.into_pyarray(py))
 }
@@ -7294,54 +9102,57 @@ fn _split_gaussian<'py>(
         }
     }
 
-    let (eigenvalue, eigenvector) = empyrean::eigenvector_max_6x6(&c).map_err(to_pyerr)?;
-    let sigma = eigenvalue.sqrt();
-    let weight = 1.0 / k as f64;
-
-    let spacing = if k > 1 {
-        2.0 * sigma / (k as f64).sqrt()
-    } else {
-        0.0
+    // The engine's own split (the tabulated library, unequal weights), the one
+    // the Rust wrapper and the C ABI return: a split of the same input is the
+    // same mixture in every channel. A refusal of the input rides the dict as
+    // a named kind, for the Python layer to raise as its typed exception.
+    let dict = PyDict::new(py);
+    let components = match empyrean::split_gaussian(&m, &c, k) {
+        Ok(components) => components,
+        Err(e) => match e.split_refusal() {
+            Some(refusal) => {
+                let (kind, kk, max) = match refusal {
+                    empyrean::GaussianSplitRefusal::InvalidK => ("invalid_k", 0, 0),
+                    empyrean::GaussianSplitRefusal::KAboveLibrary { k, max } => {
+                        ("k_above_library", k, max)
+                    }
+                    empyrean::GaussianSplitRefusal::InvalidDirection => ("invalid_direction", 0, 0),
+                    empyrean::GaussianSplitRefusal::NonFiniteInput => ("non_finite_input", 0, 0),
+                    empyrean::GaussianSplitRefusal::NegativeVarianceAlongDirection => {
+                        ("negative_variance_along_direction", 0, 0)
+                    }
+                    empyrean::GaussianSplitRefusal::DegenerateVarianceAlongDirection => {
+                        ("degenerate_variance_along_direction", 0, 0)
+                    }
+                };
+                let refusal = PyDict::new(py);
+                refusal.set_item("kind", kind)?;
+                refusal.set_item("k", kk)?;
+                refusal.set_item("max", max)?;
+                refusal.set_item("message", e.message.clone())?;
+                dict.set_item("refusal", refusal)?;
+                return Ok(dict);
+            }
+            None => return Err(to_pyerr(e)),
+        },
     };
-    let offset_var = if k > 1 {
-        spacing * spacing * (k * k - 1) as f64 / 12.0
-    } else {
-        0.0
-    };
-    let comp_lambda = (eigenvalue - offset_var).max(eigenvalue * 0.01);
-    let reduction = eigenvalue - comp_lambda;
-
-    let mut comp_cov = c;
-    for i in 0..6 {
-        for j in 0..6 {
-            comp_cov[i][j] -= reduction * eigenvector[i] * eigenvector[j];
-        }
-    }
-
-    let mut weights = Array1::<f64>::zeros(k);
-    let mut means = Array2::<f64>::zeros((k, 6));
-    let mut covs = Array3::<f64>::zeros((k, 6, 6));
-
-    for idx in 0..k {
-        let t = if k > 1 {
-            (idx as f64 - (k as f64 - 1.0) / 2.0) * spacing
-        } else {
-            0.0
-        };
-        weights[idx] = weight;
+    let n = components.len();
+    let mut weights = Array1::<f64>::zeros(n);
+    let mut means = Array2::<f64>::zeros((n, 6));
+    let mut covs = Array3::<f64>::zeros((n, 6, 6));
+    for (idx, comp) in components.iter().enumerate() {
+        weights[idx] = comp.weight;
         for i in 0..6 {
-            means[[idx, i]] = m[i] + t * eigenvector[i];
+            means[[idx, i]] = comp.mean[i];
             for j in 0..6 {
-                covs[[idx, i, j]] = comp_cov[i][j];
+                covs[[idx, i, j]] = comp.covariance[i][j];
             }
         }
     }
-
-    let dict = PyDict::new(py);
+    dict.set_item("refusal", py.None())?;
     dict.set_item("weights", PyArray1::from_owned_array(py, weights))?;
     dict.set_item("means", PyArray2::from_owned_array(py, means))?;
     dict.set_item("covariances", PyArray3::from_owned_array(py, covs))?;
-    let _ = nan_to_value;
     Ok(dict)
 }
 
@@ -7524,7 +9335,7 @@ fn orbit_batch_to_pydict<'py>(
         "phot_covariance",
         PyArray3::from_owned_array(py, phot_covariance),
     )?;
-    // The one packed joint per orbit — the covariance authority. No key at
+    // The one packed joint per orbit, the covariance authority. No key at
     // all when no orbit carried a joint.
     joint.set_on(py, &dict, "")?;
     Ok(dict)
@@ -7651,10 +9462,13 @@ fn pydict_to_orbit_batch<'py>(dict: &Bound<'py, PyDict>) -> PyResult<empyrean::O
             origin: origin_from_naif(origin[i])?,
         };
         orbits.push(assemble_orbit(
-            // Read-orbits IO path doesn't currently expose orbit_id /
-            // object_id at this in-memory call site. Leave unset.
-            None,
-            None,
+            // The batch's own identifiers ride the orbit as well as the
+            // batch's parallel arrays, so an entry point that takes the orbits
+            // alone (the transform) hands the engine each orbit's real ids. An
+            // empty string is the batch's "no identifier" and stays unset: the
+            // boundary then names that orbit by its position, as it always has.
+            Some(orbit_ids[i].clone()).filter(|s| !s.is_empty()),
+            object_ids[i].clone().filter(|s| !s.is_empty()),
             state,
             a1_view[i],
             a2_view[i],
@@ -7686,7 +9500,7 @@ fn pydict_to_orbit_batch<'py>(dict: &Bound<'py, PyDict>) -> PyResult<empyrean::O
             // Continuous-thrust is input-only and variable-length; supply
             // it via `propagate`'s `thrust_arcs`.
             None,
-            // SRP force slot — carried through the OrbitBatch I/O surface via
+            // SRP force slot, carried through the OrbitBatch I/O surface via
             // the explicit `has_srp` switch (never value-inferred). The AMRAT
             // prior rides the packed joint.
             (srp_has_view[i] != 0).then(|| (srp_amrat_view[i], srp_cr_view[i])),
@@ -7734,7 +9548,7 @@ fn read_u8_array_or_zero(dict: &Bound<'_, PyDict>, key: &str, n: usize) -> PyRes
 }
 
 // ══════════════════════════════════════════════════════════
-//  File I/O — orbits (read + write × parquet/JSON/CSV)
+//  File I/O: orbits (read + write × parquet/JSON/CSV)
 // ══════════════════════════════════════════════════════════
 
 #[pyfunction]
@@ -7791,7 +9605,7 @@ fn _write_orbits_csv<'py>(py: Python<'py>, path: &str, batch: &Bound<'py, PyDict
 }
 
 // ══════════════════════════════════════════════════════════
-//  File I/O — ephemeris write × parquet/JSON/CSV
+//  File I/O: ephemeris write × parquet/JSON/CSV
 // ══════════════════════════════════════════════════════════
 
 fn pydict_to_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::EphemerisEntry>> {
@@ -7816,6 +9630,41 @@ fn pydict_to_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Ephem
         .ok_or_else(|| PyValueError::new_err("missing 'dec_deg'"))?
         .extract()?;
     let n = orbit_ids.len();
+    // The object each row belongs to, and the row's sky joint (the 6x6 sky
+    // covariance with its tags and expansion index), both optional per row: a
+    // row whose orbit carried no object id or no covariance has `None`.
+    let object_ids: Vec<Option<String>> = match dict.get_item("object_ids")? {
+        Some(v) => v.extract()?,
+        None => vec![None; n],
+    };
+    if object_ids.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "'object_ids' has {} entries for {n} rows",
+            object_ids.len()
+        )));
+    }
+    let joints: Vec<Option<empyrean::PackedJoint>> = match dict.get_item("joints")? {
+        Some(v) => {
+            let items: Vec<Bound<'_, PyAny>> = v.extract()?;
+            items
+                .iter()
+                .map(|o| {
+                    if o.is_none() {
+                        Ok(None)
+                    } else {
+                        packed_joint_from_pyobj(o).map(Some)
+                    }
+                })
+                .collect::<PyResult<Vec<_>>>()?
+        }
+        None => vec![None; n],
+    };
+    if joints.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "'joints' has {} entries for {n} rows",
+            joints.len()
+        )));
+    }
     // The row covariance kind rides as its wire code; it is required, like
     // the angles above, so a caller that omits it is refused by name rather
     // than having its rows labelled Linear. A retired / unknown code is
@@ -7849,7 +9698,7 @@ fn pydict_to_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Ephem
     let sky_rate = read_array_or_nan(dict, "sky_rate", n)?;
     // The six pre-retention mixture tallies ride through this file-write path
     // the same way `cov_kind` does: required keys (a dict without them is
-    // refused by name, never defaulted to absent), each in its wire form — a
+    // refused by name, never defaulted to absent), each in its wire form; a
     // `-1` count / NaN weight means "not carried". Presence is read off
     // `mix_n_components_total >= 0`: a real mixture always carries a
     // non-negative component count and `-1` is the dedicated absent sentinel,
@@ -7913,17 +9762,17 @@ fn pydict_to_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Ephem
             sky_rate_deg_day: sky_rate[i],
             obs_code: obs_codes[i].clone(),
             // The ephemeris file writers (parquet/JSON/CSV) carry the row's
-            // covariance KIND (a cov_kind column) but not the covariance
-            // matrix or packed joint — those remain in-memory-FFI-only, a
-            // documented subset of this file-I/O surface. The mixture tally,
-            // by contrast, IS a file column set (the six mix_* columns), so it
-            // round-trips here: `has_mixture_tally` is `mixture_tally.is_some()`
-            // at the FFI marshal, and that `Some`/`None` is set below.
-            covariance: None,
+            // sky covariance (its 6x6, the joint's state block), its kind and
+            // its expansion index, the object id, and the mixture tally (the
+            // six mix_* columns): `has_mixture_tally` is
+            // `mixture_tally.is_some()` at the FFI marshal, set below. The
+            // aberrated state and its covariance stay in-memory only.
+            covariance: joints[i].as_ref().map(|j| j.state_block()),
             aberrated_state: [f64::NAN; 6],
             aberrated_covariance: None,
             cov_kind: cov_kinds[i],
-            joint: None,
+            joint: joints[i].clone(),
+            object_id: object_ids[i].clone(),
             mixture_tally: {
                 // Present when the row carries a non-negative component count;
                 // `-1` is the absent sentinel. Each refusal / failure count is
@@ -7937,6 +9786,8 @@ fn pydict_to_ephemeris(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Ephem
                     n_unresolved: opt(mix_n_unresolved[i]),
                     n_curvature_refused: opt(mix_n_curvature_refused[i]),
                     n_sky_linearization_refused: opt(mix_n_sky_linearization_refused[i]),
+                    n_zone_missed: None,
+                    weight_flown: None,
                 })
             },
         });
@@ -7995,102 +9846,394 @@ fn _write_ephemeris_csv<'py>(
 }
 
 // ══════════════════════════════════════════════════════════
-//  File I/O — events write × parquet/JSON/CSV
+//  File I/O: events write × parquet/JSON/CSV
 // ══════════════════════════════════════════════════════════
 
+/// Rebuild the engine's events from the flat column dict
+/// `empyrean.io.events` builds out of an `Events` result. Every column is
+/// required and every code is checked: a column that is absent, a length
+/// that disagrees, or a code this build has no name for is refused, never
+/// filled with a default.
 fn pydict_to_events(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Event>> {
-    let orbit_ids: Vec<String> = dict
-        .get_item("orbit_ids")?
-        .ok_or_else(|| PyValueError::new_err("missing 'orbit_ids'"))?
-        .extract()?;
-    let event_types: Vec<String> = dict
-        .get_item("event_types")?
-        .ok_or_else(|| PyValueError::new_err("missing 'event_types'"))?
-        .extract()?;
-    let bodies: Vec<String> = dict
-        .get_item("bodies")?
-        .ok_or_else(|| PyValueError::new_err("missing 'bodies'"))?
-        .extract()?;
-    let body_naif_ids: PyReadonlyArray1<i32> = dict
-        .get_item("body_naif_ids")?
-        .ok_or_else(|| PyValueError::new_err("missing 'body_naif_ids'"))?
-        .extract()?;
-    let epochs: PyReadonlyArray1<f64> = dict
-        .get_item("epochs")?
-        .ok_or_else(|| PyValueError::new_err("missing 'epochs'"))?
-        .extract()?;
-    // Optional in older callers — older event dicts (pre v0.7.x) didn't
-    // carry object_ids. Default to empty strings so I/O round-trips
-    // without breaking the existing wire format.
-    let object_ids: Vec<String> = match dict.get_item("object_ids")? {
-        Some(o) => o.extract().unwrap_or_else(|_| Vec::new()),
-        None => Vec::new(),
-    };
+    fn missing(key: &str) -> PyErr {
+        PyValueError::new_err(format!("the events dict has no '{key}' column"))
+    }
+    fn strs(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<String>> {
+        dict.get_item(key)?.ok_or_else(|| missing(key))?.extract()
+    }
+    fn f64s(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<f64>> {
+        let obj = dict.get_item(key)?.ok_or_else(|| missing(key))?;
+        let a: PyReadonlyArray1<f64> = obj.extract()?;
+        Ok(a.as_array().to_vec())
+    }
+    fn i64s(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<i64>> {
+        let obj = dict.get_item(key)?.ok_or_else(|| missing(key))?;
+        let a: PyReadonlyArray1<i64> = obj.extract()?;
+        Ok(a.as_array().to_vec())
+    }
+    fn same_len<T>(key: &str, v: Vec<T>, n: usize) -> PyResult<Vec<T>> {
+        if v.len() == n {
+            Ok(v)
+        } else {
+            Err(PyValueError::new_err(format!(
+                "the events column '{key}' holds {} rows, 'orbit_ids' holds {n}",
+                v.len()
+            )))
+        }
+    }
+    let orbit_ids = strs(dict, "orbit_ids")?;
     let n = orbit_ids.len();
-    let dist_au = read_array_or_nan(dict, "distance_au", n)?;
-    let dist_km = read_array_or_nan(dict, "distance_km", n)?;
-    let rel_v = read_array_or_nan(dict, "relative_velocity_au_day", n)?;
-    let body_naif_ids = body_naif_ids.as_array();
-    let epochs = epochs.as_array();
+    let st = |k: &str| -> PyResult<Vec<String>> { same_len(k, strs(dict, k)?, n) };
+    let fl = |k: &str| -> PyResult<Vec<f64>> { same_len(k, f64s(dict, k)?, n) };
+    let it = |k: &str| -> PyResult<Vec<i64>> { same_len(k, i64s(dict, k)?, n) };
+    let object_ids = st("object_ids")?;
+    let event_types = st("event_types")?;
+    let bodies = st("bodies")?;
+    let body_naif_ids = it("body_naif_ids")?;
+    let epochs = fl("epochs")?;
+    let distance_au = fl("distance_au")?;
+    let distance_km = fl("distance_km")?;
+    let relative_velocity_au_day = fl("relative_velocity_au_day")?;
+    let two_body_energy = fl("two_body_energy")?;
+    let jacobi_constant = fl("jacobi_constant")?;
+    let jacobi_constant_sigma = fl("jacobi_constant_sigma")?;
+    let jacobi_constant_l1 = fl("jacobi_constant_l1")?;
+    let jacobi_constant_l2 = fl("jacobi_constant_l2")?;
+    let n_periapses = it("n_periapses")?;
+    let impact_latitude_deg = fl("impact_latitude_deg")?;
+    let impact_longitude_deg = fl("impact_longitude_deg")?;
+    let impact_altitude_km = fl("impact_altitude_km")?;
+    let shadow_fraction = fl("shadow_fraction")?;
+    let illumination = fl("illumination")?;
+    let relative_x = fl("relative_x")?;
+    let relative_y = fl("relative_y")?;
+    let relative_z = fl("relative_z")?;
+    let relative_vx = fl("relative_vx")?;
+    let relative_vy = fl("relative_vy")?;
+    let relative_vz = fl("relative_vz")?;
+    let effective_radius_au = fl("effective_radius_au")?;
+    let effective_radius_km = fl("effective_radius_km")?;
+    let sigma_distance_au = fl("sigma_distance_au")?;
+    let ip_linear = fl("ip_linear")?;
+    let ip_second_order = fl("ip_second_order")?;
+    let nonlinearity = fl("nonlinearity")?;
+    let ip_agm = fl("ip_agm")?;
+    let ip_mc = fl("ip_mc")?;
+    let previous_kind = it("previous_kind")?;
+    let regime_resolved_kind = it("regime_resolved_kind")?;
+    let kappa = fl("kappa")?;
+    let threshold_below = fl("threshold_below")?;
+    let threshold_above = fl("threshold_above")?;
+    let capture_criterion = st("capture_criterion")?;
+    let episode_start = fl("episode_start_mjd_tdb")?;
+    let starts_captured = it("starts_captured")?;
+    let episode_end = fl("end_epoch_mjd_tdb")?;
+    let episode_method = it("episode_method")?;
+    let episode_status = it("episode_status")?;
+    let episode_probability = fl("episode_probability")?;
+    let episode_interval_lo = fl("episode_interval_lo")?;
+    let episode_interval_hi = fl("episode_interval_hi")?;
+    let contact_surface = it("contact_surface")?;
+    let sample_method = it("sample_method")?;
+    let tally_impactors = it("tally_impactors")?;
+    let tally_atmospheric_entries = it("tally_atmospheric_entries")?;
+    let tally_periapsis_misses = it("tally_periapsis_misses")?;
+    let tally_wide_misses = it("tally_wide_misses")?;
+    let tally_absorbed = it("tally_absorbed")?;
+    let tally_unresolved = it("tally_unresolved")?;
+    let tally_failed = it("tally_failed")?;
+    let tally_bound_to_body = it("tally_bound_to_body")?;
+    let tally_near_parabolic = it("tally_near_parabolic")?;
+    let drawn = it("drawn")?;
+    let contact_kind = it("contact_kind")?;
+    let member_index = it("member_index")?;
+    let unattributed_reason = it("unattributed_reason")?;
+    let reason_start = fl("reason_start_mjd_tdb")?;
+    let reason_end = fl("reason_end_mjd_tdb")?;
+    let periapsis_probability = fl("periapsis_probability")?;
+    let validity_kind = it("validity_kind")?;
+    let validity_index = fl("validity_index")?;
+    let validity_bound = fl("validity_bound")?;
+    let diagnostic_value = fl("diagnostic_value")?;
+    let diagnostic_threshold = fl("diagnostic_threshold")?;
+    let keyhole_width_km = fl("keyhole_width_km")?;
+    let detail = st("detail")?;
+    let periapsis_below_surface = it("periapsis_below_surface")?;
+    let plane_region = it("plane_region")?;
+    let plane_disc_refusal = it("plane_disc_refusal")?;
+    let plane_state_point = it("plane_state_point")?;
+    let plane_center_1_km = fl("plane_center_1_km")?;
+    let plane_center_2_km = fl("plane_center_2_km")?;
+    let plane_radius_km = fl("plane_radius_km")?;
+    let plane_axis_1_x = fl("plane_axis_1_x")?;
+    let plane_axis_1_y = fl("plane_axis_1_y")?;
+    let plane_axis_1_z = fl("plane_axis_1_z")?;
+    let plane_axis_2_x = fl("plane_axis_2_x")?;
+    let plane_axis_2_y = fl("plane_axis_2_y")?;
+    let plane_axis_2_z = fl("plane_axis_2_z")?;
+    let plane_state_crossing_radius_au = fl("plane_state_crossing_radius_au")?;
+    let plane_state_epoch_mjd_tdb = fl("plane_state_epoch_mjd_tdb")?;
+    let plane_state_x = fl("plane_state_x")?;
+    let plane_state_y = fl("plane_state_y")?;
+    let plane_state_z = fl("plane_state_z")?;
+    let plane_state_vx = fl("plane_state_vx")?;
+    let plane_state_vy = fl("plane_state_vy")?;
+    let plane_state_vz = fl("plane_state_vz")?;
+
+    // `-1` is "not applicable"; any other negative is refused.
+    let count = |key: &str, v: i64| -> PyResult<Option<u64>> {
+        match v {
+            -1 => Ok(None),
+            v if v >= 0 => Ok(Some(v as u64)),
+            other => Err(PyValueError::new_err(format!(
+                "the events column '{key}' holds {other}; a count is -1 (not applicable) or >= 0"
+            ))),
+        }
+    };
+    let kind = |key: &str, v: i64| -> PyResult<Option<empyrean::CovarianceKind>> {
+        if v == -1 {
+            return Ok(None);
+        }
+        u8::try_from(v)
+            .map_err(|_| {
+                PyValueError::new_err(format!("the events column '{key}' holds {v}, not a kind"))
+            })
+            .and_then(|t| empyrean::CovarianceKind::from_u8(t).map_err(to_pyerr))
+            .map(Some)
+    };
+    let code = |key: &str, v: i64| -> PyResult<i32> {
+        i32::try_from(v).map_err(|_| {
+            PyValueError::new_err(format!("the events column '{key}' holds {v}, not a code"))
+        })
+    };
+    let epoch = |m: f64| (!m.is_nan()).then(|| empyrean::Epoch::from_mjd_tdb(m));
+
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        // Prefer the NAIF id for round-tripping (it's authoritative);
-        // fall back to parsing the canonical name for older inputs
-        // that didn't carry the int. -1 / 0 / unparseable → None
-        // (non-body event).
         let body = if body_naif_ids[i] > 0 {
-            empyrean::Origin::from_naif_id(body_naif_ids[i])
+            let id = code("body_naif_ids", body_naif_ids[i])?;
+            Some(empyrean::Origin::from_naif_id(id).ok_or_else(|| {
+                PyValueError::new_err(format!("row {i}: no body has NAIF id {id}"))
+            })?)
         } else if !bodies[i].is_empty() {
-            bodies[i].parse().ok()
+            Some(bodies[i].parse().map_err(|_| {
+                PyValueError::new_err(format!("row {i}: '{}' names no body", bodies[i]))
+            })?)
         } else {
             None
         };
         out.push(empyrean::Event {
             event_type: event_types[i].clone(),
             orbit_id: orbit_ids[i].clone(),
-            object_id: object_ids.get(i).cloned().unwrap_or_default(),
+            object_id: object_ids[i].clone(),
             body,
             epoch: empyrean::Epoch::from_mjd_tdb(epochs[i]),
-            distance_au: dist_au[i],
-            distance_km: dist_km[i],
-            relative_velocity_au_day: rel_v[i],
-            // The events parquet/JSON/CSV write surface does not yet carry
-            // the capture / impact / covariance-regime payload columns
-            // (persisting them needs the C-ABI parquet schema extended);
-            // sentinel-fill on this round-trip read. The live propagate()
-            // event stream DOES carry them. A known gap, planned fix.
-            two_body_energy: f64::NAN,
-            jacobi_constant: f64::NAN,
-            jacobi_constant_sigma: f64::NAN,
-            jacobi_constant_l1: f64::NAN,
-            jacobi_constant_l2: f64::NAN,
-            n_periapses: None,
-            impact_latitude_deg: f64::NAN,
-            impact_longitude_deg: f64::NAN,
-            impact_altitude_km: f64::NAN,
-            shadow_fraction: f64::NAN,
-            illumination: f64::NAN,
-            relative_x: f64::NAN,
-            relative_y: f64::NAN,
-            relative_z: f64::NAN,
-            relative_vx: f64::NAN,
-            relative_vy: f64::NAN,
-            relative_vz: f64::NAN,
-            effective_radius_au: f64::NAN,
-            effective_radius_km: f64::NAN,
-            sigma_distance_au: f64::NAN,
-            ip_linear: f64::NAN,
-            ip_second_order: f64::NAN,
-            nonlinearity: f64::NAN,
-            ip_agm: f64::NAN,
-            ip_mc: f64::NAN,
-            previous_kind: None,
-            regime_resolved_kind: None,
-            kappa: f64::NAN,
-            threshold_below: f64::NAN,
-            threshold_above: f64::NAN,
+            distance_au: distance_au[i],
+            distance_km: distance_km[i],
+            relative_velocity_au_day: relative_velocity_au_day[i],
+            two_body_energy: two_body_energy[i],
+            jacobi_constant: jacobi_constant[i],
+            jacobi_constant_sigma: jacobi_constant_sigma[i],
+            jacobi_constant_l1: jacobi_constant_l1[i],
+            jacobi_constant_l2: jacobi_constant_l2[i],
+            n_periapses: count("n_periapses", n_periapses[i])?.map(|v| v as u32),
+            impact_latitude_deg: impact_latitude_deg[i],
+            impact_longitude_deg: impact_longitude_deg[i],
+            impact_altitude_km: impact_altitude_km[i],
+            shadow_fraction: shadow_fraction[i],
+            illumination: illumination[i],
+            relative_x: relative_x[i],
+            relative_y: relative_y[i],
+            relative_z: relative_z[i],
+            relative_vx: relative_vx[i],
+            relative_vy: relative_vy[i],
+            relative_vz: relative_vz[i],
+            effective_radius_au: effective_radius_au[i],
+            effective_radius_km: effective_radius_km[i],
+            sigma_distance_au: sigma_distance_au[i],
+            ip_linear: ip_linear[i],
+            ip_second_order: ip_second_order[i],
+            nonlinearity: nonlinearity[i],
+            ip_agm: ip_agm[i],
+            ip_mc: ip_mc[i],
+            previous_kind: kind("previous_kind", previous_kind[i])?,
+            regime_resolved_kind: kind("regime_resolved_kind", regime_resolved_kind[i])?,
+            kappa: kappa[i],
+            threshold_below: threshold_below[i],
+            threshold_above: threshold_above[i],
+            capture_criterion: match capture_criterion[i].as_str() {
+                "" => None,
+                "population" => Some(empyrean::CaptureCriterion::Population),
+                "individual" => Some(empyrean::CaptureCriterion::Individual),
+                "energy_only" => Some(empyrean::CaptureCriterion::EnergyOnly),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "row {i}: unknown capture criterion '{other}'"
+                    )));
+                }
+            },
+            episode_start: epoch(episode_start[i]),
+            starts_captured: match starts_captured[i] {
+                -1 => None,
+                0 => Some(false),
+                1 => Some(true),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "row {i}: starts_captured holds {other}, not -1, 0 or 1"
+                    )));
+                }
+            },
+            episode_end: epoch(episode_end[i]),
+            episode_method: kind("episode_method", episode_method[i])?,
+            episode_status: empyrean::EpisodeProbabilityStatus::from_code(code(
+                "episode_status",
+                episode_status[i],
+            )?)
+            .map_err(to_pyerr)?,
+            episode_probability: episode_probability[i],
+            episode_interval_lo: episode_interval_lo[i],
+            episode_interval_hi: episode_interval_hi[i],
+            contact_surface: empyrean::ContactSurface::from_code(code(
+                "contact_surface",
+                contact_surface[i],
+            )?)
+            .map_err(to_pyerr)?,
+            sample_method: empyrean::SampleMethod::from_code(code(
+                "sample_method",
+                sample_method[i],
+            )?)
+            .map_err(to_pyerr)?,
+            tally_impactors: count("tally_impactors", tally_impactors[i])?,
+            tally_atmospheric_entries: count(
+                "tally_atmospheric_entries",
+                tally_atmospheric_entries[i],
+            )?,
+            tally_periapsis_misses: count("tally_periapsis_misses", tally_periapsis_misses[i])?,
+            tally_wide_misses: count("tally_wide_misses", tally_wide_misses[i])?,
+            tally_absorbed: count("tally_absorbed", tally_absorbed[i])?,
+            tally_unresolved: count("tally_unresolved", tally_unresolved[i])?,
+            tally_failed: count("tally_failed", tally_failed[i])?,
+            tally_bound_to_body: count("tally_bound_to_body", tally_bound_to_body[i])?,
+            tally_near_parabolic: count("tally_near_parabolic", tally_near_parabolic[i])?,
+            drawn: count("drawn", drawn[i])?,
+            contact_kind: empyrean::ContactKind::from_code(code("contact_kind", contact_kind[i])?)
+                .map_err(to_pyerr)?,
+            member_index: count("member_index", member_index[i])?,
+            unattributed_reason: empyrean::UnattributedContactReason::from_code(code(
+                "unattributed_reason",
+                unattributed_reason[i],
+            )?)
+            .map_err(to_pyerr)?,
+            reason_start: epoch(reason_start[i]),
+            reason_end: epoch(reason_end[i]),
+            periapsis_probability: periapsis_probability[i],
+            validity_kind: empyrean::ExpansionValidityKind::from_code(code(
+                "validity_kind",
+                validity_kind[i],
+            )?)
+            .map_err(to_pyerr)?,
+            validity_index: validity_index[i],
+            validity_bound: validity_bound[i],
+            diagnostic_value: diagnostic_value[i],
+            diagnostic_threshold: diagnostic_threshold[i],
+            keyhole_width_km: keyhole_width_km[i],
+            detail: detail[i].clone(),
+            periapsis_below_surface: match periapsis_below_surface[i] {
+                -1 => None,
+                0 => Some(false),
+                1 => Some(true),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "the events column 'periapsis_below_surface' holds {other}; it is -1, 0 or 1"
+                    )));
+                }
+            },
+            plane_region: empyrean::PlaneRegion::from_code(code("plane_region", plane_region[i])?)
+                .map_err(to_pyerr)?,
+            plane_disc_refusal: empyrean::DiscRefusalKind::from_wire(code(
+                "plane_disc_refusal",
+                plane_disc_refusal[i],
+            )?)
+            .map_err(to_pyerr)?,
+            plane_center_1_km: plane_center_1_km[i],
+            plane_center_2_km: plane_center_2_km[i],
+            plane_radius_km: plane_radius_km[i],
+            plane_axis_1: [plane_axis_1_x[i], plane_axis_1_y[i], plane_axis_1_z[i]],
+            plane_axis_2: [plane_axis_2_x[i], plane_axis_2_y[i], plane_axis_2_z[i]],
+            plane_state_point: empyrean::PlaneStatePoint::from_code(code(
+                "plane_state_point",
+                plane_state_point[i],
+            )?)
+            .map_err(to_pyerr)?,
+            plane_state_crossing_radius_au: plane_state_crossing_radius_au[i],
+            plane_state_epoch: epoch(plane_state_epoch_mjd_tdb[i]),
+            plane_state_position_au: [plane_state_x[i], plane_state_y[i], plane_state_z[i]],
+            plane_state_velocity_au_day: [plane_state_vx[i], plane_state_vy[i], plane_state_vz[i]],
         });
     }
+    Ok(out)
+}
+
+/// The integer tag of an uncertainty method, the one the impact and B-plane
+/// tables carry in `method_tag`.
+fn uncertainty_method_tag(m: &empyrean::UncertaintyMethod) -> i32 {
+    match m {
+        empyrean::UncertaintyMethod::FirstOrder => 0,
+        empyrean::UncertaintyMethod::SecondOrder => 1,
+        empyrean::UncertaintyMethod::SigmaPoint => 2,
+        empyrean::UncertaintyMethod::MonteCarlo { .. } => 3,
+        empyrean::UncertaintyMethod::Auto => 4,
+        empyrean::UncertaintyMethod::Mixture { .. } => 5,
+    }
+}
+
+/// The warnings an impact or B-plane run raised, one dict each with the
+/// method whose propagation raised it under `raised_by_method_tag`.
+fn method_warnings_to_pylist<'py>(
+    py: Python<'py>,
+    warnings: &[empyrean::MethodWarning],
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for w in warnings {
+        let d = warnings::propagation_warning_to_pydict(py, &w.warning)?;
+        d.set_item("raised_by_method_tag", uncertainty_method_tag(&w.method))?;
+        if let Some(id) = w.warning.kind.orbit_id() {
+            d.set_item("orbit_id", id)?;
+        }
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+/// The name of every code of the nominal-encounter and plane-refusal enums,
+/// read from the wrapper so Python keeps no second copy of the tables. A
+/// code is looked up through the wrapper's own decoder; a code with no name
+/// is simply absent.
+#[pyfunction]
+fn _encounter_enum_names<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    let region = PyDict::new(py);
+    let state_point = PyDict::new(py);
+    let disc = PyDict::new(py);
+    let plane = PyDict::new(py);
+    for code in 0..64 {
+        if let Ok(Some(v)) = empyrean::PlaneRegion::from_code(code) {
+            region.set_item(code, v.name())?;
+        }
+        if let Ok(Some(v)) = empyrean::PlaneStatePoint::from_code(code) {
+            state_point.set_item(code, v.name())?;
+        }
+    }
+    for (code, name) in empyrean::DiscRefusalKind::named_codes() {
+        disc.set_item(code, name)?;
+    }
+    for (code, name) in empyrean::PlaneRefusalKind::named_codes() {
+        plane.set_item(code, name)?;
+    }
+    out.set_item("plane_region", region)?;
+    out.set_item("plane_state_point", state_point)?;
+    out.set_item("disc_refusal", disc)?;
+    out.set_item("plane_refusal", plane)?;
     Ok(out)
 }
 
@@ -8128,7 +10271,7 @@ fn _write_events_csv<'py>(
 }
 
 // ══════════════════════════════════════════════════════════
-//  File I/O — residuals write × parquet/JSON/CSV
+//  File I/O: residuals write × parquet/JSON/CSV
 // ══════════════════════════════════════════════════════════
 
 fn pydict_to_residuals(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::ObservationResidual>> {
@@ -8169,6 +10312,54 @@ fn pydict_to_residuals(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Obser
     let ast_cats = strs("ast_cats")?;
     let rejection_reasons = strs("rejection_reasons")?;
     let radar_kinds = strs("radar_kinds")?;
+    // Optional: a table written before the column existed reads as stating
+    // its own types.
+    let type_readings: Vec<String> = match dict.get_item("type_readings")? {
+        Some(v) => v
+            .extract::<Vec<Option<String>>>()?
+            .into_iter()
+            .map(|x| x.unwrap_or_default())
+            .collect(),
+        None => Vec::new(),
+    };
+    let not_debiased_names: Vec<String> = match dict.get_item("not_debiased")? {
+        Some(v) => v
+            .extract::<Vec<Option<String>>>()?
+            .into_iter()
+            .map(|x| x.unwrap_or_default())
+            .collect(),
+        None => Vec::new(),
+    };
+    let radar_mdbs: Vec<f64> = match dict.get_item("radar_minimal_detectable_biases")? {
+        Some(_) => floats("radar_minimal_detectable_biases")?,
+        None => Vec::new(),
+    };
+    let radar_set_stats: Vec<f64> = match dict.get_item("radar_set_statistics")? {
+        Some(_) => floats("radar_set_statistics")?,
+        None => Vec::new(),
+    };
+    // The time's part of the weight: a table written before these columns
+    // existed reads them as absent (NaN on the two pre-timing sigmas).
+    let optional_floats = |key: &str| -> PyResult<Vec<f64>> {
+        match dict.get_item(key)? {
+            Some(_) => floats(key),
+            None => Ok(Vec::new()),
+        }
+    };
+    let rms_times = optional_floats("rms_time_s")?;
+    let stamp_resolutions = optional_floats("stamp_resolution_s")?;
+    let sigma_ra_pre_timings = optional_floats("sigma_ra_pre_timing")?;
+    let sigma_dec_pre_timings = optional_floats("sigma_dec_pre_timing")?;
+    let sigma_radar_pre_timings = optional_floats("sigma_radar_pre_timing")?;
+    let noise_models = strs("noise_models")?;
+    let noise_model_nus = floats("noise_model_nus")?;
+    let robust_weights = floats("robust_weights")?;
+    let sigma_ra_used = floats("sigma_ra_used")?;
+    let sigma_dec_used = floats("sigma_dec_used")?;
+    let sigma_eff_ra = floats("sigma_eff_ra")?;
+    let sigma_eff_dec = floats("sigma_eff_dec")?;
+    let sigma_sources = strs("sigma_sources")?;
+    let sigma_scales = floats("sigma_scales")?;
     let epochs = floats("epochs")?;
     let dofs: Vec<u32> = match dict.get_item("dofs")? {
         Some(v) => v.extract::<Vec<u32>>()?,
@@ -8242,7 +10433,7 @@ fn pydict_to_residuals(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Obser
             residual_cov_ra: f(&cov_ra, i),
             residual_cov_dec: f(&cov_dec, i),
             residual_cov_corr: f(&cov_corr, i),
-            rejection_reason: rejection_reason_from_str(&t(&rejection_reasons, i)),
+            rejection_reason: rejection_reason_from_str(&t(&rejection_reasons, i))?,
             rejection_criterion: f(&rej_crit, i),
             rejection_threshold: f(&rej_thr, i),
             rejection_effective_threshold: f(&rej_eff, i),
@@ -8258,17 +10449,44 @@ fn pydict_to_residuals(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Obser
             influence_information_loss: f(&infl_loss, i),
             along_cross_covariance_arcsec2: f(&at_ct_cov, i),
             radar,
-            // The Python residual table does not yet carry the observation
-            // noise-model columns (a follow-up), so a round-trip through it
-            // reconstructs them as absent rather than fabricating values.
-            noise_model: empyrean::DeliveredNoiseModel::Known(empyrean::NoiseModel::Gaussian),
-            robust_weight: f64::NAN,
-            sigma_ra_used_arcsec: f64::NAN,
-            sigma_dec_used_arcsec: f64::NAN,
-            sigma_eff_ra_arcsec: f64::NAN,
-            sigma_eff_dec_arcsec: f64::NAN,
-            sigma_source: empyrean::SigmaSource::NotWeighted,
-            sigma_scale_applied: f64::NAN,
+            // The table carries the weight each row was fitted with; a
+            // column it does not hold (a table written before it existed)
+            // reads as absent, never as a fabricated value.
+            noise_model: match noise_models.get(i) {
+                Some(name) if !name.is_empty() => {
+                    empyrean::DeliveredNoiseModel::from_name(name, f(&noise_model_nus, i))
+                }
+                _ => empyrean::DeliveredNoiseModel::Known(empyrean::NoiseModel::Gaussian),
+            },
+            robust_weight: f(&robust_weights, i),
+            sigma_ra_used_arcsec: f(&sigma_ra_used, i),
+            sigma_dec_used_arcsec: f(&sigma_dec_used, i),
+            sigma_eff_ra_arcsec: f(&sigma_eff_ra, i),
+            sigma_eff_dec_arcsec: f(&sigma_eff_dec, i),
+            sigma_source: match sigma_sources.get(i) {
+                Some(name) if !name.is_empty() => empyrean::SigmaSource::from_name(name),
+                _ => empyrean::SigmaSource::NotWeighted,
+            },
+            sigma_scale_applied: f(&sigma_scales, i),
+            radar_minimal_detectable_bias: radar_mdbs.get(i).copied().filter(|v| !v.is_nan()),
+            radar_set_statistic: radar_set_stats.get(i).copied().filter(|v| !v.is_nan()),
+            rms_time_s: rms_times.get(i).copied().filter(|v| !v.is_nan()),
+            stamp_resolution_s: stamp_resolutions.get(i).copied().filter(|v| !v.is_nan()),
+            sigma_ra_pre_timing_arcsec: sigma_ra_pre_timings.get(i).copied().unwrap_or(f64::NAN),
+            sigma_dec_pre_timing_arcsec: sigma_dec_pre_timings.get(i).copied().unwrap_or(f64::NAN),
+            sigma_radar_pre_timing: sigma_radar_pre_timings
+                .get(i)
+                .copied()
+                .filter(|v| !v.is_nan()),
+            not_debiased: match not_debiased_names.get(i).map(String::as_str) {
+                None | Some("") => None,
+                Some(name) => Some(empyrean::NotDebiased::from_name(name)),
+            },
+            type_reading: match type_readings.get(i).map(String::as_str) {
+                None | Some("") => None,
+                Some("unk_as_photographic") => Some(empyrean::TypeReading::UnknownAsPhotographic),
+                Some(_) => Some(empyrean::TypeReading::Unrecognised),
+            },
         });
     }
     Ok(out)
@@ -8277,13 +10495,12 @@ fn pydict_to_residuals(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Obser
 /// Inverse of the wrapper's rejection-reason naming, so a residual
 /// table that crossed into Python and back keeps its attribution instead
 /// of collapsing to "not evaluated".
-fn rejection_reason_from_str(name: &str) -> empyrean::RejectionReason {
+fn rejection_reason_from_str(name: &str) -> PyResult<empyrean::RejectionReason> {
     use empyrean::RejectionReason as R;
-    match name {
+    Ok(match name {
         "accepted" => R::Accepted,
         "chi_squared" => R::ChiSquared,
         "sigma_clip" => R::SigmaClip,
-        "cooks_distance" => R::CooksDistance,
         "adaptive" => R::Adaptive,
         "unsupported_observatory" => R::UnsupportedObservatory,
         "cmc2003" => R::CMC2003,
@@ -8292,8 +10509,23 @@ fn rejection_reason_from_str(name: &str) -> empyrean::RejectionReason {
         "outside_arc" => R::OutsideArc,
         "non_finite_chi2" => R::NonFiniteChi2,
         "missing_jacobian" => R::MissingJacobian,
-        _ => R::NotEvaluated,
-    }
+        "blunder" => R::Blunder,
+        "deprecated_observation" => R::DeprecatedObservation,
+        "spacecraft_kernel_missing" => R::SpacecraftKernelMissing,
+        "observer_construction_failed" => R::ObserverConstructionFailed,
+        "never_absorbed" => R::NeverAbsorbed,
+        "per_observation_site_required" => R::PerObservationSiteRequired,
+        "not_evaluated" => R::NotEvaluated,
+        other => match other.strip_prefix("unknown_").map(str::parse::<i32>) {
+            Some(Ok(code)) => R::Unknown(code),
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "rejection_reason \"{other}\" is not a name this build writes; \
+                     the table cannot be read back without changing what the row says"
+                )));
+            }
+        },
+    })
 }
 
 #[pyfunction]
@@ -8330,7 +10562,7 @@ fn _write_residuals_csv<'py>(
 }
 
 // ══════════════════════════════════════════════════════════
-//  Session — stateful OD with mask + history
+//  Session: stateful OD with mask + history
 // ══════════════════════════════════════════════════════════
 
 /// Stateful orbit-determination session.
@@ -8338,7 +10570,7 @@ fn _write_residuals_csv<'py>(
 /// Wraps `empyrean::Session`. Owns its observation set (consumed at
 /// construction from a Python dict that was previously read via
 /// `_read_ades`), the mask state, and the fit history. The session is
-/// **not** thread-safe — Python's GIL is sufficient for single-threaded
+/// **not** thread-safe; Python's GIL is sufficient for single-threaded
 /// use; share via `multiprocessing` rather than threads.
 #[pyclass(name = "Session", unsendable)]
 struct PySession {
@@ -8349,7 +10581,7 @@ struct PySession {
 impl PySession {
     /// Construct a session by parsing ADES PSV / MPC80 content.
     /// `config_dict` is the full `ODConfig` wire dict `_determine`
-    /// consumes, resolved by the same builder — weighting, debiasing,
+    /// consumes, resolved by the same builder, so weighting, debiasing,
     /// rejection and the rest apply to a session exactly as they do to
     /// the one-shot surface. A malformed weighting layer raises here,
     /// at construction, rather than at the first refine.
@@ -8368,13 +10600,14 @@ impl PySession {
     /// :class:`Session` to accept an :class:`ADESObservations` quivr
     /// table directly without an ADES-PSV round-trip.
     #[staticmethod]
-    #[pyo3(signature = (obs_dict, config_dict))]
+    #[pyo3(signature = (obs_dict, config_dict, radar_dict = None))]
     fn from_observations_dict(
         obs_dict: &Bound<'_, PyDict>,
         config_dict: &Bound<'_, PyDict>,
+        radar_dict: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let ctx = get_context()?;
-        let observations = build_observations(ctx, obs_dict)?;
+        let observations = build_observations_with_radar(ctx, obs_dict, radar_dict)?;
         let cfg = build_od_config_from_dict(config_dict)?;
         let session = empyrean::Session::new(observations, cfg).map_err(to_pyerr)?;
         Ok(Self { inner: session })
@@ -8448,11 +10681,11 @@ impl PySession {
 }
 
 // ══════════════════════════════════════════════════════════
-//  BuiltSystem — reusable pre-built force-model handle
+//  BuiltSystem: reusable pre-built force-model handle
 // ══════════════════════════════════════════════════════════
 
 /// Map a C-ABI force-model tier code (0/1/2) to the wrapper
-/// [`empyrean::ForceModelTier`]. An unknown code is a loud error — never
+/// [`empyrean::ForceModelTier`]. An unknown code is a loud error, never
 /// a silent fallback into a wrong tier.
 fn force_model_tier_from_int(v: i32) -> PyResult<empyrean::ForceModelTier> {
     match v {
@@ -8487,29 +10720,34 @@ fn builtsystem_guard_err(e: empyrean::Error) -> PyErr {
         Some(axis) => {
             let detail = match axis {
                 empyrean::BuiltSystemGuardError::DataMismatch => {
-                    "data mismatch — this handle was built from different ephemeris \
+                    "data mismatch, this handle was built from different ephemeris \
                      data than the active context; rebuild the handle after any \
                      data (re)load"
                 }
                 empyrean::BuiltSystemGuardError::KeyMismatchFrame => {
-                    "frame mismatch — the call's frame differs from the handle's \
-                     frozen frame; rebuild the handle for this frame"
+                    "frame mismatch, the frame the call integrates in differs from the \
+                     handle's frozen frame; a propagation integrates in \
+                     PropagationConfig.frame, an orbit-determination fit always in \
+                     EclipticJ2000 whatever ODConfig.frame says (that field only picks the \
+                     frame the result is delivered in, and the `config.frame` the engine \
+                     names below is that integration frame); rebuild the handle for this \
+                     frame, od_system() freezes the one a fit runs in"
                 }
                 empyrean::BuiltSystemGuardError::KeyMismatchForceModel => {
-                    "force-model mismatch — the call's force model differs from the \
+                    "force-model mismatch, the call's force model differs from the \
                      handle's frozen force model; rebuild the handle for this \
                      force model"
                 }
                 empyrean::BuiltSystemGuardError::KeyMismatchEncounterFloor => {
-                    "encounter-floor mismatch — the call's encounter-floor angle \
+                    "encounter-floor mismatch, the call's encounter-floor angle \
                      differs from the handle's frozen angle; rebuild the handle"
                 }
                 empyrean::BuiltSystemGuardError::Stale => {
-                    "stale handle — the context's data changed after this handle \
+                    "stale handle, the context's data changed after this handle \
                      was built; rebuild the handle"
                 }
                 empyrean::BuiltSystemGuardError::ConfigMutatesKey => {
-                    "the config would move the frozen key mid-call — \
+                    "the config would move the frozen key mid-call, \
                      ODConfig.auto_force_model lets the fit re-pick its own \
                      force-model tier part-way through, which no frozen handle \
                      can follow; clear auto_force_model, or drop the handle and \
@@ -8541,12 +10779,13 @@ fn kernel_kind_str(k: empyrean::KernelKind) -> &'static str {
         empyrean::KernelKind::TPC => "tpc",
         empyrean::KernelKind::Gravity => "gravity",
         empyrean::KernelKind::ObsCodes => "obscodes",
+        empyrean::KernelKind::EopSigma => "eop_sigma",
     }
 }
 
 /// Marshal a wrapper [`empyrean::SystemDescription`] into the flat dict
 /// the Python `SystemDescription` dataclass consumes. Every provenance
-/// field is copied — no dropped or defaulted field; a `None` cell only
+/// field is copied: no dropped or defaulted field; a `None` cell only
 /// where the native provenance genuinely has no value for that variant.
 fn system_description_to_pydict<'py>(
     py: Python<'py>,
@@ -8608,7 +10847,7 @@ fn system_description_to_pydict<'py>(
 /// (`py.detach`) around the native propagation, so the shared `Sync`
 /// handle actually runs concurrently instead of being serialized by the
 /// GIL. The forward-model dispatch validates the handle's frozen key and
-/// the source-data identity on every call — any mismatch is a loud,
+/// the source-data identity on every call; any mismatch is a loud,
 /// distinct error, never a silent rebuild.
 #[pyclass(name = "BuiltSystem", frozen)]
 struct PyBuiltSystem {
@@ -8721,9 +10960,9 @@ fn solved_covariance_to_dict<'py>(
     let flat: Vec<f64> = cov.matrix.iter().flatten().copied().collect();
     d.set_item("matrix", flat)?;
     d.set_item("width", cov.width)?;
-    if let Some(s) = cov.marsden_slot {
-        d.set_item("marsden_slot", s)?;
-    }
+    // One entry per coefficient (A1, A2, A3); `None` for a coefficient the
+    // fit did not solve.
+    d.set_item("marsden_slots", cov.marsden_slots.to_vec())?;
     if let Some(s) = cov.dt_slot {
         d.set_item("dt_slot", s)?;
     }
@@ -8850,6 +11089,726 @@ fn add_station_biases_to_dict(
     Ok(())
 }
 
+/// A typed fit warning as a dict: `kind` (snake_case), `message`, and the
+/// kind's own fields; fields that do not apply to the kind are omitted.
+fn od_warning_to_pydict<'py>(
+    py: Python<'py>,
+    w: &empyrean::ODWarning,
+) -> PyResult<Bound<'py, PyDict>> {
+    use empyrean::ODWarningKind as K;
+    let d = PyDict::new(py);
+    d.set_item("message", &w.message)?;
+    // The engine's own name for the variant: set on every warning, including
+    // one these bindings have no typed kind for.
+    d.set_item("variant", &w.name)?;
+    let kind = match &w.kind {
+        K::MaskedSlotCrossDropped {
+            orbit_id,
+            slot,
+            n_terms,
+        } => {
+            d.set_item("orbit_id", orbit_id)?;
+            d.set_item("slot", slot)?;
+            d.set_item("n_terms", n_terms)?;
+            "masked_slot_cross_dropped"
+        }
+        K::AutoUncertaintyResolvedToFirstOrder => "auto_uncertainty_resolved_to_first_order",
+        K::EngineWarning {
+            stage,
+            kind,
+            orbit_id,
+            detail,
+        } => {
+            d.set_item("stage", stage)?;
+            d.set_item("name", kind)?;
+            if let Some(id) = orbit_id {
+                d.set_item("orbit_id", id)?;
+            }
+            d.set_item("detail", detail)?;
+            "engine_warning"
+        }
+        K::PhotometricFitFailed { reason, detail } => {
+            d.set_item("reason", reason)?;
+            d.set_item("detail", detail)?;
+            "photometric_fit_failed"
+        }
+        K::PriorDroppedAsInconsistent {
+            orbit_id,
+            group_index,
+            detail,
+        } => {
+            d.set_item("orbit_id", orbit_id)?;
+            d.set_item("group_index", group_index)?;
+            d.set_item("detail", detail)?;
+            "prior_dropped_as_inconsistent"
+        }
+        K::RejectionCapReached {
+            removed,
+            still_over_gate,
+        } => {
+            d.set_item("removed", removed)?;
+            d.set_item("still_over_gate", still_over_gate)?;
+            "rejection_cap_reached"
+        }
+        K::EarthCaptureUndetermined { orbit_id, detail } => {
+            d.set_item("orbit_id", orbit_id)?;
+            d.set_item("detail", detail)?;
+            "earth_capture_undetermined"
+        }
+        K::StatedSigmaRuleSkipped { obs_code, n_rows } => {
+            d.set_item("obs_code", obs_code)?;
+            d.set_item("n_rows", n_rows)?;
+            "stated_sigma_rule_skipped"
+        }
+        K::MultipleSolutions { count } => {
+            d.set_item("count", count)?;
+            "multiple_solutions"
+        }
+        K::SeedGateSoftened {
+            quantity,
+            fractional_sigma,
+            threshold,
+            window_rows,
+            arc_rows,
+        } => {
+            if let Some(q) = quantity {
+                d.set_item(
+                    "quantity",
+                    match q {
+                        empyrean::SeedGateQuantity::SemiMajorAxis => "semi_major_axis",
+                        empyrean::SeedGateQuantity::PerihelionDistance => "perihelion_distance",
+                        empyrean::SeedGateQuantity::Unrecognized => "unrecognized",
+                        _ => {
+                            return Err(PyValueError::new_err(
+                                "the engine reported a seed-gate quantity these bindings do not name",
+                            ));
+                        }
+                    },
+                )?;
+            }
+            if let Some(f) = fractional_sigma {
+                d.set_item("fractional_sigma", f)?;
+            }
+            d.set_item("threshold", threshold)?;
+            d.set_item("window_rows", window_rows)?;
+            d.set_item("arc_rows", arc_rows)?;
+            "seed_gate_softened"
+        }
+        K::ArcBlockDiscarded {
+            from_mjd_tdb,
+            to_mjd_tdb,
+            rows,
+            nights,
+            reasons,
+        } => {
+            d.set_item("from_mjd_tdb", from_mjd_tdb)?;
+            d.set_item("to_mjd_tdb", to_mjd_tdb)?;
+            d.set_item("rows", rows)?;
+            d.set_item("nights", nights)?;
+            let list = PyList::empty(py);
+            for (why, n) in reasons {
+                let item = PyDict::new(py);
+                item.set_item("reason", why.map(rejection_reason_str))?;
+                item.set_item("rows", n)?;
+                list.append(item)?;
+            }
+            d.set_item("reasons", list)?;
+            "arc_block_discarded"
+        }
+        K::CaptureCheckFailed { kind, detail } => {
+            d.set_item("name", kind)?;
+            d.set_item("detail", detail)?;
+            "capture_check_failed"
+        }
+        K::OutputEpochAutoResolvedAsMidArc { orbit_id, detail } => {
+            d.set_item("orbit_id", orbit_id)?;
+            d.set_item("detail", detail)?;
+            "output_epoch_auto_resolved_as_mid_arc"
+        }
+        K::CovarianceTrustNotJudged { orbit_id, detail } => {
+            d.set_item("orbit_id", orbit_id)?;
+            d.set_item("detail", detail)?;
+            "covariance_trust_not_judged"
+        }
+        K::RadarRowUntestable {
+            row,
+            leverage,
+            minimal_detectable_bias,
+        } => {
+            d.set_item("row", row)?;
+            d.set_item("leverage", leverage)?;
+            d.set_item("minimal_detectable_bias", minimal_detectable_bias)?;
+            "radar_row_untestable"
+        }
+        K::RadarMisfitNotRemoved {
+            rows,
+            worst_q,
+            strikes,
+            tracks,
+        } => {
+            d.set_item("row_ids", rows)?;
+            d.set_item("worst_q", worst_q)?;
+            d.set_item("strikes", strikes)?;
+            d.set_item("tracks", tracks)?;
+            "radar_misfit_not_removed"
+        }
+        K::RadarRowsInseparable { rows, rho, tracks } => {
+            d.set_item("row_ids", rows)?;
+            d.set_item("rho", rho)?;
+            d.set_item("tracks", tracks)?;
+            "radar_rows_inseparable"
+        }
+        K::EveryRadarRowRemoved { rows } => {
+            d.set_item("row_ids", rows)?;
+            "every_radar_row_removed"
+        }
+        K::RadarBlundersAmbiguous {
+            removed,
+            coupled,
+            tracks,
+        } => {
+            d.set_item("row_ids", removed)?;
+            d.set_item("other_row_ids", coupled)?;
+            d.set_item("tracks", tracks)?;
+            "radar_blunders_ambiguous"
+        }
+        K::RadarRemovalsCouldBeMissingForce {
+            rows,
+            tracks,
+            chi2_every_row_in,
+            bar_every_row_in,
+            refine,
+        } => {
+            d.set_item("row_ids", rows)?;
+            d.set_item("tracks", tracks)?;
+            d.set_item("chi2_every_row_in", chi2_every_row_in)?;
+            d.set_item("bar_every_row_in", bar_every_row_in)?;
+            d.set_item("refine", refine)?;
+            "radar_removals_could_be_missing_force"
+        }
+        K::PriorUsedUntested {
+            orbit_id,
+            group_index,
+            axes_without_prior,
+        } => {
+            d.set_item("orbit_id", orbit_id)?;
+            d.set_item("group_index", group_index)?;
+            d.set_item("axes_without_prior", axes_without_prior)?;
+            "prior_used_untested"
+        }
+        K::Unrecognized => "unrecognized",
+        _ => {
+            return Err(PyValueError::new_err(
+                "the engine reported a warning kind these bindings do not name",
+            ));
+        }
+    };
+    d.set_item("kind", kind)?;
+    Ok(d)
+}
+
+/// The other solutions of a batch fit as dicts: `candidate`, `outcome`
+/// (snake_case) and the outcome's own fields, the delivered fit nested as
+/// `fit`.
+fn alternate_solutions_to_pylist<'py>(
+    py: Python<'py>,
+    alternates: &[empyrean::AlternateSolution],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for a in alternates {
+        let d = PyDict::new(py);
+        d.set_item("candidate", a.candidate)?;
+        match &a.outcome {
+            empyrean::AlternateOutcome::Delivered { fit, delta_chi2 } => {
+                d.set_item("outcome", "delivered")?;
+                d.set_item("delta_chi2", delta_chi2)?;
+                d.set_item("fit", determine_result_to_pydict(py, fit)?)?;
+            }
+            empyrean::AlternateOutcome::SameSolution { distance2 } => {
+                d.set_item("outcome", "same_solution")?;
+                d.set_item("distance2", distance2)?;
+            }
+            empyrean::AlternateOutcome::Refused { message, error } => {
+                d.set_item("outcome", "refused")?;
+                d.set_item("message", message)?;
+                if let Some(e) = error {
+                    d.set_item("error", format!("{e:?}"))?;
+                }
+            }
+            empyrean::AlternateOutcome::Unrecognized => {
+                d.set_item("outcome", "unrecognized")?;
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "the engine reported an alternate-solution outcome these bindings do not name",
+                ));
+            }
+        }
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+/// The fit's judgement of a wider (non-gravitational) fit as a dict. Every
+/// value the engine did not form is `None`, never zero.
+fn non_grav_significance_to_pydict<'py>(
+    py: Python<'py>,
+    s: &empyrean::NonGravSignificance,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("test", s.test.as_str())?;
+    d.set_item("statistic", s.statistic)?;
+    d.set_item("critical", s.critical)?;
+    d.set_item("level", s.level)?;
+    d.set_item("coefficients", s.coefficients)?;
+    d.set_item("scale", s.scale)?;
+    d.set_item("radar_scale", s.radar_scale)?;
+    d.set_item("cap", s.cap)?;
+    d.set_item("narrow_score", s.narrow_score)?;
+    d.set_item("wide_score", s.wide_score)?;
+    d.set_item("rows", s.rows)?;
+    d.set_item("coefficient_snr", s.coefficient_snr.to_vec())?;
+    d.set_item("unscored", s.unscored.map(|u| u.as_str()))?;
+    d.set_item("unscored_message", s.unscored_message.clone())?;
+    d.set_item("delivered", s.delivered)?;
+    Ok(d)
+}
+
+fn magnitude_to_pydict<'py>(
+    py: Python<'py>,
+    m: &empyrean::MagnitudeCheck,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("h", m.h)?;
+    d.set_item("sigma_h", m.sigma_h)?;
+    d.set_item("min_diameter_m", m.min_diameter_m)?;
+    d.set_item("max_a1", m.max_a1)?;
+    d.set_item("cr_area_to_mass", m.cr_area_to_mass)?;
+    Ok(d)
+}
+
+fn model_to_pydict<'py>(
+    py: Python<'py>,
+    m: &empyrean::CandidateModel,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("kind", m.name())?;
+    if let empyrean::CandidateModel::Radial(law) = m {
+        d.set_item("alpha", law.alpha)?;
+        d.set_item("r0", law.r0)?;
+        d.set_item("m", law.m)?;
+        d.set_item("n", law.n)?;
+        d.set_item("k", law.k)?;
+    }
+    Ok(d)
+}
+
+/// The captured-object record as a dict: nested `capture`, `candidates`,
+/// `test` and `delivered` dicts; every kind carries exactly its own fields.
+fn non_grav_selection_to_pydict<'py>(
+    py: Python<'py>,
+    s: &empyrean::NonGravSelection,
+) -> PyResult<Bound<'py, PyDict>> {
+    use empyrean::{
+        CandidateNonConvergence as N, CandidateOutcome as O, CandidateRefusal as R,
+        CaptureCheck as C,
+    };
+    let d = PyDict::new(py);
+    let cap = PyDict::new(py);
+    cap.set_item("kind", s.capture.name())?;
+    match &s.capture {
+        C::Bound {
+            body_naif_id,
+            epoch_mjd_tdb,
+            found,
+        } => {
+            cap.set_item("body_naif_id", body_naif_id)?;
+            cap.set_item("epoch_mjd_tdb", epoch_mjd_tdb)?;
+            cap.set_item("found", found.as_str())?;
+        }
+        C::Failed { kind, detail } => {
+            cap.set_item("failure", kind)?;
+            cap.set_item("detail", detail)?;
+        }
+        _ => {}
+    }
+    d.set_item("capture", cap)?;
+    let candidates = PyList::empty(py);
+    for c in &s.candidates {
+        let cd = PyDict::new(py);
+        cd.set_item("model", model_to_pydict(py, &c.model)?)?;
+        cd.set_item("outcome", c.outcome.name())?;
+        cd.set_item("fits", c.fits)?;
+        match &c.outcome {
+            O::Refused(r) => {
+                match r {
+                    R::StatisticsDisagree {
+                        likelihood_ratio,
+                        wald,
+                    } => {
+                        cd.set_item("refusal", "statistics_disagree")?;
+                        cd.set_item("likelihood_ratio", likelihood_ratio)?;
+                        cd.set_item("wald", wald)?;
+                    }
+                    R::ImplausibleMagnitude(m) => {
+                        cd.set_item("refusal", "implausible_magnitude")?;
+                        cd.set_item("magnitude", magnitude_to_pydict(py, m)?)?;
+                    }
+                    R::BrightnessUnknown { reason, detail } => {
+                        cd.set_item("refusal", "brightness_unknown")?;
+                        cd.set_item("reason", reason)?;
+                        cd.set_item("detail", detail)?;
+                    }
+                    R::Unscored { detail } => {
+                        cd.set_item("refusal", "unscored")?;
+                        cd.set_item("detail", detail)?;
+                    }
+                    R::CorrelationScaleUnavailable => {
+                        cd.set_item("refusal", "correlation_scale_unavailable")?;
+                    }
+                    _ => cd.set_item("refusal", "unrecognized")?,
+                };
+            }
+            O::DidNotConverge(n) => match n {
+                N::Fit { stage, detail } => {
+                    cd.set_item("non_convergence", "fit")?;
+                    cd.set_item("reason", stage)?;
+                    cd.set_item("detail", detail)?;
+                }
+                N::NotSettled { refits } => {
+                    cd.set_item("non_convergence", "not_settled")?;
+                    cd.set_item("refits", refits)?;
+                }
+                _ => cd.set_item("non_convergence", "unrecognized")?,
+            },
+            _ => {}
+        }
+        candidates.append(cd)?;
+    }
+    d.set_item("candidates", candidates)?;
+    d.set_item("gravity_only_fits", s.gravity_only_fits)?;
+    d.set_item("gravity_only_refit_improved", s.gravity_only_refit_improved)?;
+    d.set_item("solves", s.solves)?;
+    d.set_item("delivered", model_to_pydict(py, &s.delivered)?)?;
+    if let Some(t) = &s.test {
+        let td = PyDict::new(py);
+        td.set_item("likelihood_ratio", t.likelihood_ratio)?;
+        td.set_item("one_sided", t.one_sided)?;
+        td.set_item("c_hat_night", t.c_hat_night)?;
+        td.set_item("c_hat_month", t.c_hat_month)?;
+        td.set_item("c_hat", t.c_hat)?;
+        td.set_item("statistic", t.statistic)?;
+        td.set_item("wald", t.wald)?;
+        td.set_item("critical", t.critical)?;
+        td.set_item("level", t.level)?;
+        td.set_item("a1", t.a1)?;
+        td.set_item("sigma_a1", t.sigma_a1)?;
+        td.set_item("scale", t.scale)?;
+        td.set_item("radar_scale", t.radar_scale)?;
+        td.set_item("cap", t.cap)?;
+        td.set_item("rows", t.rows)?;
+        td.set_item("gravity_only_score", t.gravity_only_score)?;
+        td.set_item("radial_score", t.radial_score)?;
+        td.set_item(
+            "magnitude",
+            t.magnitude
+                .as_ref()
+                .map(|m| magnitude_to_pydict(py, m))
+                .transpose()?,
+        )?;
+        d.set_item("test", td)?;
+    }
+    Ok(d)
+}
+
+/// One geodesic decline as a dict: its `kind` and exactly the fields that
+/// kind carries (the others are absent).
+fn geodesic_decline_to_pydict<'py>(
+    py: Python<'py>,
+    decline: &empyrean::GeodesicDecline,
+) -> PyResult<Bound<'py, PyDict>> {
+    use empyrean::GeodesicDecline as G;
+    let d = PyDict::new(py);
+    d.set_item("kind", decline.name())?;
+    match decline {
+        G::NotStalled {
+            stall_trials,
+            threshold,
+        } => {
+            d.set_item("stall_trials", stall_trials)?;
+            d.set_item("threshold", threshold)?;
+        }
+        G::ForceModelParametersSolved { width } => d.set_item("width", width)?,
+        G::StepBelowStateResolution | G::SystemUnavailable | G::NoCommittedGeometry => {}
+        G::ObservationPastImpact {
+            epoch_mjd_tdb,
+            impact_epoch_mjd_tdb,
+            body_naif_id,
+        } => {
+            d.set_item("epoch_mjd_tdb", epoch_mjd_tdb)?;
+            d.set_item("impact_epoch_mjd_tdb", impact_epoch_mjd_tdb)?;
+            d.set_item("body_naif_id", body_naif_id)?;
+        }
+        G::ObservationPinnedStateWithoutBpc {
+            epoch_mjd_tdb,
+            impact_epoch_mjd_tdb,
+            body_naif_id,
+            bpc_loaded,
+        } => {
+            d.set_item("epoch_mjd_tdb", epoch_mjd_tdb)?;
+            d.set_item("impact_epoch_mjd_tdb", impact_epoch_mjd_tdb)?;
+            d.set_item("body_naif_id", body_naif_id)?;
+            d.set_item("bpc_loaded", bpc_loaded)?;
+        }
+        G::ObservationBeforeEgress {
+            epoch_mjd_tdb,
+            egress_epoch_mjd_tdb,
+            body_naif_id,
+        } => {
+            d.set_item("epoch_mjd_tdb", epoch_mjd_tdb)?;
+            d.set_item("egress_epoch_mjd_tdb", egress_epoch_mjd_tdb)?;
+            d.set_item("body_naif_id", body_naif_id)?;
+        }
+        G::ObservationPinnedStateBeforeEgressWithoutBpc {
+            epoch_mjd_tdb,
+            egress_epoch_mjd_tdb,
+            body_naif_id,
+            bpc_loaded,
+        } => {
+            d.set_item("epoch_mjd_tdb", epoch_mjd_tdb)?;
+            d.set_item("egress_epoch_mjd_tdb", egress_epoch_mjd_tdb)?;
+            d.set_item("body_naif_id", body_naif_id)?;
+            d.set_item("bpc_loaded", bpc_loaded)?;
+        }
+    }
+    Ok(d)
+}
+
+/// The removal schedule as a dict: `kind` and, for a simultaneous schedule,
+/// its pass and the counts the engine chose it on (`None` when the caller set it).
+fn rejection_schedule_to_pydict<'py>(
+    py: Python<'py>,
+    r: &empyrean::RejectionScheduleRun,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("kind", r.tag())?;
+    if let empyrean::RejectionScheduleRun::Simultaneous {
+        from_pass,
+        violators_before,
+        violators_after,
+    } = r
+    {
+        d.set_item("from_pass", from_pass)?;
+        d.set_item("violators_before", violators_before)?;
+        d.set_item("violators_after", violators_after)?;
+    }
+    Ok(d)
+}
+
+fn nuisance_covariance_to_pydict<'py>(
+    py: Python<'py>,
+    c: &empyrean::NuisanceCovariance,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let cols = PyList::empty(py);
+    for col in &c.columns {
+        let cd = PyDict::new(py);
+        cd.set_item("kind", col.kind.as_str())?;
+        cd.set_item("window_index", col.window_index)?;
+        cd.set_item("obs_code", col.obs_code.clone())?;
+        cd.set_item("unit", col.unit.as_str())?;
+        cols.append(cd)?;
+    }
+    d.set_item("columns", cols)?;
+    d.set_item("packed", c.packed.clone())?;
+    d.set_item("solved_cross", c.solved_cross.clone())?;
+    d.set_item("solved_width", c.solved_width)?;
+    Ok(d)
+}
+
+fn tt_minus_ut1_offset_to_pydict<'py>(
+    py: Python<'py>,
+    o: &empyrean::TTMinusUT1Offset,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("window_index", o.window_index)?;
+    d.set_item("window_start_mjd_ut", o.window_start_mjd_ut)?;
+    d.set_item("window_end_mjd_ut", o.window_end_mjd_ut)?;
+    d.set_item("offset_s", o.offset_s)?;
+    d.set_item("sigma_s", o.sigma_s)?;
+    d.set_item("prior_sigma_s", o.prior_sigma_s)?;
+    d.set_item("model_sigma_s", o.model_sigma_s)?;
+    d.set_item("common_fraction", o.common_fraction)?;
+    d.set_item("correlation_series", o.correlation_series.clone())?;
+    d.set_item("correlation_resolution_days", o.correlation_resolution_days)?;
+    d.set_item("n_rows", o.n_rows)?;
+    d.set_item("n_rows_fit", o.n_rows_fit)?;
+    d.set_item("significance", o.significance)?;
+    d.set_item("method", o.method.clone())?;
+    d.set_item("orbit_conditioning", o.orbit_conditioning.as_str())?;
+    d.set_item("nuisance_column", o.nuisance_column)?;
+    Ok(d)
+}
+
+/// The fit's re-feedable force records and whole joint on a result dict under
+/// `prefix` (`orbit_` for the delivered orbit, `fitted_` for the fit).
+fn add_fit_orbit_records(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    o: &empyrean::Orbit,
+    prefix: &str,
+) -> PyResult<()> {
+    if o.a1 != 0.0 || o.a2 != 0.0 || o.a3 != 0.0 {
+        dict.set_item(format!("{prefix}a1"), o.a1)?;
+        dict.set_item(format!("{prefix}a2"), o.a2)?;
+        dict.set_item(format!("{prefix}a3"), o.a3)?;
+        dict.set_item(format!("{prefix}ng_alpha"), o.ng_alpha)?;
+        dict.set_item(format!("{prefix}ng_r0"), o.ng_r0)?;
+        dict.set_item(format!("{prefix}ng_m"), o.ng_m)?;
+        dict.set_item(format!("{prefix}ng_n"), o.ng_n)?;
+        dict.set_item(format!("{prefix}ng_k"), o.ng_k)?;
+        if let Some(dt) = o.non_grav_dt {
+            dict.set_item(format!("{prefix}non_grav_dt"), dt)?;
+        }
+        // The fitted non-grav 3×3 covariance now rides the orbit's packed
+        // joint (its Marsden axes), emitted once below.
+    }
+    // Fitted / carried SRP slot: absolute AMRAT + fixed Cr, plus the
+    // fitted AMRAT posterior variance when AMRAT was solved. Independent of
+    // the Marsden non-grav above (a State+AMRAT fit has no A1/A2/A3), so
+    // this is deliberately outside that block: a solved-AMRAT orbit
+    // re-feeds its SRP slot into propagate / refine.
+    if let Some(srp) = o.srp {
+        dict.set_item(format!("{prefix}srp_amrat"), srp.amrat)?;
+        dict.set_item(format!("{prefix}srp_cr"), srp.cr)?;
+        // The fitted AMRAT posterior variance now rides the packed joint
+        // (its AMRAT axis), emitted once below.
+    }
+    // The fit's whole joint, the same matrix whose state block is
+    // `covariance` below. Emitted through the same per-row packed-joint
+    // shape a propagated state uses, so a fitted orbit and a propagated
+    // one re-feed by the identical transcription.
+    let mut joint = JointColumns::with_capacity(1);
+    joint.push(o.covariance.clone());
+    joint.set_on(py, dict, prefix)?;
+    Ok(())
+}
+
+/// One `AutoRowBasis` as the dict the Python layer reads: the base rung, the
+/// window and what climbed the row.
+fn fill_auto_basis_dict(
+    py: Python<'_>,
+    rd: &Bound<'_, PyDict>,
+    b: &empyrean::AutoRowBasis,
+) -> PyResult<()> {
+    rd.set_item("base", b.base.name())?;
+    if let Some(w) = b.window {
+        rd.set_item("window_index", w)?;
+    }
+    match &b.climb {
+        None => {}
+        Some(empyrean::AutoClimbTrigger::RowVerdict) => {
+            rd.set_item("climb", "row_verdict")?;
+        }
+        Some(empyrean::AutoClimbTrigger::RowsPastPossibleDestruction {
+            encounter_epoch,
+            body,
+            destruction_probability,
+            destruction_probability_upper,
+        }) => {
+            rd.set_item("climb", "rows_past_possible_destruction")?;
+            rd.set_item(
+                "climb_encounter_epoch_mjd_tdb",
+                encounter_epoch.mjd_tdb().map_err(to_pyerr)?,
+            )?;
+            rd.set_item("climb_body", body.to_string())?;
+            rd.set_item("climb_destruction_probability", *destruction_probability)?;
+            rd.set_item(
+                "climb_destruction_probability_upper",
+                *destruction_probability_upper,
+            )?;
+        }
+        Some(empyrean::AutoClimbTrigger::DestructionProbabilityNotMeasured {
+            encounter_epoch,
+            body,
+        }) => {
+            rd.set_item("climb", "destruction_probability_not_measured")?;
+            rd.set_item(
+                "climb_encounter_epoch_mjd_tdb",
+                encounter_epoch.mjd_tdb().map_err(to_pyerr)?,
+            )?;
+            rd.set_item("climb_body", body.to_string())?;
+        }
+        Some(empyrean::AutoClimbTrigger::ComponentVerdict { component, index }) => {
+            rd.set_item("climb", "component_verdict")?;
+            rd.set_item("climb_component", *component)?;
+            if let Some(i) = index {
+                let nd = expansion_index_to_pydict(py, i)?;
+                rd.set_item("climb_index_verdict", nd.get_item("verdict")?)?;
+                rd.set_item("climb_index_kind", nd.get_item("kind")?)?;
+                rd.set_item("climb_index_first", nd.get_item("first")?)?;
+                rd.set_item("climb_index_second", nd.get_item("second")?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How the orbit was delivered: the fit's epoch, solved or transported, the
+/// first moment and the destruction probability at each encounter.
+fn add_delivery_to_dict(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    result: &empyrean::DetermineResult,
+) -> PyResult<()> {
+    dict.set_item("fit_epoch", result.fit_epoch.mjd_tdb().map_err(to_pyerr)?)?;
+    let d = PyDict::new(py);
+    match &result.delivery {
+        empyrean::Delivery::Solved => {
+            d.set_item("transported", false)?;
+        }
+        empyrean::Delivery::Transported {
+            kind,
+            auto_basis,
+            possible_destructions,
+        } => {
+            d.set_item("transported", true)?;
+            d.set_item("kind", covariance_kind_to_u8(*kind))?;
+            if let Some(b) = auto_basis {
+                let rd = PyDict::new(py);
+                fill_auto_basis_dict(py, &rd, b)?;
+                d.set_item("auto_basis", rd)?;
+            }
+            let list = PyList::empty(py);
+            for p in possible_destructions {
+                let pd = PyDict::new(py);
+                pd.set_item("body", p.body.to_string())?;
+                pd.set_item(
+                    "encounter_epoch",
+                    p.encounter_epoch.mjd_tdb().map_err(to_pyerr)?,
+                )?;
+                pd.set_item("destruction_probability", p.destruction_probability)?;
+                pd.set_item(
+                    "destruction_probability_upper",
+                    p.destruction_probability_upper,
+                )?;
+                list.append(pd)?;
+            }
+            d.set_item("possible_destructions", list)?;
+        }
+        other => {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "this build has no name for the delivery {other:?}"
+            )));
+        }
+    }
+    dict.set_item("delivery", d)?;
+    if let Some(m) = &result.covariance_mean_offset {
+        dict.set_item("covariance_mean_offset", m.to_vec())?;
+    }
+    Ok(())
+}
+
 fn determine_result_to_pydict<'py>(
     py: Python<'py>,
     result: &empyrean::DetermineResult,
@@ -8860,42 +11819,24 @@ fn determine_result_to_pydict<'py>(
     // Fitted **absolute** non-grav so the Python orbit is re-feedable
     // (A1/A2/A3 + g(r) exponents + optional thermal-lag dt). Mirrors the
     // re-feedable `Orbit` the Rust wrapper now returns.
-    {
-        let o = &result.orbit;
-        if o.a1 != 0.0 || o.a2 != 0.0 || o.a3 != 0.0 {
-            dict.set_item("orbit_a1", o.a1)?;
-            dict.set_item("orbit_a2", o.a2)?;
-            dict.set_item("orbit_a3", o.a3)?;
-            dict.set_item("orbit_ng_alpha", o.ng_alpha)?;
-            dict.set_item("orbit_ng_r0", o.ng_r0)?;
-            dict.set_item("orbit_ng_m", o.ng_m)?;
-            dict.set_item("orbit_ng_n", o.ng_n)?;
-            dict.set_item("orbit_ng_k", o.ng_k)?;
-            if let Some(dt) = o.non_grav_dt {
-                dict.set_item("orbit_non_grav_dt", dt)?;
-            }
-            // The fitted non-grav 3×3 covariance now rides the orbit's packed
-            // joint (its Marsden axes), emitted once below.
-        }
-        // Fitted / carried SRP slot — absolute AMRAT + fixed Cr, plus the
-        // fitted AMRAT posterior variance when AMRAT was solved. Independent of
-        // the Marsden non-grav above (a State+AMRAT fit has no A1/A2/A3), so
-        // this is deliberately outside that block: a solved-AMRAT orbit
-        // re-feeds its SRP slot into propagate / refine.
-        if let Some(srp) = o.srp {
-            dict.set_item("orbit_srp_amrat", srp.amrat)?;
-            dict.set_item("orbit_srp_cr", srp.cr)?;
-            // The fitted AMRAT posterior variance now rides the packed joint
-            // (its AMRAT axis), emitted once below.
-        }
-        // The fit's whole joint — the same matrix whose state block is
-        // `covariance` below. Emitted through the same per-row packed-joint
-        // shape a propagated state uses, so a fitted orbit and a propagated
-        // one re-feed by the identical transcription.
-        let mut joint = JointColumns::with_capacity(1);
-        joint.push(o.covariance.clone());
-        joint.set_on(py, &dict, "orbit_")?;
-    }
+    add_fit_orbit_records(py, &dict, &result.orbit, "orbit_")?;
+    add_propagated_to_dict(&dict, "", "", &result.posterior_state(), "fitted_")?;
+    add_fit_orbit_records(py, &dict, &result.posterior, "fitted_")?;
+    dict.set_item("fitted_elements", result.posterior.state.elements.to_vec())?;
+    add_delivery_to_dict(py, &dict, result)?;
+    // The representation the fit was delivered in and its elements (angles in
+    // degrees), the same basis the covariance joint above is stated in. The
+    // Cartesian snapshot above is always present beside them.
+    dict.set_item(
+        "orbit_representation",
+        match result.orbit.state.representation {
+            empyrean::Representation::Cartesian => "cartesian",
+            empyrean::Representation::Keplerian => "keplerian",
+            empyrean::Representation::Cometary => "cometary",
+            empyrean::Representation::Spherical => "spherical",
+        },
+    )?;
+    dict.set_item("orbit_elements", result.orbit.state.elements.to_vec())?;
     add_residuals_to_dict(&dict, &result.residuals)?;
     add_summary_to_dict(&dict, &result.summary, "summary_")?;
     add_acceptability_to_dict(&dict, &result.acceptability, "acceptability_")?;
@@ -8913,7 +11854,7 @@ fn determine_result_to_pydict<'py>(
     )?;
     // How the solve that produced the published state stopped, and how
     // far from stationary it was when it did. An absent reading omits
-    // its key entirely rather than emitting 0 / NaN — the loud-None
+    // its key entirely rather than emitting 0 / NaN; the loud-None
     // contract the wide-fitting surface already follows.
     if let Some(stop) = result.termination {
         dict.set_item("termination", stop.as_str())?;
@@ -8989,7 +11930,7 @@ fn determine_result_to_pydict<'py>(
     }
     if !result.thrust_delta_m_per_s.is_empty() {
         // DECLARED-indexed, and an unsolved burn is null rather than a
-        // zero vector — a zero would read as a fitted correction of
+        // zero vector; a zero would read as a fitted correction of
         // exactly zero. Shares one index space with the posterior
         // covariances and the dispositions below.
         let thrust: Vec<Option<Vec<f64>>> = result
@@ -9010,7 +11951,15 @@ fn determine_result_to_pydict<'py>(
     // The partition the fit actually ran, and the warnings it raised
     // about covariance it was given and did not use.
     let disp = PyDict::new(py);
-    disp.set_item("marsden", result.dispositions.marsden.as_tag())?;
+    disp.set_item(
+        "marsden",
+        result
+            .dispositions
+            .marsden
+            .iter()
+            .map(|m| m.as_tag())
+            .collect::<Vec<_>>(),
+    )?;
     disp.set_item("dt", result.dispositions.dt.as_tag())?;
     disp.set_item("amrat", result.dispositions.amrat.as_tag())?;
     disp.set_item(
@@ -9023,11 +11972,105 @@ fn determine_result_to_pydict<'py>(
             .collect::<Vec<_>>(),
     )?;
     dict.set_item("dispositions", disp)?;
+    dict.set_item("orbit_dv_corrections", result.orbit_dv_corrections.clone())?;
     dict.set_item("warnings", result.warnings.clone())?;
+    let typed = PyList::empty(py);
+    for w in &result.od_warnings {
+        typed.append(od_warning_to_pydict(py, w)?)?;
+    }
+    dict.set_item("od_warnings", typed)?;
+    dict.set_item(
+        "not_debiased_counts",
+        not_debiased_counts_to_pylist(py, &result.not_debiased)?,
+    )?;
+    // The fit's record of how it decided. Absent where the engine formed
+    // no judgement or the fit carries no nuisance parameter.
+    if let Some(sig) = &result.non_grav_significance {
+        dict.set_item(
+            "non_grav_significance",
+            non_grav_significance_to_pydict(py, sig)?,
+        )?;
+    }
+    if let Some(sel) = &result.non_grav_selection {
+        dict.set_item("non_grav_selection", non_grav_selection_to_pydict(py, sel)?)?;
+    }
+    if let Some(c) = &result.cr_area_to_mass {
+        dict.set_item("cr_area_to_mass", c.value)?;
+        dict.set_item("cr_area_to_mass_sigma", c.sigma)?;
+    }
+    dict.set_item("geodesic_decline_count", result.geodesic_declines.count)?;
+    if let Some(last) = &result.geodesic_declines.last {
+        dict.set_item(
+            "geodesic_decline_last",
+            geodesic_decline_to_pydict(py, last)?,
+        )?;
+    }
+    dict.set_item(
+        "rejection_schedule",
+        rejection_schedule_to_pydict(py, &result.rejection_schedule)?,
+    )?;
+    dict.set_item("prior_outcome", result.prior_outcome.as_str())?;
+    dict.set_item("rejection_enabled", result.rejection_enabled)?;
+    dict.set_item(
+        "rejection_kind",
+        match result.rejection_kind {
+            empyrean::DeliveredRejectionKind::Known(empyrean::RejectionKind::Adaptive) => {
+                "adaptive".to_string()
+            }
+            empyrean::DeliveredRejectionKind::Known(empyrean::RejectionKind::CMC2003) => {
+                "cmc2003".to_string()
+            }
+            empyrean::DeliveredRejectionKind::Known(empyrean::RejectionKind::Blunder) => {
+                "blunder".to_string()
+            }
+            empyrean::DeliveredRejectionKind::Unknown(tag) => format!("unrecognized({tag})"),
+        },
+    )?;
+    {
+        let used = &result.weighting_used;
+        let w = PyDict::new(py);
+        w.set_item("table", used.table.name())?;
+        w.set_item(
+            "table_revision",
+            match used.table {
+                empyrean::WeightingTable::Empyrean { revision } => Some(revision),
+                _ => None,
+            },
+        )?;
+        w.set_item("sigma_policy", used.sigma_policy.name())?;
+        match &used.nightly {
+            Some(n) => {
+                let nd = PyDict::new(py);
+                nd.set_item("scheme", n.scheme.name())?;
+                nd.set_item("scope", n.scope.name())?;
+                nd.set_item("max_gap_days", n.max_gap_days)?;
+                w.set_item("nightly", nd)?;
+            }
+            None => w.set_item("nightly", py.None())?,
+        }
+        dict.set_item("weighting_used", w)?;
+    }
+    if let Some(c) = &result.nuisance_covariance {
+        dict.set_item("nuisance_covariance", nuisance_covariance_to_pydict(py, c)?)?;
+    }
+    let offsets = PyList::empty(py);
+    for o in &result.tt_minus_ut1_offsets {
+        offsets.append(tt_minus_ut1_offset_to_pydict(py, o)?)?;
+    }
+    dict.set_item("tt_minus_ut1_offsets", offsets)?;
+    fit_path::add_fit_path(py, &dict, result)?;
+    // Present (possibly empty) only where the engine looked for other
+    // solutions; absent on a path that does not.
+    if let Some(alternates) = &result.alternate_solutions {
+        dict.set_item(
+            "alternate_solutions",
+            alternate_solutions_to_pylist(py, alternates)?,
+        )?;
+    }
     if let Some(f) = result.dv_frame {
         let fs = match f {
             empyrean::Frame::ICRF => "icrf",
-            empyrean::Frame::EclipticJ2000 => "eclipticj2000",
+            empyrean::Frame::EclipticJ2000 => "ecliptic_j2000",
             empyrean::Frame::ITRF93 => "itrf93",
         };
         dict.set_item("dv_frame", fs)?;
@@ -9035,7 +12078,7 @@ fn determine_result_to_pydict<'py>(
     if let Some(p) = &result.photometry {
         dict.set_item("photometry", photometry_to_dict(py, p)?)?;
     }
-    // Covariance-trust verdict — key omitted entirely when the call path
+    // Covariance-trust verdict: key omitted entirely when the call path
     // ran no trust gate (absence of a verdict is not trust).
     if let Some(trust) = &result.covariance_trust {
         let t = PyDict::new(py);
@@ -9083,7 +12126,7 @@ fn determine_result_to_pydict<'py>(
         }
         dict.set_item("covariance_trust", t)?;
     }
-    // Stall delivery — key omitted entirely on the ordinary path, where
+    // Stall delivery: key omitted entirely on the ordinary path, where
     // the solver met one of its own criteria and there is no stall to
     // describe.
     if let Some(sd) = &result.stall_delivery {
@@ -9113,11 +12156,13 @@ fn _empyrean_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_transform_coordinates, m)?)?;
     m.add_function(wrap_pyfunction!(_transform_orbits, m)?)?;
     m.add("PushError", m.py().get_type::<PushError>())?;
+    m.add("AdesParseError", m.py().get_type::<AdesParseError>())?;
     m.add_function(wrap_pyfunction!(_query_sbdb, m)?)?;
     m.add_function(wrap_pyfunction!(_query_horizons, m)?)?;
     m.add_function(wrap_pyfunction!(_query_horizons_vectors, m)?)?;
     m.add_function(wrap_pyfunction!(_query_observations, m)?)?;
     m.add_function(wrap_pyfunction!(_query_radar, m)?)?;
+    m.add_function(wrap_pyfunction!(_default_epsilons, m)?)?;
     m.add_function(wrap_pyfunction!(_propagate, m)?)?;
     m.add_function(wrap_pyfunction!(_compute_impact_probabilities, m)?)?;
     m.add_function(wrap_pyfunction!(_compute_b_planes, m)?)?;
@@ -9145,6 +12190,7 @@ fn _empyrean_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_write_ephemeris_json, m)?)?;
     m.add_function(wrap_pyfunction!(_write_ephemeris_csv, m)?)?;
     m.add_function(wrap_pyfunction!(_write_events_parquet, m)?)?;
+    m.add_function(wrap_pyfunction!(_encounter_enum_names, m)?)?;
     m.add_function(wrap_pyfunction!(_write_events_json, m)?)?;
     m.add_function(wrap_pyfunction!(_write_events_csv, m)?)?;
     m.add_function(wrap_pyfunction!(_write_residuals_parquet, m)?)?;

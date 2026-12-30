@@ -15,14 +15,15 @@ if TYPE_CHECKING:
 from empyrean._convert import (
     _COORD_TYPE_MAP,
     AnyOrbits,
+    carried_values,
     coordinates_to_arrays,
     extract_joint_wire,
+    extract_non_grav,
     extract_photometry,
     extract_srp,
     int_to_frame,
     joint_from_result,
     naif_to_origin,
-    validate_non_grav_marsden_only,
 )
 from empyrean.coordinates.coordinates import CartesianCoordinates
 from empyrean.coordinates.covariance import (
@@ -32,6 +33,7 @@ from empyrean.coordinates.covariance import _CovarianceTable
 from empyrean.coordinates.epoch import Epochs, _echo_epochs, _empty_in_scale, _epochs_mjd_tdb
 from empyrean.orbits.joint import _KIND_BY_CODE
 from empyrean.orbits.orbits import CartesianOrbits
+from empyrean.propagation.auto import build_auto
 from empyrean.propagation.config import (
     _DATACLASS_TO_INT,
     _FORCE_MODEL_TO_INT,
@@ -45,26 +47,42 @@ from empyrean.propagation.config import (
     UncertaintyMethod,
     _uncertainty_method_params,
 )
+from empyrean.propagation.encounters import build_encounter_points
 from empyrean.propagation.events import (
     AtmosphericEntries,
     AtmosphericExits,
+    Bifurcations,
+    CapturedAtEpochs,
     CaptureEnds,
+    CaptureEpisodes,
+    CapturePeriapses,
     CaptureStarts,
+    CentralPeriapses,
+    ChaoticRegions,
     CloseApproachEnds,
     CloseApproachStarts,
     CovarianceRegimeChanges,
+    EphemerisOverlaps,
     EventConfig,
     Events,
     EventSummary,
+    HighNonlinearities,
+    HighSensitivities,
     Impacts,
+    Keyholes,
+    NominalEncounters,
     Periapses,
     PossibleImpacts,
+    SampledContactsOutsideEncounters,
     ShadowEntries,
     ShadowExits,
+    SurfaceExits,
 )
 from empyrean.propagation.mixtures import build_mixture_chains
 from empyrean.propagation.result import PropagationResult
-from empyrean.propagation.status import build_orbit_statuses
+from empyrean.propagation.row_refusals import build_row_refusals
+from empyrean.propagation.status import OrbitOutcome, OrbitStatuses, build_orbit_statuses
+from empyrean.propagation.warnings import build_propagation_warnings
 
 # Quivr event sub-tables share the build helpers below; the helpers
 # return the same concrete table subclass they are handed.
@@ -90,7 +108,7 @@ def propagate(
     # Any of these will populate a fresh PropagationConfig when `config`
     # isn't supplied. Ignored when `config` is passed.
     #
-    # Sugar mirrors top-level `PropagationConfig` fields only — knobs
+    # Sugar mirrors top-level `PropagationConfig` fields only: knobs
     # nested under `config.advanced` (`epsilon`, step bounds, loop
     # guards) are deliberately not surfaced here. Reaching for those
     # means you're tuning the integrator itself, which is a structured-
@@ -137,8 +155,9 @@ def propagate(
         an enum / string (default parameters) or a parameterized
         dataclass (:class:`SigmaPoint`, :class:`MonteCarlo`,
         :class:`GaussianMixture`, :class:`Auto`). Ignored if ``config`` is
-        given. Pass :class:`Auto` (rather than the bare ``AUTO`` enum) to
-        tune the per-close-approach κ band edges and AGM knobs.
+        given. :class:`Auto` takes no arguments: ``Auto()``, the bare ``AUTO``
+        enum and ``"auto"`` select the same method, and its band edges and
+        mixture knobs are not settable from Python.
 
         All six methods run in :func:`propagate`:
 
@@ -153,8 +172,8 @@ def propagate(
           Monte-Carlo impact probability on the
           :attr:`~empyrean.PossibleImpacts.ip_mc` column of any
           possible-impact event. It also publishes the per-epoch
-          ensemble covariance — the centered sample second moment about
-          the ensemble mean — read back tagged ``monte_carlo`` with the
+          ensemble covariance (the centered sample second moment about
+          the ensemble mean) read back tagged ``monte_carlo`` with the
           run's seed.
 
           Two absences are honest rather than missing. Below a floor of
@@ -163,8 +182,7 @@ def propagate(
           fewer is rank-deficient by construction. The engine names that
           case with a warning the propagate path cannot yet surface at
           this layer, so from Python the sub-floor case is visible only
-          as the absent (all-NaN) covariance — see
-          ``bd empyrean-snr0w``. And a run seeded from system entropy
+          as the absent (all-NaN) covariance. And a run seeded from system entropy
           (``MonteCarlo(seed=None)``) publishes its covariance with a
           **null** seed, never ``0``: that ensemble is not reproducible
           by construction, and ``0`` is a real, reproducible seed.
@@ -173,7 +191,7 @@ def propagate(
           mixture-corrected impact probability. Away from encounters the
           output-state covariance is the linear ``Φ·Σ·Φᵀ`` mapping (like
           ``SECOND_ORDER``), so for a well-determined object it reads back
-          very close to ``FIRST_ORDER`` (tagged ``linear``) — that is
+          very close to ``FIRST_ORDER`` (tagged ``linear``); that is
           expected, not a bug.
 
           The mixture components themselves come back on
@@ -216,7 +234,7 @@ def propagate(
         :attr:`~empyrean.PropagationResult.tagged_covariance` table is
         populated and
         :meth:`~empyrean.PropagationResult.tagged_covariance_series`
-        becomes usable. Off by default — the readback recomputes the
+        becomes usable. Off by default: the readback recomputes the
         resolved kind per orbit, so it isn't free.
     thrust_arcs : sequence of ThrustParams or None, optional
         Structured continuous-thrust / finite-burn input, one entry per
@@ -251,7 +269,7 @@ def propagate(
     non-zero even when the input was block-diagonal, because propagation
     itself generates that correlation, so a second leg handed only the
     ``6x6`` reports a tighter uncertainty than the first leg supports. A
-    row with no joint is null, never zero — an absent covariance and a
+    row with no joint is null, never zero: an absent covariance and a
     measured zero covariance are different claims.
 
     Raises
@@ -281,7 +299,7 @@ def propagate(
     """
     from empyrean._empyrean_rs import _propagate
 
-    # Refused here, at the entry point, before any orbit is marshaled —
+    # Refused here, at the entry point, before any orbit is marshaled:
     # a bare array is a caller error, not a modelling result.
     times_mjd_tdb = _epochs_mjd_tdb(epochs, "propagate() epochs")
     # Results come back in the scale the caller requested: propagated states
@@ -352,69 +370,10 @@ def propagate(
     else:
         object_ids = [""] * len(orbits)
 
-    # Non-grav parameters
-    n = len(orbits)
-    # NonGravParams is Marsden-only; reject a stray model='srp' / cr before
-    # marshaling (SRP rides its own slot, extracted below).
-    validate_non_grav_marsden_only(orbits)
+    # The Marsden force slot (coefficients, g(r) law, time delay) and the
+    # radiation-pressure slot.
+    ng = extract_non_grav(orbits)
     has_srp, srp_amrat, srp_cr = extract_srp(orbits)
-    non_grav_dts: np.ndarray | None = None
-    # g(r) Marsden–Sekanina exponents. Passed only when a non-default g(r)
-    # is present (any non-zero α/r0/m/n/k); all-zero is the inverse-square
-    # asteroid default that the engine applies without a marshal.
-    ng_alphas: np.ndarray | None = None
-    ng_r0s: np.ndarray | None = None
-    ng_ms: np.ndarray | None = None
-    ng_ns: np.ndarray | None = None
-    ng_ks: np.ndarray | None = None
-    if orbits.non_grav is not None:
-        ng = orbits.non_grav
-        # Handle nullable columns: fill None with 0.0
-        a1s = np.asarray(ng.a1.to_numpy(zero_copy_only=False), dtype=np.float64)
-        a2s = np.asarray(ng.a2.to_numpy(zero_copy_only=False), dtype=np.float64)
-        a3s = np.asarray(ng.a3.to_numpy(zero_copy_only=False), dtype=np.float64)
-        a1s = np.nan_to_num(a1s, nan=0.0)
-        a2s = np.nan_to_num(a2s, nan=0.0)
-        a3s = np.nan_to_num(a3s, nan=0.0)
-        # SBDB non-grav DT (days). NaN entries → no delay; pass the
-        # whole array only when at least one row populated, so the
-        # asteroid-only case avoids an FFI marshal.
-        dt_col = np.asarray(ng.dt.to_numpy(zero_copy_only=False), dtype=np.float64)
-        if np.isfinite(dt_col).any():
-            non_grav_dts = dt_col
-        # g(r) exponents — carry the comet Marsden–Sekanina g(r) so a fitted
-        # or SBDB comet orbit isn't silently propagated with inverse-square.
-        alpha_col = np.nan_to_num(
-            np.asarray(ng.alpha.to_numpy(zero_copy_only=False), dtype=np.float64), nan=0.0
-        )
-        r0_col = np.nan_to_num(
-            np.asarray(ng.r0.to_numpy(zero_copy_only=False), dtype=np.float64), nan=0.0
-        )
-        m_col = np.nan_to_num(
-            np.asarray(ng.m.to_numpy(zero_copy_only=False), dtype=np.float64), nan=0.0
-        )
-        n_col = np.nan_to_num(
-            np.asarray(ng.n.to_numpy(zero_copy_only=False), dtype=np.float64), nan=0.0
-        )
-        k_col = np.nan_to_num(
-            np.asarray(ng.k.to_numpy(zero_copy_only=False), dtype=np.float64), nan=0.0
-        )
-        if (
-            (alpha_col != 0).any()
-            or (r0_col != 0).any()
-            or (m_col != 0).any()
-            or (n_col != 0).any()
-            or (k_col != 0).any()
-        ):
-            ng_alphas = alpha_col
-            ng_r0s = r0_col
-            ng_ms = m_col
-            ng_ns = n_col
-            ng_ks = k_col
-    else:
-        a1s = np.zeros(n, dtype=np.float64)
-        a2s = np.zeros(n, dtype=np.float64)
-        a3s = np.zeros(n, dtype=np.float64)
 
     # Photometric parameters, including the optional 3x3 covariance
     # over (H, slope1, slope2). Gated like the non-grav covariance
@@ -430,7 +389,7 @@ def propagate(
     has_phot_cov: np.ndarray | None = has_phot_cov_arr if has_phot_cov_arr.any() else None
     phot_cov: np.ndarray | None = phot_cov_arr if has_phot_cov_arr.any() else None
 
-    # The orbit's packed joint — the single covariance home. Passed through
+    # The orbit's packed joint: the single covariance home. Passed through
     # only when a row carries one, so a StateAndNonGrav-fitted orbit re-fed
     # into propagate keeps its full joint (the state-parameter correlation a
     # chained run needs), while a gravity-only batch marshals no joint at all.
@@ -459,18 +418,11 @@ def propagate(
     # the ephemeris and impact entry points also use, so the three paths cannot
     # drift apart. The tag dispatch below still owns type validation.
     (
-        sigma_n_sigma,
-        sigma_samples_per_plane,
         mc_n_samples,
         mc_seed,
         gm_threshold,
         gm_max_depth,
         gm_components_per_split,
-        auto_threshold_first,
-        auto_threshold_mixture,
-        auto_threshold_ip_skip,
-        auto_gmm_max_depth,
-        auto_gmm_components_per_split,
     ) = _uncertainty_method_params(uncertainty_method)
 
     if isinstance(uncertainty_method, (SigmaPoint, MonteCarlo, GaussianMixture, Auto)):
@@ -498,9 +450,10 @@ def propagate(
     thrust_arg: list[ThrustParams | None] | None = None
     if thrust_arcs is not None:
         thrust_arg = list(thrust_arcs)
-        if len(thrust_arg) != n:
+        if len(thrust_arg) != len(orbits):
             raise ValueError(
-                f"thrust_arcs must have one entry per orbit (got {len(thrust_arg)} for {n} orbits)"
+                "thrust_arcs must have one entry per orbit "
+                f"(got {len(thrust_arg)} for {len(orbits)} orbits)"
             )
 
     # ── Call Rust ─────────────────────────────────────────────
@@ -521,16 +474,16 @@ def propagate(
         times_mjd_tdb,
         fm_int,
         um_int,
-        a1s,
-        a2s,
-        a3s,
+        ng.a1,
+        ng.a2,
+        ng.a3,
         phot_h,
         phot_slope1,
         phot_model,
         num_threads=num_threads,
         epsilon=epsilon,
         thrust_arcs=thrust_arg,
-        non_grav_dts=non_grav_dts,
+        **ng.optional_arguments(),
         has_srp=has_srp,
         srp_amrat=srp_amrat,
         srp_cr=srp_cr,
@@ -542,37 +495,30 @@ def propagate(
         # actually computed; fed the 6x6 state block alone it reports a
         # tighter uncertainty than the first leg supports.
         covariance=joint_wire,
-        ng_alphas=ng_alphas,
-        ng_r0s=ng_r0s,
-        ng_ms=ng_ms,
-        ng_ns=ng_ns,
-        ng_ks=ng_ks,
-        # GaussianMixture (AGM) parameters — honored by the binding when
+        # GaussianMixture (AGM) parameters, honored by the binding when
         # uncertainty_method resolves to GAUSSIAN_MIXTURE (tag 5); benign
         # defaults otherwise.
         gm_threshold=gm_threshold,
         gm_max_depth=gm_max_depth,
         gm_components_per_split=gm_components_per_split,
-        sigma_n_sigma=sigma_n_sigma,
-        sigma_samples_per_plane=sigma_samples_per_plane,
         mc_n_samples=mc_n_samples,
         mc_seed=mc_seed,
-        # AUTO's caller-tunable κ band edges + AGM knobs. A
-        # default-constructed Auto() / "auto" lowers to the engine
-        # defaults, so the common path is unchanged; a parameterized
-        # Auto(...) takes effect instead of silently using defaults.
-        auto_threshold_first=auto_threshold_first,
-        auto_threshold_mixture=auto_threshold_mixture,
-        auto_threshold_ip_skip=auto_threshold_ip_skip,
-        auto_gmm_max_depth=auto_gmm_max_depth,
-        auto_gmm_components_per_split=auto_gmm_components_per_split,
         propagation_config_dict=config._to_wire_dict(),
         with_tagged_covariance=tagged_covariance,
         builtsystem=_builtsystem,
     )
 
+    # ── Per-input-orbit delivery status (always on) ───────────
+    # One row per input orbit, whether or not it delivered. A failed orbit
+    # is carried here rather than vanishing from a shorter states table.
+    status = build_orbit_statuses(result["outcomes"])
+
     # ── Build CartesianOrbits from result ─────────────────────
-    states = _build_cartesian_orbits(result, epochs)
+    # Each state row carries the forces and photometry of the orbit it came
+    # from, so the states are an orbit table any function takes as it is.
+    states = _build_cartesian_orbits(
+        result, epochs, carried_values(orbits, _source_rows(status, len(result["epochs"])))
+    )
     detected_events = _build_events(result, request_scale)
 
     # ── Build per-orbit StateSensitivity chains ───────────────
@@ -586,10 +532,7 @@ def propagate(
     # Empty table when nothing split.
     mixtures = build_mixture_chains(result, request_scale)
 
-    # ── Per-input-orbit delivery status (always on) ───────────
-    # One row per input orbit, whether or not it delivered. A failed orbit
-    # is carried here rather than vanishing from a shorter states table.
-    status = build_orbit_statuses(result["outcomes"])
+    auto_decisions, auto_windows, auto_row_bases = build_auto(result["auto"])
 
     return PropagationResult(
         states=states,
@@ -598,6 +541,12 @@ def propagate(
         tagged_covariance=tagged,
         mixtures=mixtures,
         status=status,
+        warnings=build_propagation_warnings(result["warnings"]),
+        auto_decisions=auto_decisions,
+        auto_windows=auto_windows,
+        auto_row_bases=auto_row_bases,
+        row_refusals=build_row_refusals(result["row_refusals"]),
+        encounters=build_encounter_points(result["encounters"], request_scale),
     )
 
 
@@ -706,8 +655,51 @@ def _build_state_sensitivity(
     )
 
 
-def _build_cartesian_orbits(result: dict[str, Any], request_epochs: Epochs) -> CartesianOrbits:
+def _source_rows(status: OrbitStatuses, n_rows: int) -> np.ndarray:
+    """For each of the ``n_rows`` state rows, the index of the input orbit it
+    belongs to, read from the engine's per-orbit blocks.
+
+    A delivered orbit's rows are the block ``[first_row, first_row +
+    num_rows)`` of the flat table; a failed orbit has none. Every row must
+    lie in exactly one block: anything else means the table and the status
+    disagree, and a state carrying another orbit's forces would be worse
+    than no state.
+    """
+    source = np.full(n_rows, -1, dtype=np.int64)
+    for index, (outcome, first, num) in enumerate(
+        zip(
+            status.outcome.to_pylist(),
+            status.first_row.to_pylist(),
+            status.num_rows.to_pylist(),
+            strict=True,
+        )
+    ):
+        if outcome != OrbitOutcome.DELIVERED.value or not num:
+            continue
+        block = source[first : first + num]
+        if first < 0 or first + num > n_rows or (block >= 0).any():
+            raise RuntimeError(
+                f"orbit {index}: the engine reports rows [{first}, {first + num}) of "
+                f"{n_rows}, which overlap another orbit or leave the table"
+            )
+        block[:] = index
+    if (source < 0).any():
+        raise RuntimeError(
+            f"the engine delivered state row {int(np.flatnonzero(source < 0)[0])} "
+            "that belongs to no input orbit"
+        )
+    return source
+
+
+def _build_cartesian_orbits(
+    result: dict[str, Any],
+    request_epochs: Epochs,
+    carried: dict[str, qv.Table],
+) -> CartesianOrbits:
     """Build CartesianOrbits from the Rust result dict.
+
+    ``carried`` holds, row for row, the force and photometry sub-tables of the
+    input orbits the rows came from (:func:`~empyrean._convert.carried_values`).
 
     The states are the requested propagation instants (orbit-major; a
     failed or short orbit simply delivers fewer rows), so each row's
@@ -741,7 +733,20 @@ def _build_cartesian_orbits(result: dict[str, Any], request_epochs: Epochs) -> C
 
     # Build covariance
     if out_has_cov.any():
+        # A row the engine delivered without a covariance (no covariance
+        # declared, or the row refused it) is null in every column, never a
+        # zero matrix.
         cov = CartesianCovariance.from_matrix(out_covariances)
+        if not out_has_cov.all():
+            cov = CartesianCovariance.from_kwargs(
+                **{
+                    name: pa.array(
+                        cov.column(name).to_numpy(zero_copy_only=False),
+                        mask=~out_has_cov.astype(bool),
+                    )
+                    for name in cov._cov_names
+                }
+            )
     else:
         cov = None
 
@@ -779,13 +784,14 @@ def _build_cartesian_orbits(result: dict[str, Any], request_epochs: Epochs) -> C
         "orbit_id": out_orbit_ids,
         "object_id": object_id_list,
         "coordinates": cart_coords,
+        **carried,
     }
 
     # The propagated packed joint. `coordinates.covariance` above is only the
     # derived state block: propagation generates state-parameter correlation
     # even from a block-diagonal input, so a chained run built on the 6x6
     # alone is a tighter claim than this leg supports. Attached only when the
-    # engine produced a joint — a gravity-only or parameter-free orbit leaves
+    # engine produced a joint: a gravity-only or parameter-free orbit leaves
     # the column unset rather than carrying rows of zeros.
     joint = joint_from_result(result)
     if joint is not None:
@@ -799,13 +805,68 @@ def _nullable_float(values: np.ndarray) -> pa.Array | np.ndarray:
     arr = np.asarray(values, dtype=np.float64)
     mask = np.isnan(arr)
     if mask.any():
-        return pa.array(arr.tolist(), type=pa.float64(), mask=mask)
+        return pa.array(arr, type=pa.float64(), mask=mask)
     return arr
 
 
 def _nullable_str_list(values: Sequence[str | None]) -> list[str | None]:
     """Convert a list of strings to a list with empty string -> None."""
     return [s if s else None for s in values]
+
+
+# Integer codes of the C ABI's flat event row, and their labels. A code
+# outside a table is refused.
+_CONTACT_KIND = {0: "surface", 1: "atmospheric_entry"}
+_SAMPLE_METHOD = {0: "sigma_point", 1: "monte_carlo"}
+_CONTACT_SURFACE = {0: "ellipsoid", 1: "sphere"}
+_UNATTRIBUTED_REASON = {
+    0: "no_nominal_close_approach",
+    1: "inside_nominal_capture",
+    2: "encounter_withheld",
+}
+_EPISODE_STATUS = {
+    0: "monte_carlo",
+    1: "withheld_not_an_estimator",
+    2: "withheld_no_resolved_draw",
+}
+_EXPANSION_VALIDITY = {
+    0: "assessed",
+    1: "no_curvature_propagated",
+    2: "curvature_not_retained",
+    3: "assessment_failed",
+    4: "position_block_not_positive_definite",
+    5: "velocity_block_not_positive_definite",
+    6: "both_blocks_not_positive_definite",
+}
+_KNOWN_EVENT_TYPES = frozenset(
+    {
+        "close_approach_start",
+        "close_approach_end",
+        "periapsis",
+        "impact",
+        "surface_exit",
+        "possible_impact",
+        "sampled_contact_outside_encounters",
+        "atmospheric_entry",
+        "atmospheric_exit",
+        "capture_start",
+        "capture_end",
+        "captured_at_epoch",
+        "capture_episode",
+        "capture_periapsis",
+        "shadow_entry",
+        "shadow_exit",
+        "covariance_regime_change",
+        "high_sensitivity",
+        "chaotic_region",
+        "high_nonlinearity",
+        "keyhole",
+        "bifurcation",
+        "central_periapse",
+        "ephemeris_overlap",
+        "nominal_encounter",
+    }
+)
 
 
 def _build_events(result: dict[str, Any], request_scale: str) -> Events:
@@ -842,6 +903,21 @@ def _build_events(result: dict[str, Any], request_scale: str) -> Events:
             shadow_entries=_empty_in_scale(ShadowEntries, request_scale),
             shadow_exits=_empty_in_scale(ShadowExits, request_scale),
             covariance_regime_changes=_empty_in_scale(CovarianceRegimeChanges, request_scale),
+            surface_exits=_empty_in_scale(SurfaceExits, request_scale),
+            sampled_contacts_outside_encounters=_empty_in_scale(
+                SampledContactsOutsideEncounters, request_scale
+            ),
+            captured_at_epochs=_empty_in_scale(CapturedAtEpochs, request_scale),
+            capture_episodes=_empty_in_scale(CaptureEpisodes, request_scale),
+            capture_periapses=_empty_in_scale(CapturePeriapses, request_scale),
+            high_sensitivities=_empty_in_scale(HighSensitivities, request_scale),
+            chaotic_regions=_empty_in_scale(ChaoticRegions, request_scale),
+            high_nonlinearities=_empty_in_scale(HighNonlinearities, request_scale),
+            keyholes=_empty_in_scale(Keyholes, request_scale),
+            bifurcations=_empty_in_scale(Bifurcations, request_scale),
+            central_periapses=_empty_in_scale(CentralPeriapses, request_scale),
+            ephemeris_overlaps=_empty_in_scale(EphemerisOverlaps, request_scale),
+            nominal_encounters=_empty_in_scale(NominalEncounters, request_scale),
         )
 
     orbit_ids = list(ev["orbit_ids"])
@@ -893,7 +969,7 @@ def _build_events(result: dict[str, Any], request_scale: str) -> Events:
     threshold_below = _ev_f("threshold_below")
     threshold_above = _ev_f("threshold_above")
 
-    # Cross-cutting summary table — every event lands here.
+    # Cross-cutting summary table: every event lands here.
     summary = EventSummary.from_kwargs(
         orbit_id=orbit_ids,
         object_id=_nullable_str_list(object_ids),
@@ -984,8 +1060,8 @@ def _build_events(result: dict[str, Any], request_scale: str) -> Events:
         # PossibleImpact probability payload is wired through the C ABI.
         # ip_second_order / nonlinearity / ip_agm / ip_mc are absent
         # (NaN on the flat row) unless the matching uncertainty method
-        # ran; they are the nullable columns and marshal to Arrow **null**
-        # — matching compute_impact_probabilities' encoding, so
+        # ran; they are the nullable columns and marshal to Arrow **null**,
+        # matching compute_impact_probabilities' encoding, so
         # `row.ip_agm is None` is a true test for "AGM did not run"
         # rather than a false positive on every row. ip_linear /
         # effective_radius / sigma_distance are always populated and stay
@@ -1113,6 +1189,327 @@ def _build_events(result: dict[str, Any], request_scale: str) -> Events:
     else:
         covariance_regime_changes = _empty_in_scale(CovarianceRegimeChanges, request_scale)
 
+    # ── Surface egress, sampled contacts, capture records, diagnostics ──
+    # Coded fields arrive as the C ABI's integer codes (-1 = not
+    # applicable); a code this build has no name for is refused, never
+    # relabelled.
+    def _ev_i(key: str, fill: int = -1) -> np.ndarray:
+        return np.asarray(ev.get(key, np.full(n_all, fill)), dtype=np.int64)
+
+    def _label(table: dict[int, str], code: int, what: str) -> str:
+        try:
+            return table[int(code)]
+        except KeyError:
+            raise ValueError(f"engine returned an unknown {what} code: {int(code)}") from None
+
+    def _label_opt(table: dict[int, str], code: int, what: str) -> str | None:
+        return None if int(code) == -1 else _label(table, code, what)
+
+    def _nullable_int(values: np.ndarray, idx: list[int]) -> pa.Array:
+        sel = _arr(values, idx)
+        return pa.array(sel.tolist(), type=pa.int64(), mask=(sel < 0))
+
+    details = list(ev.get("detail", [""] * n_all))
+    capture_criterion = list(ev.get("capture_criterion", [""] * n_all))
+    episode_start = _ev_f("episode_start_mjd_tdb")
+    end_epoch = _ev_f("end_epoch_mjd_tdb")
+    starts_captured = _ev_i("starts_captured")
+    episode_method = _ev_i("episode_method")
+    episode_status = _ev_i("episode_status")
+    episode_probability = _ev_f("episode_probability")
+    episode_interval_lo = _ev_f("episode_interval_lo")
+    episode_interval_hi = _ev_f("episode_interval_hi")
+    contact_surface = _ev_i("contact_surface")
+    sample_method = _ev_i("sample_method")
+    contact_kind = _ev_i("contact_kind")
+    member_index = _ev_i("member_index")
+    drawn = _ev_i("drawn")
+    unattributed_reason = _ev_i("unattributed_reason")
+    reason_start = _ev_f("reason_start_mjd_tdb")
+    reason_end = _ev_f("reason_end_mjd_tdb")
+    periapsis_probability = _ev_f("periapsis_probability")
+    validity_kind = _ev_i("validity_kind")
+    validity_index = _ev_f("validity_index")
+    validity_bound = _ev_f("validity_bound")
+    diagnostic_value = _ev_f("diagnostic_value")
+    diagnostic_threshold = _ev_f("diagnostic_threshold")
+    keyhole_width_km = _ev_f("keyhole_width_km")
+    periapsis_below_surface = _ev_i("periapsis_below_surface")
+    plane_region = _ev_i("plane_region")
+    plane_disc_refusal = _ev_i("plane_disc_refusal")
+    plane_state_point = _ev_i("plane_state_point")
+
+    se_idx = _idx("surface_exit")
+    if se_idx:
+        surface_exits = SurfaceExits.from_kwargs(
+            orbit_id=_str(orbit_ids, se_idx),
+            object_id=_str_opt(object_ids, se_idx),
+            body=_str(bodies, se_idx),
+            epochs=_ev_epochs(se_idx),
+            latitude_deg=_nullable_float(_arr(impact_lat, se_idx)),
+            longitude_deg=_nullable_float(_arr(impact_lon, se_idx)),
+            altitude_km=_nullable_float(_arr(impact_alt, se_idx)),
+            relative_velocity_au_day=_nullable_float(_arr(rel_v, se_idx)),
+        )
+    else:
+        surface_exits = _empty_in_scale(SurfaceExits, request_scale)
+
+    sc_idx = _idx("sampled_contact_outside_encounters")
+    if sc_idx:
+        sampled_contacts_outside_encounters = SampledContactsOutsideEncounters.from_kwargs(
+            orbit_id=_str(orbit_ids, sc_idx),
+            object_id=_str_opt(object_ids, sc_idx),
+            body=_str(bodies, sc_idx),
+            epochs=_ev_epochs(sc_idx),
+            distance_au=_arr(distance_au, sc_idx),
+            distance_km=_arr(distance_km, sc_idx),
+            relative_velocity_au_day=_arr(rel_v, sc_idx),
+            relative_x=_arr(relative_x, sc_idx),
+            relative_y=_arr(relative_y, sc_idx),
+            relative_z=_arr(relative_z, sc_idx),
+            relative_vx=_arr(relative_vx, sc_idx),
+            relative_vy=_arr(relative_vy, sc_idx),
+            relative_vz=_arr(relative_vz, sc_idx),
+            contact_kind=[
+                _label(_CONTACT_KIND, c, "contact kind") for c in _arr(contact_kind, sc_idx)
+            ],
+            sample_method=[
+                _label(_SAMPLE_METHOD, c, "sample method") for c in _arr(sample_method, sc_idx)
+            ],
+            member_index=_arr(member_index, sc_idx),
+            drawn=_arr(drawn, sc_idx),
+            reason=[
+                _label(_UNATTRIBUTED_REASON, c, "unattributed contact reason")
+                for c in _arr(unattributed_reason, sc_idx)
+            ],
+            reason_start_mjd_tdb=_nullable_float(_arr(reason_start, sc_idx)),
+            reason_end_mjd_tdb=_nullable_float(_arr(reason_end, sc_idx)),
+        )
+    else:
+        sampled_contacts_outside_encounters = _empty_in_scale(
+            SampledContactsOutsideEncounters, request_scale
+        )
+
+    ca_idx = _idx("captured_at_epoch")
+    if ca_idx:
+        captured_at_epochs = CapturedAtEpochs.from_kwargs(
+            orbit_id=_str(orbit_ids, ca_idx),
+            object_id=_str_opt(object_ids, ca_idx),
+            body=_str(bodies, ca_idx),
+            epochs=_ev_epochs(ca_idx),
+            distance_au=_arr(distance_au, ca_idx),
+            distance_km=_arr(distance_km, ca_idx),
+            two_body_energy=_arr(two_body_energy, ca_idx),
+            criterion=[capture_criterion[i] for i in ca_idx],
+        )
+    else:
+        captured_at_epochs = _empty_in_scale(CapturedAtEpochs, request_scale)
+
+    ep_idx = _idx("capture_episode")
+    if ep_idx:
+        capture_episodes = CaptureEpisodes.from_kwargs(
+            orbit_id=_str(orbit_ids, ep_idx),
+            object_id=_str_opt(object_ids, ep_idx),
+            body=_str(bodies, ep_idx),
+            epochs=_ev_epochs(ep_idx),
+            end_mjd_tdb=_nullable_float(_arr(end_epoch, ep_idx)),
+            starts_captured=[bool(c == 1) for c in _arr(starts_captured, ep_idx)],
+            method=[_kind_label(c) for c in _arr(episode_method, ep_idx)],
+            n_periapses=_arr(n_periapses, ep_idx),
+            probability_status=[
+                _label(_EPISODE_STATUS, c, "episode probability status")
+                for c in _arr(episode_status, ep_idx)
+            ],
+            probability=_nullable_float(_arr(episode_probability, ep_idx)),
+            interval_lo=_nullable_float(_arr(episode_interval_lo, ep_idx)),
+            interval_hi=_nullable_float(_arr(episode_interval_hi, ep_idx)),
+            contact_surface=[
+                _label_opt(_CONTACT_SURFACE, c, "contact surface")
+                for c in _arr(contact_surface, ep_idx)
+            ],
+            sample_method=[
+                _label_opt(_SAMPLE_METHOD, c, "sample method") for c in _arr(sample_method, ep_idx)
+            ],
+            tally_impactors=_nullable_int(_ev_i("tally_impactors"), ep_idx),
+            tally_atmospheric_entries=_nullable_int(_ev_i("tally_atmospheric_entries"), ep_idx),
+            tally_periapsis_misses=_nullable_int(_ev_i("tally_periapsis_misses"), ep_idx),
+            tally_wide_misses=_nullable_int(_ev_i("tally_wide_misses"), ep_idx),
+            tally_absorbed=_nullable_int(_ev_i("tally_absorbed"), ep_idx),
+            tally_unresolved=_nullable_int(_ev_i("tally_unresolved"), ep_idx),
+            tally_failed=_nullable_int(_ev_i("tally_failed"), ep_idx),
+            tally_bound_to_body=_nullable_int(_ev_i("tally_bound_to_body"), ep_idx),
+            tally_near_parabolic=_nullable_int(_ev_i("tally_near_parabolic"), ep_idx),
+            drawn=_nullable_int(drawn, ep_idx),
+        )
+    else:
+        capture_episodes = _empty_in_scale(CaptureEpisodes, request_scale)
+
+    cp_idx = _idx("capture_periapsis")
+    if cp_idx:
+        capture_periapses = CapturePeriapses.from_kwargs(
+            orbit_id=_str(orbit_ids, cp_idx),
+            object_id=_str_opt(object_ids, cp_idx),
+            body=_str(bodies, cp_idx),
+            epochs=_ev_epochs(cp_idx),
+            episode_start_mjd_tdb=_arr(episode_start, cp_idx),
+            distance_au=_arr(distance_au, cp_idx),
+            distance_km=_arr(distance_km, cp_idx),
+            impact_probability=_nullable_float(_arr(periapsis_probability, cp_idx)),
+            validity=[
+                _label(_EXPANSION_VALIDITY, c, "expansion validity")
+                for c in _arr(validity_kind, cp_idx)
+            ],
+            validity_index=_nullable_float(_arr(validity_index, cp_idx)),
+            validity_bound=_nullable_float(_arr(validity_bound, cp_idx)),
+        )
+    else:
+        capture_periapses = _empty_in_scale(CapturePeriapses, request_scale)
+
+    def _diag(tag: str, cls: type[_EventTableT], **cols: Any) -> _EventTableT:
+        idx = _idx(tag)
+        if not idx:
+            return _empty_in_scale(cls, request_scale)
+        kwargs: dict[str, Any] = {
+            "orbit_id": _str(orbit_ids, idx),
+            "object_id": _str_opt(object_ids, idx),
+            "epochs": _ev_epochs(idx),
+        }
+        for name, source in cols.items():
+            kwargs[name] = _arr(source, idx) if isinstance(source, np.ndarray) else source(idx)
+        return cls.from_kwargs(**kwargs)
+
+    high_sensitivities = _diag(
+        "high_sensitivity",
+        HighSensitivities,
+        sensitivity=diagnostic_value,
+        threshold=diagnostic_threshold,
+    )
+    chaotic_regions = _diag(
+        "chaotic_region",
+        ChaoticRegions,
+        lyapunov_exponent=diagnostic_value,
+        threshold=diagnostic_threshold,
+    )
+    high_nonlinearities = _diag(
+        "high_nonlinearity",
+        HighNonlinearities,
+        index=diagnostic_value,
+        threshold=diagnostic_threshold,
+    )
+    kh_idx = _idx("keyhole")
+    if kh_idx:
+        keyholes = Keyholes.from_kwargs(
+            orbit_id=_str(orbit_ids, kh_idx),
+            object_id=_str_opt(object_ids, kh_idx),
+            body=_str(bodies, kh_idx),
+            epochs=_ev_epochs(kh_idx),
+            keyhole_metric=_arr(diagnostic_value, kh_idx),
+            keyhole_width_km=_arr(keyhole_width_km, kh_idx),
+        )
+    else:
+        keyholes = _empty_in_scale(Keyholes, request_scale)
+    bf_idx = _idx("bifurcation")
+    if bf_idx:
+        bifurcations = Bifurcations.from_kwargs(
+            orbit_id=_str(orbit_ids, bf_idx),
+            object_id=_str_opt(object_ids, bf_idx),
+            body=_str(bodies, bf_idx),
+            epochs=_ev_epochs(bf_idx),
+            detail=[details[i] for i in bf_idx],
+        )
+    else:
+        bifurcations = _empty_in_scale(Bifurcations, request_scale)
+
+    # The periapsis about the integration origin names no body; the
+    # ephemeris overlap carries the position and velocity differences in the
+    # flat row's distance and relative-velocity columns.
+    cp_idx2 = _idx("central_periapse")
+    if cp_idx2:
+        central_periapses = CentralPeriapses.from_kwargs(
+            orbit_id=_str(orbit_ids, cp_idx2),
+            object_id=_str_opt(object_ids, cp_idx2),
+            epochs=_ev_epochs(cp_idx2),
+            distance_au=_arr(distance_au, cp_idx2),
+            distance_km=_arr(distance_km, cp_idx2),
+        )
+    else:
+        central_periapses = _empty_in_scale(CentralPeriapses, request_scale)
+    eo_idx = _idx("ephemeris_overlap")
+    if eo_idx:
+        ephemeris_overlaps = EphemerisOverlaps.from_kwargs(
+            orbit_id=_str(orbit_ids, eo_idx),
+            object_id=_str_opt(object_ids, eo_idx),
+            body=_str(bodies, eo_idx),
+            epochs=_ev_epochs(eo_idx),
+            position_delta_au=_arr(distance_au, eo_idx),
+            position_delta_km=_arr(distance_km, eo_idx),
+            velocity_delta_au_day=_arr(rel_v, eo_idx),
+        )
+    else:
+        ephemeris_overlaps = _empty_in_scale(EphemerisOverlaps, request_scale)
+
+    ne_idx = _idx("nominal_encounter")
+    if ne_idx:
+        from empyrean._empyrean_rs import _encounter_enum_names
+
+        names = _encounter_enum_names()
+        flags = _arr(periapsis_below_surface, ne_idx)
+        if np.any(flags < 0):
+            raise ValueError("a nominal encounter row carries no periapsis_below_surface flag")
+        plane_floats: dict[str, Any] = {
+            name: _nullable_float(_arr(_ev_f(name), ne_idx))
+            for name in (
+                "plane_center_1_km",
+                "plane_center_2_km",
+                "plane_radius_km",
+                "plane_axis_1_x",
+                "plane_axis_1_y",
+                "plane_axis_1_z",
+                "plane_axis_2_x",
+                "plane_axis_2_y",
+                "plane_axis_2_z",
+                "plane_state_crossing_radius_au",
+                "plane_state_epoch_mjd_tdb",
+                "plane_state_x",
+                "plane_state_y",
+                "plane_state_z",
+                "plane_state_vx",
+                "plane_state_vy",
+                "plane_state_vz",
+            )
+        }
+        nominal_encounters = NominalEncounters.from_kwargs(
+            orbit_id=_str(orbit_ids, ne_idx),
+            object_id=_str_opt(object_ids, ne_idx),
+            body=_str(bodies, ne_idx),
+            epochs=_ev_epochs(ne_idx),
+            distance_au=_arr(distance_au, ne_idx),
+            distance_km=_arr(distance_km, ne_idx),
+            periapsis_below_surface=[bool(v) for v in flags],
+            plane_region=[
+                _label(names["plane_region"], c, "plane region") for c in _arr(plane_region, ne_idx)
+            ],
+            plane_disc_refusal=[
+                _label_opt(names["disc_refusal"], c, "disc refusal")
+                for c in _arr(plane_disc_refusal, ne_idx)
+            ],
+            plane_state_point=[
+                _label_opt(names["plane_state_point"], c, "plane state point")
+                for c in _arr(plane_state_point, ne_idx)
+            ],
+            detail=[details[i] for i in ne_idx],
+            **plane_floats,
+        )
+    else:
+        nominal_encounters = _empty_in_scale(NominalEncounters, request_scale)
+
+    # Every event type the engine reports has a table above; a type this
+    # build has no table for is refused rather than counted in the summary
+    # alone.
+    unhandled = sorted(set(event_types) - _KNOWN_EVENT_TYPES)
+    if unhandled:
+        raise ValueError(f"engine returned event types this build cannot place: {unhandled}")
+
     return Events(
         summary=summary,
         close_approach_starts=close_approach_starts,
@@ -1127,4 +1524,17 @@ def _build_events(result: dict[str, Any], request_scale: str) -> Events:
         shadow_entries=shadow_entries,
         shadow_exits=shadow_exits,
         covariance_regime_changes=covariance_regime_changes,
+        surface_exits=surface_exits,
+        sampled_contacts_outside_encounters=sampled_contacts_outside_encounters,
+        captured_at_epochs=captured_at_epochs,
+        capture_episodes=capture_episodes,
+        capture_periapses=capture_periapses,
+        high_sensitivities=high_sensitivities,
+        chaotic_regions=chaotic_regions,
+        high_nonlinearities=high_nonlinearities,
+        keyholes=keyholes,
+        bifurcations=bifurcations,
+        central_periapses=central_periapses,
+        ephemeris_overlaps=ephemeris_overlaps,
+        nominal_encounters=nominal_encounters,
     )

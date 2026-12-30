@@ -72,7 +72,7 @@ dependencies = [
 # User-facing optional feature: gates Epochs.from_astropy / to_astropy.
 astropy = ["astropy>=5.0"]
 
-# PEP 735 dependency groups — developer-only, NOT part of the published
+# PEP 735 dependency groups, developer-only, NOT part of the published
 # wheel metadata. Install with `pip install --group test` (pip ≥ 25.0)
 # or `uv sync --group dev` / `uv pip install --group dev`.
 [dependency-groups]
@@ -130,7 +130,7 @@ empyrean-sphinx-theme = { path = "../../empyrean-sphinx-theme", editable = true 
 
 [tool.maturin]
 # abi3-py310 builds a single stable-ABI wheel (tagged cp310-abi3) that installs
-# on CPython 3.10 and every newer version, instead of one wheel per minor —
+# on CPython 3.10 and every newer version, instead of one wheel per minor,
 # matching requires-python = ">=3.10" above. The heavy engine is dlopen'd and
 # Python-version-independent (see the libempyrean include below), so this
 # extension is thin FFI glue with no abi3-incompatible surface. Kept here beside
@@ -138,7 +138,7 @@ empyrean-sphinx-theme = { path = "../../empyrean-sphinx-theme", editable = true 
 features = ["pyo3/extension-module", "pyo3/abi3-py310"]
 python-source = "python"
 module-name = "empyrean._empyrean_rs"
-# Strip symbols on release wheels — required by the closed-source
+# Strip symbols on release wheels, required by the closed-source
 # distribution model (LICENSE governs the binary; symbols would expose
 # internal Rust structure of empyrean-core, villeneuve, scott, nolan).
 strip = true
@@ -149,7 +149,7 @@ strip = true
 #
 # The closed-source engine (libempyrean.{dylib,so}) is copied next to the
 # extension by the release workflow before `maturin build`; it ships in the
-# WHEEL only (never the sdist) so the wheel is self-contained — at run time
+# WHEEL only (never the sdist) so the wheel is self-contained, at run time
 # empyrean-sys finds it beside the extension via `dladdr`. It is .gitignored,
 # so a normal source build simply omits it and falls back to a local engine.
 include = [
@@ -211,7 +211,7 @@ markers = [
 # stays >=3.10, enforced by ruff's target-version = "py310" + the UP rules
 # below, which flag any 3.11/3.12-only syntax in our own code). It must be
 # >= 3.12 because numpy's bundled stubs (>=2.4) use PEP 695 `type` aliases,
-# which mypy rejects with a hard syntax error under any older target —
+# which mypy rejects with a hard syntax error under any older target,
 # erroring out before it reaches our code. Do not lower this to 3.10.
 [tool.mypy]
 python_version = "3.12"

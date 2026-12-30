@@ -2,8 +2,8 @@ name: Release
 
 # Step 2 of the two-step release. Triggered by pushing a tag of the form
 # `vX.Y.Z` (e.g. `v0.7.0`). The tag MUST point at a commit on `main` that
-# (a) has Cargo.toml / pyproject.toml versions all equal to `X.Y.Z` — the
-# `verify` job enforces this — and (b) has had its engine checksums pinned by
+# (a) has Cargo.toml / pyproject.toml versions all equal to `X.Y.Z` (the
+# `verify` job enforces this) and (b) has had its engine checksums pinned by
 # prepare-release.yml (step 1). This workflow does NOT build or re-hash the
 # hash-pinned libempyrean tarballs; it reuses the exact tarballs prepared in
 # step 1, re-verifies them against the committed empyrean-sys/checksums.txt,
@@ -87,7 +87,7 @@ jobs:
             fi
           done
 
-          # empyrean-py also has a pyproject.toml — that's what PyPI
+          # empyrean-py also has a pyproject.toml; that's what PyPI
           # actually publishes against, so it must match too.
           py_version=$(python -c 'import tomllib; print(tomllib.load(open("empyrean-py/pyproject.toml","rb"))["project"]["version"])')
           if [ "$(canon "$py_version")" != "$(canon "$tag")" ]; then
@@ -97,7 +97,7 @@ jobs:
             printf "  OK  %-20s %s\n" "pyproject.toml" "$py_version"
           fi
 
-          [ "$mismatch" -eq 0 ] || { echo; echo "Version mismatch — refusing to release."; exit 1; }
+          [ "$mismatch" -eq 0 ] || { echo; echo "Version mismatch; refusing to release."; exit 1; }
           echo
           echo "All distribution channels at version $tag."
 
@@ -148,7 +148,7 @@ jobs:
 
       # The CLI binary links libempyrean (through empyrean-sys's `links`
       # directive, which cargo won't build transitively), so build the
-      # cdylib first — otherwise the final link fails with `-lempyrean`
+      # cdylib first; otherwise the final link fails with `-lempyrean`
       # not found. Mirrors the wheels / publish-crates jobs.
       - name: Build libempyrean (release)
         run: cargo build -p empyrean-c --release --target ${{ matrix.target }}
@@ -182,7 +182,7 @@ jobs:
   # ── (libempyrean tarballs come from prepare-release.yml) ────
   # The hash-pinned libempyrean-<target>.tar.gz assets are built and pinned by
   # prepare-release.yml BEFORE this tag is cut, because they are not
-  # reproducible — re-building here would change their bytes and break
+  # reproducible; re-building here would change their bytes and break
   # verification against the committed checksums. publish-crates downloads those
   # exact tarballs from the Prepare Release run, re-verifies them against
   # empyrean-sys/checksums.txt, and serves them from the release.
@@ -223,7 +223,7 @@ jobs:
       - name: Configure git for private dependencies
         run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
 
-      # Any CPython >= 3.10 works as the build interpreter — the abi3 wheel is
+      # Any CPython >= 3.10 works as the build interpreter; the abi3 wheel is
       # forward-compatible regardless of which one builds it.
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -285,12 +285,12 @@ jobs:
   # ── Build the Linux wheels (x86_64 + aarch64, manylinux_2_28, abi3) ──
   # Built INSIDE the manylinux_2_28 container so BOTH the pyo3 extension and the
   # bundled libempyrean link against the same old glibc floor (2.28). The engine
-  # is dlopen'd — not a DT_NEEDED of the extension — so auditwheel cannot see it
+  # is dlopen'd, not a DT_NEEDED of the extension, so auditwheel cannot see it
   # and never folds its glibc requirement into the wheel tag. Building everything
   # against the 2.28 floor is what keeps the manylinux_2_28 tag honest and the
   # wheel installable on older distros. One abi3 wheel per arch (cp310-abi3): the
   # matrix spans ARCHITECTURES (x86_64 + aarch64 on a native Arm runner), not
-  # Python minors — abi3-py310 already covers 3.10+ from a single build.
+  # Python minors; abi3-py310 already covers 3.10+ from a single build.
   wheels-linux:
     name: Wheel (${{ matrix.tag }}, abi3)
     needs: verify
@@ -497,10 +497,10 @@ jobs:
       # are not reproducible, so they are NOT rebuilt here: prepare-release.yml
       # built and pinned them before the tag was cut. Reuse the exact tarballs
       # from that run, re-verify them against the committed hashes (fail closed
-      # on any mismatch — no regeneration, no silent fallback), and serve them
+      # on any mismatch, no regeneration, no silent fallback), and serve them
       # from the release so the published hashes match the artifacts byte for
-      # byte. (The FFI bindings are pre-generated and committed — see
-      # empyrean-sys/src/bindings.rs — so nothing is regenerated at publish time.)
+      # byte. (The FFI bindings are pre-generated and committed (see
+      # empyrean-sys/src/bindings.rs), so nothing is regenerated at publish time.)
       - name: Reuse, verify, and serve the prepared libempyrean tarballs
         env:
           # The default workflow token inherits this workflow's `contents:
@@ -512,7 +512,7 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF#refs/tags/}"
 
-          # Reuse the tarballs prepared by prepare-release.yml — never rebuild
+          # Reuse the tarballs prepared by prepare-release.yml, never rebuild
           # them (non-reproducible bytes). Pick the latest successful Prepare
           # Release run on main; the per-asset hash check below fails the
           # release closed if it is the wrong or a stale one.
@@ -530,8 +530,8 @@ jobs:
           # The pin must be FOR THIS TAG. checksums.txt is stamped by
           # prepare-release.yml ("# Pinned for v<version>."); a stamp for any
           # other version means Prepare was not run for this release, and the
-          # hash loop below would then verify a stale-but-consistent pair —
-          # old pins matching old tarballs — which is exactly how 0.9.0-era
+          # hash loop below would then verify a stale-but-consistent pair (
+          # old pins matching old tarballs), which is exactly how 0.9.0-era
           # binaries shipped under v0.10.0-rc.0. Currency first, then
           # consistency.
           if ! grep -qxF "# Pinned for ${tag}." empyrean-sys/checksums.txt; then
@@ -560,7 +560,7 @@ jobs:
           # be byte-identical to include/empyrean.h in the tagged tree. A
           # stale or foreign artifact whose ABI surface differs cannot pass;
           # nothing is executed. gh run download places each artifact in its
-          # own subdirectory, so walk with find (like the hash loop below) —
+          # own subdirectory, so walk with find (like the hash loop below),
           # and a walk that finds nothing must fail, not pass vacuously.
           hdr_fail=0
           hdr_seen=0
@@ -569,28 +569,28 @@ jobs:
             d=$(mktemp -d)
             # Root-level extraction is deliberate: prepare-release places
             # empyrean.h at the tarball root (cp include/empyrean.h dist/),
-            # so root-position is part of the provenance this check guards —
+            # so root-position is part of the provenance this check guards,
             # a header anywhere else means prepare-release did not build
             # this artifact, and finding it there would defeat the check.
             if ! tar -xzf "$t" -C "$d" empyrean.h 2>/dev/null; then
-              echo "::error::$(basename "$t"): no root-level empyrean.h — this artifact was not produced by prepare-release. Re-run prepare-release."
+              echo "::error::$(basename "$t"): no root-level empyrean.h; this artifact was not produced by prepare-release. Re-run prepare-release."
               hdr_fail=1
               continue
             fi
             if ! cmp -s "$d/empyrean.h" include/empyrean.h; then
-              echo "::error::$(basename "$t"): bundled empyrean.h differs from include/empyrean.h at ${tag} — this artifact was not built from the tagged tree. Re-run prepare-release."
+              echo "::error::$(basename "$t"): bundled empyrean.h differs from include/empyrean.h at ${tag}; this artifact was not built from the tagged tree. Re-run prepare-release."
               hdr_fail=1
             fi
           done < <(find libempyrean-dist -name 'libempyrean-*.tar.gz')
           if [ "$hdr_seen" -eq 0 ]; then
-            echo "::error::no libempyrean tarballs found to header-check — refusing to publish."
+            echo "::error::no libempyrean tarballs found to header-check; refusing to publish."
             exit 1
           fi
-          [ "$hdr_fail" -eq 0 ] || { echo "Header currency check failed — refusing to publish."; exit 1; }
+          [ "$hdr_fail" -eq 0 ] || { echo "Header currency check failed; refusing to publish."; exit 1; }
 
           # Verify each committed checksum against the prepared tarball. A
           # mismatch means the tag was cut from a commit whose checksums.txt
-          # does not match the prepared binaries — refuse to publish.
+          # does not match the prepared binaries; refuse to publish.
           fail=0
           pinned=0
           while read -r stem want; do
@@ -609,20 +609,20 @@ jobs:
               printf "  OK  %-26s %s\n" "$stem" "$got"
             fi
           done < empyrean-sys/checksums.txt
-          [ "$fail" -eq 0 ] || { echo "Checksum verification failed — refusing to publish."; exit 1; }
+          [ "$fail" -eq 0 ] || { echo "Checksum verification failed; refusing to publish."; exit 1; }
 
           # A verify that checks nothing must never report success. Require at
           # least one pinned entry (so an empty/garbled/truncated checksums.txt
           # fails closed instead of passing vacuously), and require a 1:1 match
           # with the tarballs we are about to serve (so a tarball the loop never
-          # verified — e.g. a new target not yet pinned — cannot ship unchecked).
+          # verified, e.g. a new target not yet pinned, cannot ship unchecked).
           served=$(find libempyrean-dist -name 'libempyrean-*.tar.gz' | wc -l | tr -d ' ')
           if [ "$pinned" -lt 1 ]; then
-            echo "::error::empyrean-sys/checksums.txt pins no libempyrean tarballs — refusing to publish."
+            echo "::error::empyrean-sys/checksums.txt pins no libempyrean tarballs; refusing to publish."
             exit 1
           fi
           if [ "$pinned" -ne "$served" ]; then
-            echo "::error::pinned ${pinned} tarball(s) but the Prepare Release run served ${served} — every served tarball must be pinned. Refusing to publish."
+            echo "::error::pinned ${pinned} tarball(s) but the Prepare Release run served ${served}; every served tarball must be pinned. Refusing to publish."
             exit 1
           fi
           echo "Verified ${pinned} pinned tarball(s), all matching the prepared bytes."

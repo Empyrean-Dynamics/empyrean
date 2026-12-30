@@ -4,7 +4,7 @@
 //! `PropagatedState::stt` moved behind a `Box` to take 1728 bytes off
 //! every state that never asked for second order. The size win is
 //! asserted in the crate's unit tests; what those cannot see is whether
-//! the tensor still *arrives* — a marshalling change that quietly
+//! the tensor still *arrives*; a marshalling change that quietly
 //! dropped it would leave every size assertion green. These run a real
 //! second-order propagation and read it.
 
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 /// Resolve a usable data dir: `EMPYREAN_DATA_DIR` (CI) else
 /// `~/.empyrean/data` (local). Returns `None` to skip when neither
-/// yields a working Context — except under `EMPYREAN_DATA_DIR`, where
+/// yields a working Context, except under `EMPYREAN_DATA_DIR`, where
 /// the kernels are supposed to be present and a skip would hide a
 /// regression rather than tolerate a bare machine.
 fn try_context() -> Option<Context> {
@@ -35,8 +35,7 @@ fn try_context() -> Option<Context> {
             Err(_) => {}
         }
     }
-    eprintln!("skipping: no data directory");
-    None
+    panic!("cannot run: no data directory")
 }
 
 /// 99942 Apophis, heliocentric ecliptic Cartesian at MJD 61000 TDB.
@@ -50,7 +49,7 @@ const APOPHIS: [f64; 6] = [
 ];
 const T0_MJD: f64 = 61000.0;
 
-/// Apophis with an input covariance — second order needs one to have
+/// Apophis with an input covariance; second order needs one to have
 /// anything to propagate.
 fn apophis() -> Orbit {
     let mut cov = [[0.0_f64; 6]; 6];
@@ -82,7 +81,7 @@ fn second_order() -> PropagationConfig {
     }
 }
 
-/// The tensor arrives, and it holds real second-order structure — not a
+/// The tensor arrives, and it holds real second-order structure, not a
 /// box of zeros, which is what a marshalling drop would leave behind.
 #[test]
 fn a_second_order_request_still_returns_a_populated_tensor() {
@@ -114,7 +113,7 @@ fn a_second_order_request_still_returns_a_populated_tensor() {
         }
         assert!(
             nonzero > 0,
-            "state {k}'s STT is all zeros — the tensor was dropped, not propagated"
+            "state {k}'s STT is all zeros: the tensor was dropped, not propagated"
         );
     }
 }

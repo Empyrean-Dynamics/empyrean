@@ -13,7 +13,7 @@ pub enum FloatFormat {
     /// the physics; not enough to reconstruct the file.
     Significant(usize),
     /// Rust's shortest representation that round-trips to the same `f64`.
-    /// Exact — what you read is what is in the file.
+    /// Exact: what you read is what is in the file.
     Full,
 }
 
@@ -37,8 +37,8 @@ pub const COLUMN_GAP: usize = 2;
 ///
 /// Null and NaN are visually distinct: an absent value is an empty cell,
 /// a not-a-number value says `NaN`. In a residuals table those mean
-/// different things — no star catalogue was recorded, versus a χ² that
-/// could not be evaluated — and one must never read as the other.
+/// different things: no star catalogue was recorded, versus a χ² that
+/// could not be evaluated, and one must never read as the other.
 pub fn render_cell(cell: &Cell, format: FloatFormat) -> String {
     match cell {
         Cell::Null => String::new(),
@@ -64,7 +64,7 @@ pub fn render_float(v: f64, format: FloatFormat) -> String {
     }
 }
 
-/// Shortest round-tripping form — Rust's `Display` for `f64` already
+/// Shortest round-tripping form: Rust's `Display` for `f64` already
 /// guarantees this, so `--full-precision` loses nothing.
 fn full(v: f64) -> String {
     let s = v.to_string();
@@ -156,7 +156,7 @@ pub fn fit(text: &str, width: usize) -> String {
 ///
 /// A streaming pager cannot know the widest cell in a column without
 /// reading the whole file, which is exactly what it refuses to do. So
-/// widths are learned from the rows actually displayed — and never
+/// widths are learned from the rows actually displayed, and never
 /// shrink, so the table settles as you page instead of twitching every
 /// time a narrow page goes by.
 #[derive(Debug, Clone, Default)]
@@ -191,7 +191,7 @@ impl Widths {
 /// Which columns fit on screen, starting at `start`.
 ///
 /// Returns the half-open range of column indices to draw. At least one
-/// column is always returned — a terminal narrower than the first column
+/// column is always returned; a terminal narrower than the first column
 /// shows that column truncated rather than an empty screen.
 pub fn visible_columns(widths: &[usize], start: usize, terminal_width: usize) -> (usize, usize) {
     if widths.is_empty() {
@@ -343,11 +343,11 @@ mod tests {
         assert_eq!(fit("", 3), "   ");
     }
 
-    /// Truncation counts characters, not bytes — a multibyte designation
+    /// Truncation counts characters, not bytes; a multibyte designation
     /// must not be cut mid-character.
     #[test]
     fn fit_truncates_on_character_boundaries() {
-        assert_eq!(fit("Encke–Faye", 6), "Encke…");
+        assert_eq!(fit("Encke-Faye", 6), "Encke…");
         assert_eq!(fit("αβγδε", 4), "αβγ…");
         assert_eq!(fit("αβγ", 5), "αβγ  ");
     }
@@ -425,7 +425,7 @@ mod tests {
     }
 
     /// Scrolling right to the limit and reading the window back must
-    /// include the last column — otherwise a column is unreachable.
+    /// include the last column; otherwise a column is unreachable.
     #[test]
     fn the_last_column_is_always_reachable() {
         for term in [5, 12, 24, 37, 80] {

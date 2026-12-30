@@ -3,20 +3,20 @@
 //!
 //! The C ABI refuses a malformed covariance prior with a distinct code
 //! (−40…−50), which the wrapper classifies as [`empyrean::PushError`].
-//! The CLI surfaces each cause by name — one mapping, so a covariance a
+//! The CLI surfaces each cause by name, one mapping, so a covariance a
 //! command cannot push reads as what is wrong with it rather than as a
 //! bare numeric code.
 //!
 //! Messages, not exit codes: the `determine` command reserves its
 //! `0 / 3 / 4` process codes for per-object delivery outcomes
 //! ([`crate::commands::determine::exit_code_for`]), so a push refusal is
-//! an ordinary input error — it exits non-zero carrying its named cause,
+//! an ordinary input error: it exits non-zero carrying its named cause,
 //! never a code that would collide with a delivery outcome.
 
 use anyhow::Error;
 use empyrean::PushError;
 
-/// A short, by-name label for each refusal axis — one arm per variant, no
+/// A short, by-name label for each refusal axis, one arm per variant, no
 /// shared fallback string.
 pub fn label(push: PushError) -> &'static str {
     match push {
@@ -33,6 +33,13 @@ pub fn label(push: PushError) -> &'static str {
         PushError::TransformCovarianceUnsupported => {
             "a covariance-bearing state was handed to the state-level transform; transform the \
              orbit so its joint rides the Jacobian"
+        }
+        PushError::ComponentWithoutValidityIndex => {
+            "a mixture component has no validity index, so it states no covariance"
+        }
+        PushError::RowPastStruckComponent => {
+            "the row lies past a mixture split whose component struck the body, so no covariance \
+             describes it"
         }
     }
 }
@@ -67,9 +74,11 @@ mod tests {
         PushError::UnsupportedInputKind,
         PushError::UnknownAssertedSource,
         PushError::TransformCovarianceUnsupported,
+        PushError::ComponentWithoutValidityIndex,
+        PushError::RowPastStruckComponent,
     ];
 
-    /// Every variant maps to a distinct, non-empty label — the mapping is
+    /// Every variant maps to a distinct, non-empty label; the mapping is
     /// total and by-name, never a collapsed fallback.
     #[test]
     fn every_push_variant_has_a_distinct_label() {
@@ -93,6 +102,8 @@ mod tests {
             orbit_index: None,
             orbit_id: None,
             epoch_mjd_tdb: None,
+            split: None,
+            ades: None,
         };
         let s = format!("{:#}", wrap(err, "propagation failed"));
         assert!(s.contains("propagation failed"), "context lost: {s}");
@@ -110,6 +121,8 @@ mod tests {
             orbit_index: None,
             orbit_id: None,
             epoch_mjd_tdb: None,
+            split: None,
+            ades: None,
         };
         let s = format!("{:#}", wrap(err, "load failed"));
         assert!(s.contains("load failed"), "context lost: {s}");

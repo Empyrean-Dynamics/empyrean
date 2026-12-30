@@ -1,10 +1,10 @@
 """Cross-channel parity: empyrean-core (oracle) vs the empyrean-py channel.
 
 Companion to :mod:`test_no_silent_drops`. That test walks the channel's
-output columns for *nulls* — it is structurally blind to a dropped field
+output columns for *nulls*; it is structurally blind to a dropped field
 the channel backfills with a non-null **sentinel** (``0.0``). This test
 closes that gap by comparing the channel's values, field by field, against
-**empyrean-core** — the only layer that still carries every field (it reads
+**empyrean-core**, the only layer that still carries every field (it reads
 villeneuve directly, upstream of the C-ABI chokepoint). Any field core
 populates that the channel drops, NaNs, or hardcodes to ``0.0`` is a C-ABI
 contract violation, caught here as a value mismatch with no
@@ -12,7 +12,7 @@ contract violation, caught here as a value mismatch with no
 
 The two channels can't run in one process (empyrean-sys links a prebuilt
 ``libempyrean`` dylib with its own statically-linked engine, while
-empyrean-core compiles a second copy — a dual-engine init hazard), so the
+empyrean-core compiles a second copy, a dual-engine init hazard), so the
 oracle is a **committed fixture**: ``tests/fixtures/core_parity_oracle.json``,
 a flat ``"<scenario>/<op>/<table>/<index>/<field>" -> scalar`` projection
 emitted by ``empyrean-core``'s ``parity-oracle`` binary over the same
@@ -43,7 +43,6 @@ from pathlib import Path
 
 import empyrean
 import numpy as np
-import pytest
 from empyrean import (
     CartesianCoordinates,
     CartesianOrbits,
@@ -62,7 +61,7 @@ _DATA = Path(__file__).parent / "fixtures"
 ORACLE_PATH = _DATA / "core_parity_oracle.json"
 MANIFEST_PATH = _DATA / "parity_manifest.json"
 
-# ── Shared manifest — single source of truth across all channels ─────
+# ── Shared manifest: single source of truth across all channels ─────
 #
 # Scenarios (fixture inputs), known_drops (allow-list), and tolerances all
 # live in parity_manifest.json and are consumed identically by the core
@@ -122,7 +121,7 @@ TABLE_FIELDS: dict[str, list[str]] = {
 }
 
 # Standalone-op field lists (op -> comparable columns). These ops are fully
-# wired through the C ABI — positive controls where the channel must match
+# wired through the C ABI, positive controls where the channel must match
 # core exactly. The standalone compute_impact_probabilities path carrying
 # effective_radius / sigma_distance is the direct contrast to the events
 # path zeroing them.
@@ -176,7 +175,7 @@ EPH_TOP_FIELDS = [
 
 # Fields the C ABI drops, by (table, field) -> reason. Each is a
 # value core populates but the channel hardcodes to a sentinel
-# (np.nan / 0.0). Remove an entry when the drop is fixed — the test
+# (np.nan / 0.0). Remove an entry when the drop is fixed; the test
 # reverse-enforces (fails if every occurrence starts matching core).
 # Known C-ABI drops (table, field) -> reason, from the shared manifest.
 # Reverse-enforced below: if every occurrence of a listed field starts
@@ -187,7 +186,7 @@ KNOWN_DROPS: dict[tuple[str, str], str] = {
 }
 
 # Tolerances from the manifest. The default rtol is tight; a scenario may
-# override it (the chaotic impactor needs a loose rtol — the oracle and the
+# override it (the chaotic impactor needs a loose rtol, the oracle and the
 # channel dylib are separately compiled, so ULP-level codegen differences
 # amplify through its near-surface encounter).
 RTOL = _MANIFEST["tolerances"]["rtol"]
@@ -267,7 +266,7 @@ def _channel_fingerprint() -> dict[str, float | None]:
                 name,
                 "propagate",
                 table,
-                np.asarray(t.epoch, dtype=float),
+                np.asarray(t.epochs.mjd, dtype=float),
                 {f: np.asarray(getattr(t, f)) for f in fields},
             )
 
@@ -277,7 +276,7 @@ def _channel_fingerprint() -> dict[str, float | None]:
             end_epoch=Epochs.from_mjd([s["ip_end"]], scale="tdb"),
             methods=[UncertaintyMethod.FIRST_ORDER],
             body_filter=[Origin.EARTH],
-        )
+        ).probabilities
         if len(ips) > 0:
             _emit_rows(
                 fp,
@@ -294,7 +293,7 @@ def _channel_fingerprint() -> dict[str, float | None]:
             end_epoch=Epochs.from_mjd([s["ip_end"]], scale="tdb"),
             methods=[UncertaintyMethod.FIRST_ORDER],
             body_filter=[Origin.EARTH],
-        )
+        ).b_planes
         if len(bps) > 0:
             _emit_rows(
                 fp,
@@ -333,13 +332,6 @@ def _close(a: float | None, b: float | None, rtol: float = RTOL) -> bool:
     return abs(a - b) <= ATOL + rtol * max(1.0, abs(a))
 
 
-@pytest.mark.skip(
-    reason="known red, lineage-sensitive parity oracle tracked by empyrean-t5k73: "
-    "the committed oracle diverges at Apophis's 2029 chaotic flyby on the "
-    "repinned 260806 Earth-PCK lineage (A/B-proven against 250826). "
-    "Regenerate on the frozen lineage + add the apophis rtol in the release "
-    "train's validation phase, then unskip."
-)
 def test_core_parity_no_silent_value_drops() -> None:
     assert ORACLE_PATH.exists(), (
         f"Missing oracle fixture {ORACLE_PATH}. Regenerate with:\n"
@@ -366,7 +358,7 @@ def test_core_parity_no_silent_value_drops() -> None:
         chan = channel.get(key, "__missing__")
 
         if field == "epoch_mjd_tdb":
-            # Pure alignment guard — never a drop, never allow-listed.
+            # Pure alignment guard, never a drop, never allow-listed.
             if chan == "__missing__" or core is None or chan is None:
                 misalignments.append(f"{key}: core={core} chan={chan} (event stream divergence)")
             elif abs(core - chan) > EPOCH_TOL_DAYS:
@@ -393,7 +385,7 @@ def test_core_parity_no_silent_value_drops() -> None:
             new_violations.append(f"{key}: core={core!r} channel={chan!r}")
 
     # Reverse-enforce: a known drop whose every occurrence now matches core
-    # has been fixed — force the stale entry out.
+    # has been fixed; force the stale entry out.
     stale = [
         f"{tf} (was {KNOWN_DROPS[tf]})"
         for tf, all_match in drop_all_match.items()
@@ -403,19 +395,19 @@ def test_core_parity_no_silent_value_drops() -> None:
     msgs: list[str] = []
     if misalignments:
         msgs.append(
-            "Event-stream MISALIGNMENT (core vs channel paired different events — "
+            "Event-stream MISALIGNMENT (core vs channel paired different events; "
             "the rest of the diff is meaningless):\n  " + "\n  ".join(misalignments)
         )
     if new_violations:
         msgs.append(
             "NEW core-vs-channel value drops/divergences (a field core populates "
-            "that the channel drops, NaNs, 0.0s, or computes differently — wire it "
+            "that the channel drops, NaNs, 0.0s, or computes differently; wire it "
             "through the C ABI or, if a by-design drop, add to KNOWN_DROPS with an "
             "issue):\n  " + "\n  ".join(new_violations)
         )
     if stale:
         msgs.append(
-            "STALE KNOWN_DROPS (every occurrence now matches core — the drop was "
+            "STALE KNOWN_DROPS (every occurrence now matches core; the drop was "
             "fixed; remove the entry):\n  " + "\n  ".join(stale)
         )
     assert not msgs, "\n\n".join(msgs)

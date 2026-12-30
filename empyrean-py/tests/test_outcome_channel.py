@@ -1,15 +1,15 @@
 """Per-orbit delivery status channel (propagate + generate_ephemeris).
 
 The engine carries a per-input-orbit delivery verdict: one orbit's failure
-does not end the batch — the failing orbit is recorded and every other orbit
+does not end the batch; the failing orbit is recorded and every other orbit
 delivers its rows, and the call still succeeds (nothing raises). These tests
 pin that the Python layer surfaces the verdict as a first-class ``status``
 table on both result types, with ``all_delivered`` and a per-orbit selector,
 and that the table survives a Parquet round trip.
 
 The failing orbit is deterministic and offline: a state stamped at MJD
-400000.0, far outside the ephemeris span, so its first perturber query fails
-— the same middle-of-a-three-orbit-batch fixture the C and wrapper suites
+400000.0, far outside the ephemeris span, so its first perturber query fails,
+the same middle-of-a-three-orbit-batch fixture the C and wrapper suites
 use. No network, no catalog object.
 """
 
@@ -35,7 +35,7 @@ from empyrean.observers.observers import Observers
 
 # A valid heliocentric ecliptic state (Apophis at MJD 61000 TDB). Orbits 0
 # and 2 use it at a normal epoch; orbit 1 reuses the state vector but at MJD
-# 400000.0, which is outside the ephemeris span — so it fails per-orbit while
+# 400000.0, which is outside the ephemeris span, so it fails per-orbit while
 # the others deliver.
 _STATE = {
     "x": -7.85264914906904643e-02,
@@ -141,7 +141,7 @@ def test_propagate_all_delivered_false_and_selector_slices() -> None:
 
 
 def test_propagate_status_survives_parquet_round_trip() -> None:
-    """to_dir / from_dir carries the status table — the failed orbit is still
+    """to_dir / from_dir carries the status table; the failed orbit is still
     on it after a Parquet round trip."""
     result = _propagate_mixed()
     with tempfile.TemporaryDirectory() as d:
@@ -231,7 +231,7 @@ def _mixed_cov_batch(bad_middle: bool) -> CartesianOrbits:
 
 def test_tagged_covariance_survives_a_failed_orbit_before_a_delivered_one() -> None:
     """A delivered orbit that follows a FAILED one in a mixed batch keeps its
-    opt-in tagged covariance — the extension writes each orbit's tagged rows at
+    opt-in tagged covariance; the extension writes each orbit's tagged rows at
     its own delivered block, not a uniform ``orbit_index * n_times`` grid that
     would place them past the (shorter) array and silently drop them.
 

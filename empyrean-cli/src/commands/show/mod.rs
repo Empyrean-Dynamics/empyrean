@@ -1,4 +1,4 @@
-//! `empyrean show` — browse the tables the pipeline commands write.
+//! `empyrean show`: browse the tables the pipeline commands write.
 //!
 //! A `more`-style streaming pager over Parquet / CSV / JSON artifacts.
 //! Two things shape the whole design:
@@ -10,7 +10,7 @@
 //! and resident memory does not track file size. The cost of that choice
 //! is paging backwards, which re-reads (see [`pager`]).
 //!
-//! **It needs no engine.** `show` never calls `libempyrean` — the
+//! **It needs no engine.** `show` never calls `libempyrean`; the
 //! artifacts are ordinary Parquet and text, so reading them is a
 //! client-side concern. `empyrean show` works on a machine that has the
 //! CLI and no runtime library, and on files copied off a cluster.
@@ -54,7 +54,7 @@ pub struct ShowArgs {
 
     /// Show only these columns, in this order (comma separated).
     ///
-    /// The way to read a wide table — an orbits Parquet carries 82
+    /// The way to read a wide table: an orbits Parquet carries 82
     /// columns, most of them a covariance block.
     #[arg(long, value_name = "A,B,C", value_delimiter = ',')]
     columns: Option<Vec<String>>,
@@ -71,7 +71,7 @@ pub struct ShowArgs {
     /// Print every digit of every float.
     ///
     /// The default shows 6 significant digits, which is readable but not
-    /// the exact stored value. Use this when you need the bits — the
+    /// the exact stored value. Use this when you need the bits: the
     /// output round-trips to the same `f64`.
     #[arg(long)]
     full_precision: bool,
@@ -207,7 +207,7 @@ fn stream_plain(mut table: Table, no_header: bool) -> Result<(), ShowError> {
         rows += 1;
     }
 
-    // An empty table is a header and a count, not silence — otherwise a
+    // An empty table is a header and a count, not silence; otherwise a
     // zero-row file is indistinguishable from a command that did nothing.
     if rows == 0 {
         writeln!(out, "0 rows").map_err(io_err)?;

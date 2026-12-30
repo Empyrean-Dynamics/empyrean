@@ -18,17 +18,20 @@ from empyrean.propagation.events import EventConfig
 class ForceModelTier(str, enum.Enum):
     """Force model tier for propagation.
 
-    Controls which physical effects are included in the force model.
+    Controls which gravitational effects are included in the force model.
+    Every tier applies non-gravitational forces, radiation pressure and
+    thrust when the orbit carries them.
     """
 
     APPROXIMATE = "approximate"
-    """Point-mass planets + Moon + Pluto. Fast, for visualization."""
+    """Point-mass planets, Moon and Pluto, and the Sun's relativistic term.
+    Fast, for visualization."""
 
     BASIC = "basic"
-    """Approximate + EIH GR + Sun J2. Good for distant objects."""
+    """Approximate + EIH general relativity + Sun J2. Good for distant objects."""
 
     STANDARD = "standard"
-    """Basic + 16 asteroid perturbers + Earth J2-J4 + non-grav. Default."""
+    """Basic + 16 asteroid perturbers + Earth J2-J4. Default."""
 
 
 # Integer codes for the Rust boundary
@@ -68,10 +71,12 @@ class UncertaintyMethod(str, enum.Enum):
     """Monte Carlo sampling from the input covariance."""
 
     AUTO = "auto"
-    """Adaptive per-close-approach-window regime selection. Escalates the
-    covariance method from first-order to a second-order (Jet2) covariance
-    over close-approach windows, recording each transition as a
-    ``CovarianceRegimeChange`` event."""
+    """Adaptive selection per row, up to Monte Carlo: first order where the
+    linear covariance holds, second order or the Gaussian mixture inside a
+    close-approach window, and Monte Carlo (1,000 members, at least doubling
+    to at most 16,000) for a row whose expansion cannot be trusted. Such a row
+    can take hundreds or thousands of times longer than first order; a named
+    method keeps the cost fixed. See :class:`Auto`."""
 
     GAUSSIAN_MIXTURE = "gaussian_mixture"
     """Adaptive Gaussian mixture (AGM). The engine recursively splits the
@@ -88,25 +93,10 @@ class UncertaintyMethod(str, enum.Enum):
 class SigmaPoint:
     """Sigma-point (unscented) transform.
 
-    The engine uses the canonical Julier–Uhlmann 2N+1 unscented set,
-    which is **parameter-free**: ``n_sigma`` and ``samples_per_plane`` are
-    legacy knobs and only their default values are currently accepted. A
-    non-default value is rejected loudly by the engine
-    (``SigmaPointConstruction``) rather than silently reinterpreted — pass
-    ``SigmaPoint()`` and leave both at their defaults.
-
-    Parameters
-    ----------
-    n_sigma : float
-        Legacy sigma-point spread. Must be ``1.0`` (the default); any
-        other value raises.
-    samples_per_plane : int
-        Legacy points per coordinate-plane pair. Must be ``8`` (the
-        default); any other value raises.
+    The engine uses the canonical Julier-Uhlmann 2N+1 unscented set, which
+    is parameter-free, so this method carries no field. Construct it as
+    ``SigmaPoint()``.
     """
-
-    n_sigma: float = 1.0
-    samples_per_plane: int = 8
 
 
 @dataclass(frozen=True)
@@ -158,50 +148,39 @@ class GaussianMixture:
 
 @dataclass(frozen=True)
 class Auto:
-    """Adaptive per-close-approach uncertainty-method selection.
+    """Adaptive uncertainty-method selection per row, up to Monte Carlo.
 
-    The engine escalates the covariance method automatically over each
-    close-approach window and relaxes it elsewhere, choosing among
-    first-order, second-order, and the adaptive Gaussian mixture by the
-    local nonlinearity ``κ``. Each transition is recorded as a
-    :class:`~empyrean.CovarianceRegimeChange` event. Passing
-    :attr:`UncertaintyMethod.AUTO` (or ``"auto"``) selects this method
-    with the engine-default thresholds below; construct :class:`Auto`
-    directly to tune the ``κ`` band edges.
+    The engine chooses the method of each row from the data:
 
-    Parameters
-    ----------
-    threshold_first : float
-        ``κ`` below which the window stays first-order (a second-order
-        Jet2 pass would be overkill). Default ``0.1``.
-    threshold_mixture : float
-        ``κ`` at or above which the adaptive-Gaussian-mixture splitter
-        fires; below it (and above ``threshold_first``) the window
-        resolves to second order. Default ``10.0``.
-    threshold_ip_skip : float
-        Close approaches whose linear impact probability is below this are
-        skipped entirely under the two-pass strategy — there is no
-        higher-order correction worth computing. Default ``1e-12``
-        (Sentry's risk-list inclusion bar).
-    gmm_max_depth : int
-        Maximum recursion depth when the mixture tier fires. Default
-        ``3``.
-    gmm_components_per_split : int
-        Sub-Gaussians produced per split when the mixture tier fires. The
-        DeMars-Bishop-Jah splitting tables are tabulated only for odd
-        counts (``3`` or ``5``). Default ``3``.
+    - **First order** where the linear covariance holds. Every row starts
+      there.
+    - **Second order or the adaptive Gaussian mixture** inside a
+      close-approach window whose linear impact probability opens a second
+      pass (above 1e-14): second order where the window's periapsis-distance
+      index is from 0.1 to 10, the mixture at 10 and above, first order
+      below 0.1.
+    - **Monte Carlo** for a row whose expansion cannot be trusted. Every
+      delivered row is checked against its own expansion; a row that fails
+      is delivered from samples. The run starts at 1,000 members and at
+      least doubles until its moments settle to 0.1 in natural-log variance,
+      or stops at 16,000 members with a warning that the target was not
+      met. The seed is fixed, so the row equals an explicit
+      :class:`MonteCarlo` run at the count reached.
+
+    A row that climbs to Monte Carlo can take hundreds or thousands of times
+    longer than the same row at first order. Naming a method explicitly keeps
+    the cost fixed; the default, :attr:`UncertaintyMethod.FIRST_ORDER`, never
+    climbs. ``result.auto_decisions`` and ``result.auto_row_bases`` say what
+    ``Auto`` chose and why, and each transition is recorded as a
+    :class:`~empyrean.CovarianceRegimeChange` event. The method carries no
+    parameter: :attr:`UncertaintyMethod.AUTO`, ``"auto"`` and ``Auto()``
+    select the same method.
 
     References
     ----------
     Park & Scheeres (JGCD 2006); DeMars-Bishop-Jah (JGCD 2013);
     Roa et al. (AJ 2021, Sentry-II).
     """
-
-    threshold_first: float = 0.1
-    threshold_mixture: float = 10.0
-    threshold_ip_skip: float = 1e-12
-    gmm_max_depth: int = 3
-    gmm_components_per_split: int = 3
 
 
 # Tag space matches the engine's UncertaintyMethod enum exactly.
@@ -222,9 +201,9 @@ _UNCERTAINTY_METHOD_TO_INT = {
 
 # Inverse tag map for serializing a raw-int ``uncertainty_method`` back to its
 # wire string. Without this, ``_to_wire_dict`` coerced every non-str/non-enum
-# method (i.e. any legacy int) to "first_order" — the same silent-downgrade
+# method (i.e. any legacy int) to "first_order", the same silent-downgrade
 # class of bug previously fixed for AUTO. Sigma-point / Monte-Carlo carry
-# their per-variant params (n_sigma / samples_per_plane / n_samples / seed)
+# their per-variant params (n_samples / seed)
 # via separate flat args on ``_propagate`` / ``_generate_ephemeris``, which
 # are authoritative over this wire dict; the wire string here only names the
 # method so a config-dict-only consumer resolves the real variant (with
@@ -258,23 +237,14 @@ class _UncertaintyParams(NamedTuple):
     re-derived at each entry point.
     """
 
-    sigma_n_sigma: float
-    sigma_samples_per_plane: int
     mc_n_samples: int
     mc_seed: int | None
     gm_threshold: float
     gm_max_depth: int
     gm_components_per_split: int
-    auto_threshold_first: float
-    auto_threshold_mixture: float
-    auto_threshold_ip_skip: float
-    auto_gmm_max_depth: int
-    auto_gmm_components_per_split: int
 
 
-_UNCERTAINTY_PARAM_DEFAULTS = _UncertaintyParams(
-    1.0, 8, 1000, 42, 1.0, 3, 3, 0.1, 10.0, 1e-12, 3, 3
-)
+_UNCERTAINTY_PARAM_DEFAULTS = _UncertaintyParams(1000, 42, 1.0, 3, 3)
 """Engine-default value for every flat slot.
 
 Each field equals the corresponding dataclass field default
@@ -299,17 +269,12 @@ def _uncertainty_method_params(
     other slot keeps its engine default. A non-parameterized spec (the
     :class:`UncertaintyMethod` enum, its wire string, or a legacy integer tag)
     carries no parameters of its own and returns
-    :data:`_UNCERTAINTY_PARAM_DEFAULTS` unchanged — selecting the method with
+    :data:`_UNCERTAINTY_PARAM_DEFAULTS` unchanged, selecting the method with
     engine defaults.
 
     This function does **not** validate the spec's type; the caller's tag
     dispatch owns that and raises for an unsupported spec.
     """
-    if isinstance(uncertainty_method, SigmaPoint):
-        return _UNCERTAINTY_PARAM_DEFAULTS._replace(
-            sigma_n_sigma=uncertainty_method.n_sigma,
-            sigma_samples_per_plane=uncertainty_method.samples_per_plane,
-        )
     if isinstance(uncertainty_method, MonteCarlo):
         return _UNCERTAINTY_PARAM_DEFAULTS._replace(
             mc_n_samples=uncertainty_method.n_samples,
@@ -320,14 +285,6 @@ def _uncertainty_method_params(
             gm_threshold=uncertainty_method.threshold,
             gm_max_depth=uncertainty_method.max_depth,
             gm_components_per_split=uncertainty_method.components_per_split,
-        )
-    if isinstance(uncertainty_method, Auto):
-        return _UNCERTAINTY_PARAM_DEFAULTS._replace(
-            auto_threshold_first=uncertainty_method.threshold_first,
-            auto_threshold_mixture=uncertainty_method.threshold_mixture,
-            auto_threshold_ip_skip=uncertainty_method.threshold_ip_skip,
-            auto_gmm_max_depth=uncertainty_method.gmm_max_depth,
-            auto_gmm_components_per_split=uncertainty_method.gmm_components_per_split,
         )
     return _UNCERTAINTY_PARAM_DEFAULTS
 
@@ -373,7 +330,7 @@ def _uncertainty_method_to_wire(
 
     Reuses the shared :func:`_uncertainty_method_params` lowering, so a config
     passed to :func:`empyrean.determine` / :func:`empyrean.evaluate_plan`
-    selects exactly the method the same spec would on the propagation seam —
+    selects exactly the method the same spec would on the propagation seam;
     the two paths cannot drift. ``mc_seed`` carries ``None`` through unchanged
     (the entropy-seeded Monte-Carlo case), distinct from a real ``0`` seed.
     """
@@ -383,7 +340,7 @@ def _uncertainty_method_to_wire(
 
 def _uncertainty_method_from_int(tag: int) -> "UncertaintyMethod":
     """Decode an ``EMPYREAN_UNCERTAINTY_*`` tag a result carries back to the
-    :class:`UncertaintyMethod` enum — the inverse of
+    :class:`UncertaintyMethod` enum, the inverse of
     :func:`_uncertainty_method_to_int` over the non-parameterized names a
     result reports (a result names the method it resolved to, never its tuning
     parameters)."""
@@ -418,7 +375,7 @@ class DiagnosticsConfig:
 class IntegratorChoice(str, enum.Enum):
     """Integrator backend selector.
 
-    IAS15 is intentionally not available in this distribution —
+    IAS15 is intentionally not available in this distribution,
     callers needing IAS15 must build a custom engine.
     """
 
@@ -450,8 +407,8 @@ class EphemerisOverlapPolicy(str, enum.Enum):
     condition is **discarded**, and nothing is integrated, so there is no
     STM and no sensitivity chain.
 
-    :func:`empyrean.generate_ephemeris` **succeeds** under this policy —
-    the rows are served off the body's own SPK-backed trajectory — and
+    :func:`empyrean.generate_ephemeris` **succeeds** under this policy,
+    the rows are served off the body's own SPK-backed trajectory, and
     the substitution is reported in
     :attr:`EphemerisResult.warnings <empyrean.EphemerisResult.warnings>`,
     naming the body and saying whether a declared covariance was
@@ -465,7 +422,7 @@ class EphemerisOverlapPolicy(str, enum.Enum):
     caller's own initial conditions, and report the overlap.
 
     This is what generating an ephemeris for an SB441-N16 body from the
-    initial condition you supplied requires — and the only route to a
+    initial condition you supplied requires, and the only route to a
     transported sky covariance or a radar prediction for one. The
     exclusion is reported in
     :attr:`EphemerisResult.warnings <empyrean.EphemerisResult.warnings>`,
@@ -484,7 +441,7 @@ class OriginSwitchingConfig:
     the integration origin's. This dramatically improves accuracy
     through deep planetary encounters by keeping the integrated radius
     vector small (body-relative) instead of the catastrophically-
-    cancelling 1-AU-scale Sun-relative difference.
+    cancelling 1-au-scale Sun-relative difference.
     """
 
     enabled: bool = True
@@ -500,16 +457,18 @@ class AdvancedIntegratorConfig:
     """Integrator-tuning knobs.
 
     Defaults are calibrated for production. Most callers don't touch
-    this — :class:`PropagationConfig.advanced` exists to make the
+    this; :class:`PropagationConfig.advanced` exists to make the
     surface complete and to enable bespoke runs (custom step bounds
     for tight encounters, dense output for visualization, etc.).
     """
 
     integrator: IntegratorChoice = IntegratorChoice.GR15
     """Integrator backend. Default :attr:`IntegratorChoice.GR15`."""
-    epsilon: float = 1e-9
+    epsilon: float | None = None
     """Adaptive integrator truncation-error tolerance (relative b₆ for
-    GR15, rtol for DOP853 paired with a fixed atol = 1e-14)."""
+    GR15, rtol for DOP853 paired with a fixed atol = 1e-14). ``None``
+    selects the chosen integrator's own default: ``1e-7`` for GR15 and
+    ``1e-9`` for DOP853. The GR15 default never reaches DOP853."""
     dt_initial: float | None = None
     """Initial step size in days. ``None`` = auto from orbital timescale."""
     dt_min: float | None = None
@@ -517,7 +476,7 @@ class AdvancedIntegratorConfig:
     max_steps: int = 10_000_000
     max_dense_steps: int = 100_000
     cache_integrator_steps: bool = False
-    """Enable dense-state interpolation between integration steps —
+    """Enable dense-state interpolation between integration steps,
     used for light-time iteration, off-step state queries, and event
     refinement around close approaches."""
     origin_switching: OriginSwitchingConfig = field(default_factory=OriginSwitchingConfig)
@@ -540,7 +499,7 @@ class PropagationConfig:
     excluded_perturbers : list[Origin | str]
         Bodies to omit from the perturber set. Useful when propagating
         an asteroid that the force model would otherwise include as a
-        perturber — exclude it from its own perturber set so it does
+        perturber: exclude it from its own perturber set so it does
         not self-attract. Pass :class:`Origin` instances (e.g.
         ``[Origin.asteroid(1)]``) or canonical names.
     uncertainty_method : UncertaintyMethod | SigmaPoint | MonteCarlo | GaussianMixture | Auto | str
@@ -550,7 +509,7 @@ class PropagationConfig:
         :class:`Auto`).
     compute_stm : bool
         Produce STMs even when the input has no covariance. Applies on
-        the ephemeris path too — an :class:`EphemerisConfig` carrying
+        the ephemeris path too: an :class:`EphemerisConfig` carrying
         ``propagation.compute_stm=True`` comes back with observation
         Jacobians for an orbit that has no covariance attached.
     frame : Frame
@@ -573,10 +532,25 @@ class PropagationConfig:
         ``SUBSTITUTE_SPK``; see :class:`EphemerisOverlapPolicy`.
 
         Overlap *detection* is on by default and decides whether this
-        is consulted at all — and the engine suppresses detection
+        is consulted at all, and the engine suppresses detection
         whenever ``excluded_perturbers`` is non-empty, so setting
         ``EXCLUDE_AND_INTEGRATE`` alongside an explicit exclusion does
         nothing. Use one or the other.
+    assess_expansion_validity : bool
+        Keyword-only. Form the expansion index of the rows the call
+        publishes, under every uncertainty method. Default ``False``:
+        only ``Auto`` forms it, so a default call does not pay for a
+        second-order run. The index says whether a row's first-order
+        covariance still describes the distribution: it compares the
+        spread the second-order terms would add with the first-order
+        spread, and at 1 the two are equal and the first-order ellipsoid
+        is no longer a fair picture. A method that propagates no
+        curvature (``FIRST_ORDER``, ``SIGMA_POINT``, ``MONTE_CARLO``)
+        cannot form it from its own flight, so ``True`` costs one extra
+        second-order propagation of each orbit; with ``False`` such a
+        row's index reads ``no_curvature_propagated``. The switch never
+        changes a delivered value. On the ephemeris path set it on
+        ``EphemerisConfig.propagation``.
     """
 
     force_model: ForceModelTier = ForceModelTier.STANDARD
@@ -589,28 +563,25 @@ class PropagationConfig:
     num_threads: int | None = None
     advanced: AdvancedIntegratorConfig = field(default_factory=AdvancedIntegratorConfig)
     ephemeris_overlap_policy: EphemerisOverlapPolicy = EphemerisOverlapPolicy.SUBSTITUTE_SPK
+    assess_expansion_validity: bool = field(default=False, kw_only=True)
 
     # ── Back-compat shim ─────────────────────────────────────
     @property
     def epsilon(self) -> float | None:
-        """Back-compat alias for ``advanced.epsilon``. Returns ``None``
-        if the integrator tolerance is at its default; otherwise
-        returns the override.
+        """Alias for ``advanced.epsilon``. Returns ``None`` when the
+        integrator's own default tolerance is in force; otherwise the
+        override.
         """
-        eps = self.advanced.epsilon
-        return None if eps == 1e-9 else eps
+        return self.advanced.epsilon
 
     @epsilon.setter
     def epsilon(self, value: float | None) -> None:
-        if value is None:
-            self.advanced.epsilon = 1e-9
-        else:
-            self.advanced.epsilon = value
+        self.advanced.epsilon = value
 
     def _to_wire_dict(self) -> dict[str, Any]:
         """Serialize to the nested dict shape the binding consumes.
 
-        Internal — called by :func:`empyrean.propagate` and
+        Internal, called by :func:`empyrean.propagate` and
         :func:`empyrean.generate_ephemeris` to marshal config across
         the FFI boundary. For user-facing serialization (saving config
         to JSON, displaying it in a notebook, etc.), use
@@ -625,10 +596,8 @@ class PropagationConfig:
         if isinstance(um_method, enum.Enum):
             um: Any = um_method.value
         elif isinstance(um_method, SigmaPoint):
-            # The wire string only names the method; the per-variant params
-            # (n_sigma / samples_per_plane) ride on the authoritative flat
-            # args, so serialize the method name rather than the old lossy
-            # "first_order".
+            # The method carries no parameter, so the wire string names it
+            # completely.
             um = "sigma_point"
         elif isinstance(um_method, MonteCarlo):
             um = "monte_carlo"
@@ -638,10 +607,8 @@ class PropagationConfig:
             # authoritative flat args, so serialize the method name.
             um = "gaussian_mixture"
         elif isinstance(um_method, Auto):
-            # The wire string only names the method; the per-variant knobs
-            # (threshold_first / threshold_mixture / threshold_ip_skip /
-            # gmm_max_depth / gmm_components_per_split) ride on the
-            # authoritative flat args, so serialize the method name.
+            # The method carries no parameter, so the wire string names it
+            # completely.
             um = "auto"
         elif isinstance(um_method, bool):
             um = um_method  # not a valid method; falls through to "first_order"
@@ -684,7 +651,9 @@ class PropagationConfig:
             "num_threads": self.num_threads,
             "advanced": {
                 "integrator": _enum_str(adv.integrator),
-                "epsilon": adv.epsilon,
+                # Omitted when unset: the engine then resolves the chosen
+                # integrator's own default tolerance.
+                **({} if adv.epsilon is None else {"epsilon": adv.epsilon}),
                 "dt_initial": adv.dt_initial,
                 "dt_min": adv.dt_min,
                 "max_steps": adv.max_steps,
@@ -696,6 +665,7 @@ class PropagationConfig:
                 },
             },
             "ephemeris_overlap_policy": _enum_str(self.ephemeris_overlap_policy),
+            "assess_expansion_validity": bool(self.assess_expansion_validity),
         }
 
 

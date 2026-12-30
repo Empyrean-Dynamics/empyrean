@@ -2,7 +2,7 @@
 
 The C-ABI ephemeris-config converter used to hand-roll its narrow config
 instead of routing through the shared propagation converter, so
-``compute_stm`` — along with several other propagation-level knobs — was
+``compute_stm``, along with several other propagation-level knobs, was
 accepted at the Python surface and silently discarded before the engine
 saw it. A caller asking for observation partials on an orbit with no
 covariance got a clean success, no warnings, and no partials, and the
@@ -121,7 +121,7 @@ def test_compute_stm_produces_partials_without_any_covariance():
     )
     assert _jacobian_rows(on) == len(OBS_EPOCHS), (
         "compute_stm=True must reach the engine and force the hyperdual "
-        "integration that fills the observation Jacobians — zero populated "
+        "integration that fills the observation Jacobians, zero populated "
         "rows means the flag was dropped between the Python config and "
         "EphemerisPropagationConfig"
     )
@@ -155,8 +155,8 @@ def test_sensitivity_rows_carry_the_callers_orbit_id():
 
     The sensitivity table used to carry the C ABI's synthetic
     ``"orbit_{i}"`` id while the ephemeris table beside it carried the
-    caller's real one, so ``sens.select("orbit_id", oid)`` — the
-    documented way to reach a single chain — silently returned an empty
+    caller's real one, so ``sens.select("orbit_id", oid)``, the
+    documented way to reach a single chain, silently returned an empty
     table for every real orbit id.
     """
     result = _generate(with_covariance=False, compute_stm=True)
@@ -171,7 +171,7 @@ def test_sensitivity_rows_carry_the_callers_orbit_id():
 
     chain = sens.select("orbit_id", ORBIT_ID).select("obs_code", OBS_CODE)
     assert len(chain) == len(OBS_EPOCHS), (
-        "the documented per-chain filter selected nothing — the table is "
+        "the documented per-chain filter selected nothing; the table is "
         "keyed on something other than the caller's ids"
     )
     assert chain.jacobians_array() is not None
@@ -203,7 +203,7 @@ def test_no_covariance_partials_equal_the_shim_partials():
 
     Attaching a dummy covariance purely to switch the partials on was the
     0.9.0-era workaround. The partials produced with ``compute_stm`` and
-    **no** covariance are not merely present — they are the same numbers,
+    **no** covariance are not merely present; they are the same numbers,
     element for element, so the shim can be deleted without a
     re-validation pass.
 
@@ -271,13 +271,13 @@ def test_partials_match_a_central_difference():
     Central-difference each of the six input state components and compare
     the resulting dRA/dx₀ and dDec/dx₀ against the returned Jacobian rows,
     indexed through ``SENSITIVITY_ROW_RA`` / ``SENSITIVITY_ROW_DEC``
-    rather than by literal — so a row misread is caught in the same
+    rather than by literal, so a row misread is caught in the same
     assertion as a wrong number. A wrong row or a wrong unit is off by
     orders of magnitude and fails here immediately.
 
     The Jacobian is reported against the input state in the input frame,
-    translated to the barycentre — a translation a Jacobian is invariant
-    under — so perturbing the ecliptic-J2000 state this fixture supplies
+    translated to the barycentre, a translation a Jacobian is invariant
+    under, so perturbing the ecliptic-J2000 state this fixture supplies
     is the matching axis.
 
     Tolerances
@@ -286,7 +286,7 @@ def test_partials_match_a_central_difference():
     ∂(obs)/∂(state at t_obs)·Φ(t_obs, t₀) and *omits the light-time
     terms*: the STM is sampled at t_obs rather than at emission
     t_obs − τ. That approximation, not the finite difference, sets the
-    floor here — the disagreement is unchanged from a 1e-7 to a 1e-4 AU
+    floor here; the disagreement is unchanged from a 1e-7 to a 1e-4 au
     step. The position columns land within 1.2e-4 relative and the
     velocity columns within 7.8e-3 at the shortest baseline, which is the
     documented τ/Δt scale (τ ≈ 0.004 d over a 0.5 d arc). The tolerances
@@ -319,7 +319,7 @@ def test_partials_match_a_central_difference():
 
 def test_the_light_time_omission_shrinks_with_baseline():
     """The velocity-column gap is the documented light-time omission, not
-    noise — so it must scale like τ/Δt.
+    noise, so it must scale like τ/Δt.
 
     ``OBS_EPOCHS`` runs 0.5, 10.5 and 20.5 days past the orbit epoch. If
     the velocity-column disagreement is the omitted −v·∂τ/∂x term, the

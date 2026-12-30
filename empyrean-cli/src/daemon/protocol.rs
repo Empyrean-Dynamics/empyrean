@@ -16,6 +16,13 @@ pub enum Request {
         epoch: f64,
         force_model: String,
         uncertainty_method: String,
+        /// The method's samples and seed, the integrator tolerance and the
+        /// excluded perturbers; absent from an older client's request.
+        #[serde(default)]
+        flight: crate::commands::engine_args::FlightArgs,
+        /// Dense output through close approaches.
+        #[serde(default)]
+        dense: crate::commands::engine_args::DenseArgs,
         out_dir: String,
         format: String,
     },
@@ -26,6 +33,14 @@ pub enum Request {
         observers: Vec<String>,
         epoch: f64,
         force_model: String,
+        /// The uncertainty method of the sky covariance; an older client
+        /// carries none, and the method is then first-order.
+        #[serde(default = "first_order")]
+        uncertainty_method: String,
+        /// The method's samples and seed, the integrator tolerance and the
+        /// excluded perturbers.
+        #[serde(default)]
+        flight: crate::commands::engine_args::FlightArgs,
         out_dir: String,
         format: String,
     },
@@ -41,6 +56,10 @@ pub enum Request {
     Ping,
     /// Shut down the daemon.
     Shutdown,
+}
+
+fn first_order() -> String {
+    "first-order".to_string()
 }
 
 /// A response from the daemon to the CLI client.

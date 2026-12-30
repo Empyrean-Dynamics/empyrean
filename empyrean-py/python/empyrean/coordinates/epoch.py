@@ -21,10 +21,10 @@ class TimeScale(str, enum.Enum):
     """Time scale for epoch values."""
 
     TDB = "tdb"
-    """Barycentric Dynamical Time — the standard for orbital mechanics."""
+    """Barycentric Dynamical Time, the standard for orbital mechanics."""
 
     UTC = "utc"
-    """Coordinated Universal Time — used for observations."""
+    """Coordinated Universal Time, used for observations."""
 
 
 # JD = MJD + 2400000.5
@@ -61,7 +61,7 @@ class Epochs(qv.Table):
     Every empyrean entry point that takes a time takes one of these.
     A bare list, array or float is refused: it carries no time scale,
     and the same number read as UTC and as TDB names two instants
-    about 69 seconds apart. Naming the scale is the point — see
+    about 69 seconds apart. Naming the scale is the point; see
     :func:`from_mjd`, whose ``scale`` argument is required.
 
     Parameters
@@ -129,7 +129,7 @@ class Epochs(qv.Table):
 
         Returns self unchanged if already TDB. Applies the engine's
         leap-second table for UTC↔TAI↔TT and the full periodic
-        Fairhead & Bretagnon (1990) series for TT↔TDB — not a
+        Fairhead & Bretagnon (1990) series for TT↔TDB, not a
         secular-only truncation, so the few-millisecond annual term is
         carried. Cross-validated against astropy (ERFA) in
         ``tests/test_time_scale_astropy_parity.py``, where the two agree
@@ -197,7 +197,7 @@ class Epochs(qv.Table):
         The output is always the UTC wall-clock time of the stored
         instant, interpreting the stored MJD in the table's own
         :attr:`scale`. A TDB table therefore comes back as UTC ISO with
-        the TDB→UTC offset applied (≈69 s at 2026 epochs) — **not** the
+        the TDB→UTC offset applied (≈69 s at 2026 epochs), **not** the
         raw TDB clock reading relabelled ``Z``.
 
         Parameters
@@ -207,7 +207,7 @@ class Epochs(qv.Table):
             :attr:`scale`; ``to_iso`` does not reinterpret the stored
             instant in a different scale. A mismatched ``scale`` raises
             rather than silently relabelling the clock reading. To format
-            the instant *as if* it lived in another scale, convert first —
+            the instant *as if* it lived in another scale, convert first:
             ``epochs.to_scale(x).to_iso()`` (or
             ``epochs.to_utc().to_iso()`` / ``epochs.to_tdb().to_iso()``),
             which apply the real leap-second + TDB−TT conversion.
@@ -228,8 +228,8 @@ class Epochs(qv.Table):
         # Option A (honest surface): the stored MJD is always interpreted
         # in the table's own scale, so `to_iso` emits the UTC wall-clock
         # of the actual instant. A different `scale` used to be forwarded
-        # as a *reinterpretation* of the stored MJD — a silent relabel
-        # worth ~69 s at 2026 epochs — so it is now rejected loudly (no
+        # as a *reinterpretation* of the stored MJD, a silent relabel
+        # worth ~69 s at 2026 epochs, so it is now rejected loudly (no
         # hidden fallback). `scale == self.scale` (or None) is the correct
         # path and is preserved.
         if scale is not None and _scale_str(scale) != self.scale:
@@ -240,7 +240,7 @@ class Epochs(qv.Table):
                 f"({self.scale!r}); it will not reinterpret it as {requested!r} "
                 f"(that would relabel the clock reading, a silent ~69 s error at "
                 f"2026 epochs). Convert first, then format: "
-                f".to_scale({requested!r}).to_iso() — or .to_utc().to_iso() / "
+                f".to_scale({requested!r}).to_iso(), or .to_utc().to_iso() / "
                 f".to_tdb().to_iso()."
             )
         iso_strings: list[str] = _mjd_to_iso(
@@ -471,7 +471,7 @@ class Epochs(qv.Table):
         """Construct a single-row Epochs at "right now" in the requested scale.
 
         Uses the system clock (``datetime.now(timezone.utc)``) and the
-        native ISO→MJD converter — no astropy dependency. ``scale``
+        native ISO→MJD converter, no astropy dependency. ``scale``
         keeps its ``"utc"`` default: the operation names its own clock.
         """
         scale_str = _scale_str(scale)
@@ -526,26 +526,26 @@ def _bare_time_refusal(value: object, where: str, *, single: bool) -> str:
     # A timestamp states its own scale (the trailing 'Z'), so the reason
     # a str or datetime is refused is the type, not an unstated scale.
     # Telling the caller their 'Z' carries no scale would be false, and
-    # invites them to hand-convert to MJD — the bookkeeping this surface
+    # invites them to hand-convert to MJD, the bookkeeping this surface
     # exists to remove. The ~69 s sentence belongs to the numeric arm
     # alone, where the ambiguity is real.
     if isinstance(value, str):
         return (
             f"{where} must be {want}, not a {got}: empyrean takes times as a "
-            f"typed table, not raw text. Pass Epochs.from_iso([value]) — the "
+            f"typed table, not raw text. Pass Epochs.from_iso([value]); the "
             f"trailing 'Z' is required, and it is what fixes the scale as UTC."
         )
     if isinstance(value, datetime):
         return (
             f"{where} must be {want}, not a {got}: empyrean takes times as a "
             f"typed table. Pass Epochs.from_iso([value.isoformat()]), or "
-            f"Epochs.from_astropy(...) — either carries the scale across."
+            f"Epochs.from_astropy(...); either carries the scale across."
         )
     example = "[value]" if single else "values"
     return (
         f"{where} must be {want}, not a {got}: a bare value carries no time "
         f"scale. Pass Epochs.from_mjd({example}, scale='utc') or "
-        f"Epochs.from_mjd({example}, scale='tdb') — the scale is a modelling "
+        f"Epochs.from_mjd({example}, scale='tdb'); the scale is a modelling "
         f"statement, and 61000.5 UTC and 61000.5 TDB are ~69 seconds apart."
     )
 
@@ -576,6 +576,10 @@ def _epochs_mjd_tdb(value: object, where: str) -> np.ndarray:
     return _require_epochs(value, where).mjd_tdb()
 
 
+# The Arrow tables behind :func:`_empty_in_scale`, by class and scale.
+_EMPTY_ARROW: dict[tuple[type[qv.Table], str], pa.Table] = {}
+
+
 def _empty_in_scale(cls: type[_TableT], scale: ScaleArg) -> _TableT:
     """Return a zero-row instance of ``cls`` whose primary ``epochs``
     sub-table carries ``scale``.
@@ -586,11 +590,20 @@ def _empty_in_scale(cls: type[_TableT], scale: ScaleArg) -> _TableT:
     empty table through ``from_kwargs`` with an explicitly scaled empty
     ``epochs`` column, so an empty result from a UTC request says
     ``"utc"``. ``cls`` must carry its primary time column as ``epochs``.
+
+    A propagation hands out one empty table per event kind it did not see,
+    so the Arrow table is built once per class and scale. Arrow tables are
+    immutable and each caller gets its own wrapper, so nothing is shared
+    that a caller can change.
     """
-    empty = cls.empty()
-    cols = {name: getattr(empty, name) for name in empty.table.column_names}
-    cols["epochs"] = Epochs.from_kwargs(mjd=np.zeros(0), scale=_scale_str(scale))
-    return cls.from_kwargs(**cols)
+    key = (cls, _scale_str(scale))
+    arrow = _EMPTY_ARROW.get(key)
+    if arrow is None:
+        empty = cls.empty()
+        cols = {name: getattr(empty, name) for name in empty.table.column_names}
+        cols["epochs"] = Epochs.from_kwargs(mjd=np.zeros(0), scale=key[1])
+        arrow = _EMPTY_ARROW[key] = cls.from_kwargs(**cols).table
+    return cls(arrow)
 
 
 def _echo_epochs(engine_mjd_tdb: "np.ndarray | Sequence[float]", request: Epochs) -> Epochs:

@@ -7,10 +7,11 @@
 
 use std::ffi::CStr;
 
+use super::config::CaptureCriterion;
 use crate::coordinate::{Frame, Origin};
 use crate::error::{Error, Result};
 
-/// How a covariance was derived — the resolved kind at an output epoch.
+/// How a covariance was derived: the resolved kind at an output epoch.
 ///
 /// The Monte-Carlo run seed is carried separately on
 /// [`TaggedCovariance::mc_seed`], not in this tag.
@@ -18,11 +19,11 @@ use crate::error::{Error, Result};
 pub enum CovarianceKind {
     /// Linear STM mapping Φ Σ₀ Φᵀ.
     Linear,
-    /// Park–Scheeres second-order (Jet2 STT) correction.
+    /// Park-Scheeres second-order (Jet2 STT) correction.
     SecondOrder,
     /// Adaptive Gaussian Mixture. This *tag's* matrix is the mixture's
-    /// moment collapse \\(\Sigma = \sum_k w_k (\Sigma_k + d_k d_k^\top)\\)
-    /// — a single second moment, which is all a covariance readback can
+    /// moment collapse \\(\Sigma = \sum_k w_k (\Sigma_k + d_k d_k^\top)\\),
+    /// a single second moment, which is all a covariance readback can
     /// carry. The mixture itself is **not** collapsed by the engine: the
     /// retained per-component weights, means and covariances are on
     /// [`PropagationResult::mixtures`] and
@@ -36,14 +37,14 @@ pub enum CovarianceKind {
 }
 
 impl CovarianceKind {
-    /// Decode a [`CovarianceKind`] from its C-ABI `u8` wire tag — the public
+    /// Decode a [`CovarianceKind`] from its C-ABI `u8` wire tag, the public
     /// wire contract, the inverse of [`to_u8`](Self::to_u8).
     ///
     /// The tag is the `EMPYREAN_COVARIANCE_KIND_*` value every layer of the
     /// distribution carries (the Rust wrapper, the C ABI, the Python
     /// `_KIND_TO_CODE` table and the CLI). It is exposed so a consumer can
-    /// map the kind tag it reads off a result's packed joint — or a cross-FFI
-    /// value — without restating the table. A retired tag (2, third-order) or
+    /// map the kind tag it reads off a result's packed joint, or a cross-FFI
+    /// value, without restating the table. A retired tag (2, third-order) or
     /// any value this build has no variant for is refused by name rather than
     /// defaulted.
     // The C tag is a `u8` field; bindgen renders the `#define`d
@@ -66,7 +67,19 @@ impl CovarianceKind {
         })
     }
 
-    /// The C ABI `u8` wire tag for this kind — the public wire contract, the
+    /// The kind's stable snake_case name, the spelling every table and
+    /// printout of a covariance kind uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::SecondOrder => "second_order",
+            Self::Mixture => "mixture",
+            Self::MonteCarlo => "monte_carlo",
+            Self::SigmaPoint => "sigma_point",
+        }
+    }
+
+    /// The C ABI `u8` wire tag for this kind, the public wire contract, the
     /// inverse of [`from_u8`](Self::from_u8). This is the
     /// `EMPYREAN_COVARIANCE_KIND_*` value the C ABI, Python and the CLI all
     /// agree on, exposed so a consumer can encode a kind to the wire without
@@ -84,13 +97,13 @@ impl CovarianceKind {
 }
 
 /// The engine's pre-retention Gaussian-mixture accounting, carried beside a
-/// covariance whose kind is [`Mixture`](CovarianceKind::Mixture) — the six
+/// covariance whose kind is [`Mixture`](CovarianceKind::Mixture), the six
 /// tallies the engine reads off its own `Derivation::Mixture` payload. It
 /// rides WITH the covariance it describes (on every covariance-bearing result
 /// type), distinct from the retained-component status table
 /// ([`PropagationResult::mixtures`]), which is the per-close-approach object.
 ///
-/// A count is `None` when the producing site did not carry that tally — "not
+/// A count is `None` when the producing site did not carry that tally, "not
 /// carried", which is distinct from a real `0` and is never fabricated as one.
 /// [`n_components_total`](Self::n_components_total) and
 /// [`weight_delivered`](Self::weight_delivered) are always carried on a
@@ -109,8 +122,14 @@ pub struct MixtureTally {
     pub n_curvature_refused: Option<u32>,
     /// Components refused because their projected spread overflowed the
     /// flat-sky linearization, or `None` when not carried. Engine-`None` on the
-    /// propagation seam at the current engine pin — read it as absent, never 0.
+    /// propagation seam at the current engine pin; read it as absent, never 0.
     pub n_sky_linearization_refused: Option<u32>,
+    /// Members that missed a zone the mixture's flight covers, or `None`
+    /// when not carried.
+    pub n_zone_missed: Option<u32>,
+    /// Mixture weight actually flown (the denominator of the mixture's
+    /// per-component sums), or `None` when not carried.
+    pub weight_flown: Option<f64>,
 }
 
 impl MixtureTally {
@@ -130,13 +149,15 @@ impl MixtureTally {
             n_unresolved: opt(t.n_unresolved),
             n_curvature_refused: opt(t.n_curvature_refused),
             n_sky_linearization_refused: opt(t.n_sky_linearization_refused),
+            n_zone_missed: opt(t.n_zone_missed),
+            weight_flown: t.weight_flown.is_finite().then_some(t.weight_flown),
         })
     }
 
     /// Encode this tally to its C-ABI wire form (`None` counts → `-1`). The
     /// dual of [`from_ffi`](Self::from_ffi), used on the write paths that
     /// re-marshal a wrapper value back across the FFI boundary. Takes `self`
-    /// by value — the type is `Copy`.
+    /// by value; the type is `Copy`.
     pub(crate) fn to_ffi(self) -> empyrean_sys::EmpyreanMixtureTally {
         let wire = |v: Option<u32>| -> i64 { v.map(|x| x as i64).unwrap_or(-1) };
         empyrean_sys::EmpyreanMixtureTally {
@@ -146,12 +167,14 @@ impl MixtureTally {
             n_unresolved: wire(self.n_unresolved),
             n_curvature_refused: wire(self.n_curvature_refused),
             n_sky_linearization_refused: wire(self.n_sky_linearization_refused),
+            n_zone_missed: wire(self.n_zone_missed),
+            weight_flown: self.weight_flown.unwrap_or(f64::NAN),
         }
     }
 }
 
 /// Provenance-tagged, resolved-kind covariance readback at one
-/// `(orbit, epoch)` — the honest covariance, distinct from the bare
+/// `(orbit, epoch)`, the honest covariance, distinct from the bare
 /// linear [`PropagatedState::covariance`].
 ///
 /// The whole \\((6+P)\\)-wide matrix rides one packed [`joint`](Self::joint);
@@ -162,9 +185,9 @@ impl MixtureTally {
 pub struct TaggedCovariance {
     /// Epoch of this covariance.
     pub epoch: crate::Epoch,
-    /// Co-located propagated nominal state `[x, y, z, vx, vy, vz]` (AU, AU/day).
+    /// Co-located propagated nominal state `[x, y, z, vx, vy, vz]` (au, au/day).
     pub state: [f64; 6],
-    /// The covariance as one packed joint — the single covariance home. Its
+    /// The covariance as one packed joint, the single covariance home. Its
     /// `kind` / `quality` / `functional` name what it describes, and its
     /// `layout` / `width` name which parameters were solved.
     pub joint: crate::PackedJoint,
@@ -186,23 +209,23 @@ pub struct TaggedCovariance {
 }
 
 impl TaggedCovariance {
-    /// The 6×6 state covariance (AU², AU²/day, AU²/day² blocks) — a derived
+    /// The 6×6 state covariance (au², au²/day, au²/day² blocks), a derived
     /// read-only view of the joint's leading state block.
     pub fn matrix(&self) -> [[f64; 6]; 6] {
         self.joint.state_block()
     }
 
-    /// How the covariance was derived — the joint's kind.
+    /// How the covariance was derived: the joint's kind.
     pub fn kind(&self) -> CovarianceKind {
         self.joint.kind
     }
 
-    /// The definiteness of the matrix — the joint's quality.
+    /// The definiteness of the matrix: the joint's quality.
     pub fn quality(&self) -> crate::JointQuality {
         self.joint.quality
     }
 
-    /// The solved width (6 / 9 / 12 / …) — the conservative-vs-optimistic IP
+    /// The solved width (6 / 9 / 12 / …): the conservative-vs-optimistic IP
     /// axis. Reads the joint's width.
     pub fn solved_width(&self) -> u8 {
         self.joint.width
@@ -240,6 +263,74 @@ impl TaggedCovariance {
     }
 }
 
+/// One dense point of one encounter: the state of an orbit at an instant
+/// inside a close approach, as the engine sampled it when
+/// [`EventConfig::dense_output`](super::EventConfig::dense_output) is set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncounterPoint {
+    /// The orbit that flew the encounter.
+    pub orbit_id: String,
+    /// The orbit's object id; `None` where it has none.
+    pub object_id: Option<String>,
+    /// The body encountered.
+    pub body: Origin,
+    /// Position of the encounter in the engine's list for the call
+    /// (0, 1, 2, ...), the same for every point of one encounter.
+    pub encounter: usize,
+    /// Epoch of the point, in the scale the call was asked in.
+    pub epoch: crate::Epoch,
+    /// Cartesian position (au) in [`frame`](Self::frame), about
+    /// [`origin`](Self::origin).
+    pub position: [f64; 3],
+    /// Cartesian velocity (au/day).
+    pub velocity: [f64; 3],
+    /// The origin the state is about: the encounter body for the default
+    /// [`DenseOrigin`](super::DenseOrigin), the barycentre for the other.
+    pub origin: Origin,
+    /// The frame of the state.
+    pub frame: Frame,
+    /// The state covariance (au, au/day) in the same frame and origin;
+    /// `None` when the orbit declared none.
+    pub covariance: Option<[[f64; 6]; 6]>,
+    /// The distance from the centre of [`body`](Self::body) to the point,
+    /// km. `None` where it could not be formed: a barycentric point in the
+    /// ecliptic frame, flown through a prebuilt system.
+    pub distance_km: Option<f64>,
+}
+
+impl EncounterPoint {
+    pub(crate) fn from_ffi(
+        p: &empyrean_sys::EmpyreanEncounterPoint,
+        request: crate::TimeScale,
+    ) -> Result<Self> {
+        let name = |ptr: *mut std::ffi::c_char| -> String {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let origin_of = |naif: i32, what: &str| {
+            Origin::from_naif_id(naif).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "C ABI returned unknown NAIF id {naif} for an encounter point's {what}"
+                ))
+            })
+        };
+        Ok(Self {
+            orbit_id: name(p.orbit_id),
+            object_id: (!p.object_id.is_null()).then(|| name(p.object_id)),
+            body: origin_of(p.body, "body")?,
+            encounter: p.encounter as usize,
+            epoch: crate::Epoch::from_mjd_tdb(p.epoch_mjd_tdb).to_scale(request)?,
+            position: [p.x, p.y, p.z],
+            velocity: [p.vx, p.vy, p.vz],
+            origin: origin_of(p.origin, "origin")?,
+            frame: crate::coordinate::int_to_frame(p.frame)?,
+            covariance: (p.has_covariance != 0).then_some(p.covariance),
+            distance_km: p.distance_km.is_finite().then_some(p.distance_km),
+        })
+    }
+}
+
 /// A propagated state at one epoch.
 ///
 /// **No longer `Copy` as of the joint-covariance release.** The type now
@@ -251,21 +342,21 @@ impl TaggedCovariance {
 pub struct PropagatedState {
     /// Epoch.
     pub epoch: crate::Epoch,
-    /// Cartesian position (AU).
+    /// Cartesian position (au).
     pub position: [f64; 3],
-    /// Cartesian velocity (AU/day).
+    /// Cartesian velocity (au/day).
     pub velocity: [f64; 3],
     /// Origin body of the state vector.
     pub origin: Origin,
     /// Reference frame.
     pub frame: Frame,
-    /// 6×6 Cartesian covariance (AU, AU/day). `None` if absent. This is
+    /// 6×6 Cartesian covariance (au, au/day). `None` if absent. This is
     /// always the linear Φ Σ₀ Φᵀ mapping; for the resolved-kind
     /// covariance at a close approach use
     /// [`PropagationResult::covariance_series_cartesian`].
     pub covariance: Option<[[f64; 6]; 6]>,
     /// State Transition Matrix Φ(t, t₀). `None` unless the propagation
-    /// traced it — which happens when first- or second-order uncertainty
+    /// traced it, which happens when first- or second-order uncertainty
     /// propagation produced it from an input covariance, **or** when
     /// [`PropagationConfig::compute_stm`](super::PropagationConfig::compute_stm)
     /// requested the trace outright. `compute_stm` does not need an input
@@ -279,7 +370,7 @@ pub struct PropagatedState {
     ///
     /// **Boxed.** The tensor is 1728 bytes and inlining it
     /// made every `PropagatedState` carry that weight whether or not the
-    /// request asked for second-order — a first-order raster reading
+    /// request asked for second-order; a first-order raster reading
     /// nothing but [`position`](Self::position) still paid it, on every
     /// state of every orbit. Behind a `Box` the absent case costs one
     /// pointer, and the present case pays the same 1728 bytes it always
@@ -288,11 +379,11 @@ pub struct PropagatedState {
     /// Option<[[[f64; 6]; 6]; 6]> = state.stt` style binding needs a
     /// `.map(|t| *t)`.
     pub stt: Option<Box<[[[f64; 6]; 6]; 6]>>,
-    /// Resolved covariance kind at this epoch — the cheap per-state hint
+    /// Resolved covariance kind at this epoch: the cheap per-state hint
     /// (Linear outside `Auto` CA windows). The full provenance is on
     /// [`PropagationResult::covariance_series_cartesian`].
     pub resolved_kind: CovarianceKind,
-    /// The propagated joint at this epoch — the whole \\((6+P)\\)-wide
+    /// The propagated joint at this epoch: the whole \\((6+P)\\)-wide
     /// covariance as one packed object, in the Cartesian basis of
     /// [`covariance`](Self::covariance). `None` when the state carries no
     /// covariance.
@@ -301,7 +392,7 @@ pub struct PropagatedState {
     /// joint's leading \\(6 \times 6\\) state block. Feeding a second leg that
     /// block alone hands the engine a block-diagonal covariance, while the
     /// joint it computed has non-zero state↔parameter columns **even when the
-    /// input was block-diagonal** — propagation generates that correlation. So
+    /// input was block-diagonal**; propagation generates that correlation. So
     /// a chained propagation built on the 6×6 alone reports a tighter
     /// uncertainty than the first leg supports.
     ///
@@ -313,6 +404,19 @@ pub struct PropagatedState {
     /// covariance, or `None` when it was not derived as a mixture. See
     /// [`MixtureTally`].
     pub mixture_tally: Option<MixtureTally>,
+    /// Why this row carries the rung it does under
+    /// [`UncertaintyMethod::Auto`](crate::UncertaintyMethod::Auto): its base
+    /// rung, the window it lies in and what, if anything, climbed it to
+    /// Monte Carlo. `None` for a row that did not come from an `Auto` orbit.
+    pub auto_basis: Option<Box<crate::AutoRowBasis>>,
+    /// Why this row carries no covariance although the engine delivered the
+    /// row: the engine refused the covariance there (the row lies past the
+    /// nominal's own surface impact, before its egress, or past a mixture
+    /// split whose component struck). The state above is delivered where the
+    /// engine delivers one; [`covariance`](Self::covariance) and
+    /// [`joint`](Self::joint) are `None` and nothing stands in for them.
+    /// `None` for a row whose covariance was delivered or never asked for.
+    pub covariance_refusal: Option<crate::RowRefusal>,
 }
 
 impl PropagatedState {
@@ -340,7 +444,291 @@ impl PropagatedState {
             resolved_kind: CovarianceKind::from_u8(s.resolved_kind)?,
             joint: unsafe { crate::PackedJoint::from_ffi(&s.orbit_cov) }?,
             mixture_tally: MixtureTally::from_ffi(s.has_mixture_tally, &s.mixture_tally),
+            // Filled by the marshaler from the result's parallel array.
+            auto_basis: None,
+            covariance_refusal: crate::RowRefusal::from_ffi(&s.covariance_refusal, request)?,
         })
+    }
+}
+
+/// What a `capture_episode` event delivers for the episode's impact probability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeProbabilityStatus {
+    /// The probability is delivered (the Monte Carlo fraction with its exact interval).
+    MonteCarlo,
+    /// Withheld: the run's method has no estimator of the episode probability.
+    WithheldNotAnEstimator,
+    /// Withheld: no Monte Carlo draw resolved, so the fraction is undefined.
+    WithheldNoResolvedDraw,
+}
+
+impl EpisodeProbabilityStatus {
+    /// Decode the C ABI's `i32` code (`-1` is "not applicable" and decodes to `None`; any other code this build has no name for is refused).
+    pub fn from_code(code: i32) -> Result<Option<Self>> {
+        Ok(match code {
+            -1 => None,
+            0 => Some(Self::MonteCarlo),
+            1 => Some(Self::WithheldNotAnEstimator),
+            2 => Some(Self::WithheldNoResolvedDraw),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "C ABI returned unknown episode probability status code: {other}"
+                )));
+            }
+        })
+    }
+
+    /// The C ABI code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::MonteCarlo => 0,
+            Self::WithheldNotAnEstimator => 1,
+            Self::WithheldNoResolvedDraw => 2,
+        }
+    }
+
+    /// The snake_case label the Python and CLI channels print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MonteCarlo => "monte_carlo",
+            Self::WithheldNotAnEstimator => "withheld_not_an_estimator",
+            Self::WithheldNoResolvedDraw => "withheld_no_resolved_draw",
+        }
+    }
+}
+
+/// The sampled method that drew a set of members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleMethod {
+    /// The sigma-point set.
+    SigmaPoint,
+    /// Monte Carlo draws.
+    MonteCarlo,
+}
+
+impl SampleMethod {
+    /// Decode the C ABI's `i32` code (`-1` is "not applicable" and decodes to `None`; any other code this build has no name for is refused).
+    pub fn from_code(code: i32) -> Result<Option<Self>> {
+        Ok(match code {
+            -1 => None,
+            0 => Some(Self::SigmaPoint),
+            1 => Some(Self::MonteCarlo),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "C ABI returned unknown sample method code: {other}"
+                )));
+            }
+        })
+    }
+
+    /// The C ABI code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::SigmaPoint => 0,
+            Self::MonteCarlo => 1,
+        }
+    }
+
+    /// The snake_case label the Python and CLI channels print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SigmaPoint => "sigma_point",
+            Self::MonteCarlo => "monte_carlo",
+        }
+    }
+}
+
+/// The surface a sampled tally's impactors were tested against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactSurface {
+    /// The body's reference ellipsoid.
+    Ellipsoid,
+    /// A sphere.
+    Sphere,
+}
+
+impl ContactSurface {
+    /// Decode the C ABI's `i32` code (`-1` is "not applicable" and decodes to `None`; any other code this build has no name for is refused).
+    pub fn from_code(code: i32) -> Result<Option<Self>> {
+        Ok(match code {
+            -1 => None,
+            0 => Some(Self::Ellipsoid),
+            1 => Some(Self::Sphere),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "C ABI returned unknown contact surface code: {other}"
+                )));
+            }
+        })
+    }
+
+    /// The C ABI code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Ellipsoid => 0,
+            Self::Sphere => 1,
+        }
+    }
+
+    /// The snake_case label the Python and CLI channels print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ellipsoid => "ellipsoid",
+            Self::Sphere => "sphere",
+        }
+    }
+}
+
+/// The contact a sampled member made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactKind {
+    /// A surface contact (an impact).
+    Surface,
+    /// An atmospheric entry that did not reach the surface.
+    AtmosphericEntry,
+}
+
+impl ContactKind {
+    /// Decode the C ABI's `i32` code (`-1` is "not applicable" and decodes to `None`; any other code this build has no name for is refused).
+    pub fn from_code(code: i32) -> Result<Option<Self>> {
+        Ok(match code {
+            -1 => None,
+            0 => Some(Self::Surface),
+            1 => Some(Self::AtmosphericEntry),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "C ABI returned unknown contact kind code: {other}"
+                )));
+            }
+        })
+    }
+
+    /// The C ABI code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Surface => 0,
+            Self::AtmosphericEntry => 1,
+        }
+    }
+
+    /// The snake_case label the Python and CLI channels print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Surface => "surface",
+            Self::AtmosphericEntry => "atmospheric_entry",
+        }
+    }
+}
+
+/// Why a sampled contact lies in no encounter's tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnattributedContactReason {
+    /// The nominal orbit has no close approach to the body.
+    NoNominalCloseApproach,
+    /// The contact lies inside the nominal's capture of the body.
+    InsideNominalCapture,
+    /// The encounter holding it is withheld.
+    EncounterWithheld,
+}
+
+impl UnattributedContactReason {
+    /// Decode the C ABI's `i32` code (`-1` is "not applicable" and decodes to `None`; any other code this build has no name for is refused).
+    pub fn from_code(code: i32) -> Result<Option<Self>> {
+        Ok(match code {
+            -1 => None,
+            0 => Some(Self::NoNominalCloseApproach),
+            1 => Some(Self::InsideNominalCapture),
+            2 => Some(Self::EncounterWithheld),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "C ABI returned unknown unattributed contact reason code: {other}"
+                )));
+            }
+        })
+    }
+
+    /// The C ABI code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::NoNominalCloseApproach => 0,
+            Self::InsideNominalCapture => 1,
+            Self::EncounterWithheld => 2,
+        }
+    }
+
+    /// The snake_case label the Python and CLI channels print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoNominalCloseApproach => "no_nominal_close_approach",
+            Self::InsideNominalCapture => "inside_nominal_capture",
+            Self::EncounterWithheld => "encounter_withheld",
+        }
+    }
+}
+
+/// The expansion-validity verdict of a capture periapsis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpansionValidityKind {
+    /// Assessed: `validity_index` is read against `validity_bound`.
+    Assessed,
+    /// The run propagated no curvature here.
+    NoCurvaturePropagated,
+    /// The curvature was not retained.
+    CurvatureNotRetained,
+    /// The assessment failed.
+    AssessmentFailed,
+    /// The linear position block is not positive definite.
+    PositionBlockNotPositiveDefinite,
+    /// The linear velocity block is not positive definite.
+    VelocityBlockNotPositiveDefinite,
+    /// Both linear blocks are not positive definite.
+    BothBlocksNotPositiveDefinite,
+}
+
+impl ExpansionValidityKind {
+    /// Decode the C ABI's `i32` code (`-1` is "not applicable" and decodes to `None`; any other code this build has no name for is refused).
+    pub fn from_code(code: i32) -> Result<Option<Self>> {
+        Ok(match code {
+            -1 => None,
+            0 => Some(Self::Assessed),
+            1 => Some(Self::NoCurvaturePropagated),
+            2 => Some(Self::CurvatureNotRetained),
+            3 => Some(Self::AssessmentFailed),
+            4 => Some(Self::PositionBlockNotPositiveDefinite),
+            5 => Some(Self::VelocityBlockNotPositiveDefinite),
+            6 => Some(Self::BothBlocksNotPositiveDefinite),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "C ABI returned unknown expansion validity code: {other}"
+                )));
+            }
+        })
+    }
+
+    /// The C ABI code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Assessed => 0,
+            Self::NoCurvaturePropagated => 1,
+            Self::CurvatureNotRetained => 2,
+            Self::AssessmentFailed => 3,
+            Self::PositionBlockNotPositiveDefinite => 4,
+            Self::VelocityBlockNotPositiveDefinite => 5,
+            Self::BothBlocksNotPositiveDefinite => 6,
+        }
+    }
+
+    /// The snake_case label the Python and CLI channels print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Assessed => "assessed",
+            Self::NoCurvaturePropagated => "no_curvature_propagated",
+            Self::CurvatureNotRetained => "curvature_not_retained",
+            Self::AssessmentFailed => "assessment_failed",
+            Self::PositionBlockNotPositiveDefinite => "position_block_not_positive_definite",
+            Self::VelocityBlockNotPositiveDefinite => "velocity_block_not_positive_definite",
+            Self::BothBlocksNotPositiveDefinite => "both_blocks_not_positive_definite",
+        }
     }
 }
 
@@ -351,10 +739,13 @@ impl PropagatedState {
 /// - **Encounter events**: `close_approach_start`, `close_approach_end`,
 ///   `periapsis`, `apoapsis`, `soi_entry`, `soi_exit`,
 ///   `capture_start`, `capture_end`, `shadow_entry`, `shadow_exit`,
-///   `atmospheric_entry`, `atmospheric_exit`, `impact`,
-///   `possible_impact`.
-/// - **Diagnostic events** (emitted only when the corresponding
-///   `*_threshold` is set on
+///   `atmospheric_entry`, `atmospheric_exit`, `impact`, `surface_exit`,
+///   `possible_impact`, `sampled_contact_outside_encounters`,
+///   `captured_at_epoch`, `capture_episode` (followed by one
+///   `capture_periapsis` row per nested periapsis record).
+/// - **Diagnostic events** (`high_sensitivity`, `chaotic_region`,
+///   `high_nonlinearity`, `keyhole`, `bifurcation`; emitted only when the
+///   corresponding `*_threshold` or switch is set on
 ///   [`DiagnosticsConfig`](super::config::DiagnosticsConfig)):
 ///   `high_sensitivity`, `chaotic_region`, `high_nonlinearity`.
 ///
@@ -363,7 +754,7 @@ impl PropagatedState {
 pub struct Event {
     /// Event type (e.g. `"periapsis"`, `"close_approach_start"`).
     pub event_type: String,
-    /// Orbit identifier — the caller's `Orbit.orbit_id`, or a positional
+    /// Orbit identifier: the caller's `Orbit.orbit_id`, or a positional
     /// `"orbit_{i}"` if the caller didn't tag the orbit.
     pub orbit_id: String,
     /// Object identifier joined from the input batch via `orbit_id`.
@@ -374,14 +765,14 @@ pub struct Event {
     pub body: Option<Origin>,
     /// Event epoch.
     pub epoch: crate::Epoch,
-    /// Distance to body (AU). NaN if not applicable.
+    /// Distance to body (au). NaN if not applicable.
     pub distance_au: f64,
     /// Distance to body (km). NaN if not applicable.
     pub distance_km: f64,
-    /// Relative velocity (AU/day). NaN if not applicable.
+    /// Relative velocity (au/day). NaN if not applicable.
     pub relative_velocity_au_day: f64,
     /// `capture_start` / `capture_end`: two-body energy w.r.t. the
-    /// capturing body (AU²/day²). NaN for other events.
+    /// capturing body (au²/day²). NaN for other events.
     pub two_body_energy: f64,
     /// `capture_*`: CR3BP Jacobi constant. NaN when unavailable.
     pub jacobi_constant: f64,
@@ -410,32 +801,35 @@ pub struct Event {
     /// reaching the particle (1 = full sun, 0 = total eclipse). NaN for
     /// other events.
     pub illumination: f64,
-    /// `periapsis`: relative position x w.r.t. the approached body (AU).
+    /// `periapsis`: relative position x w.r.t. the approached body (au).
     /// NaN for other events.
     pub relative_x: f64,
-    /// `periapsis`: relative position y w.r.t. the approached body (AU).
+    /// `periapsis`: relative position y w.r.t. the approached body (au).
     pub relative_y: f64,
-    /// `periapsis`: relative position z w.r.t. the approached body (AU).
+    /// `periapsis`: relative position z w.r.t. the approached body (au).
     pub relative_z: f64,
-    /// `periapsis`: relative velocity x w.r.t. the approached body (AU/day).
+    /// `periapsis`: relative velocity x w.r.t. the approached body (au/day).
     /// NaN for other events.
     pub relative_vx: f64,
-    /// `periapsis`: relative velocity y w.r.t. the approached body (AU/day).
+    /// `periapsis`: relative velocity y w.r.t. the approached body (au/day).
     pub relative_vy: f64,
-    /// `periapsis`: relative velocity z w.r.t. the approached body (AU/day).
+    /// `periapsis`: relative velocity z w.r.t. the approached body (au/day).
     pub relative_vz: f64,
-    /// `possible_impact`: effective capture radius with gravitational
-    /// focusing (AU). NaN for other events.
+    /// `possible_impact`: the body's physical radius (au), not the
+    /// gravitationally focused radius. The impact probability is computed
+    /// against the focused radius, which `compute_b_planes` reports as
+    /// `effective_radius_km`. NaN for other events.
     pub effective_radius_au: f64,
-    /// `possible_impact`: effective capture radius with gravitational
-    /// focusing (km). NaN for other events.
+    /// `possible_impact`: the body's physical radius (km); see
+    /// [`effective_radius_au`](Self::effective_radius_au). NaN for other
+    /// events.
     pub effective_radius_km: f64,
-    /// `possible_impact`: 1σ uncertainty along the miss direction (AU).
+    /// `possible_impact`: 1σ uncertainty along the miss direction (au).
     /// NaN for other events.
     pub sigma_distance_au: f64,
     /// `possible_impact`: linear impact probability. NaN for other events.
     pub ip_linear: f64,
-    /// `possible_impact`: second-order (Edgeworth) impact probability.
+    /// `possible_impact`: second-order impact probability.
     /// NaN for other events or first-order runs.
     pub ip_second_order: f64,
     /// `possible_impact`: local nonlinearity κ. NaN when unavailable.
@@ -461,6 +855,100 @@ pub struct Event {
     /// `covariance_regime_change`: upper κ value recorded in this audit
     /// payload. NaN for other events.
     pub threshold_above: f64,
+    /// `CapturedAtEpoch` payload: the capture criterion the record is judged under, an `EMPYREAN_CAPTURE_CRITERION_*` value (1 population, 2 individual, 3 energy-only). `0` for other events.
+    pub capture_criterion: Option<CaptureCriterion>,
+    /// `CaptureEpisode` and `CapturePeriapsis` payload: the episode's start , the key that ties a periapsis row to its episode. `None` for other events. Delivered as an epoch in the request scale.
+    pub episode_start: Option<crate::Epoch>,
+    /// `CaptureEpisode` payload: `1` when the arc starts captured, `0` otherwise. `None` for other events.
+    pub starts_captured: Option<bool>,
+    /// `CaptureEpisode` payload: the episode's end . `None` when the capture is still open at the run's edge, and for other events (tell them apart by `starts_captured`, which is `-1` on other events). Delivered as an epoch in the request scale.
+    pub episode_end: Option<crate::Epoch>,
+    /// `CaptureEpisode` payload: the covariance kind the nested probabilities are under (`EMPYREAN_COVARIANCE_KIND_*`). `0xFF` for other events.
+    pub episode_method: Option<CovarianceKind>,
+    /// `CaptureEpisode` payload: `0` the episode probability is delivered (Monte Carlo), `1` withheld because the method is no estimator of it, `2` withheld because no draw resolved. `None` for other events.
+    pub episode_status: Option<EpisodeProbabilityStatus>,
+    /// `CaptureEpisode` payload: the episode's impact probability (status `0` only). NaN otherwise.
+    pub episode_probability: f64,
+    /// `CaptureEpisode` payload: lower end of the exact Clopper-Pearson interval on `episode_probability`. NaN otherwise.
+    pub episode_interval_lo: f64,
+    /// `CaptureEpisode` payload: upper end of that interval. NaN otherwise.
+    pub episode_interval_hi: f64,
+    /// `CaptureEpisode` payload (status `0` and `2`): the surface the impactors were tested against, `0` ellipsoid, `1` sphere. `None` otherwise.
+    pub contact_surface: Option<ContactSurface>,
+    /// `CaptureEpisode` (tally) and `SampledContactOutsideEncounters` payload: the sampled method that drew the members, `0` sigma-point, `1` Monte Carlo. `None` otherwise.
+    pub sample_method: Option<SampleMethod>,
+    /// Sampled tally: members whose first surface contact was with this body inside the window. `None` when there is no tally.
+    pub tally_impactors: Option<u64>,
+    /// Sampled tally: members that entered the atmosphere and left without reaching the surface. `None` when there is no tally.
+    pub tally_atmospheric_entries: Option<u64>,
+    /// Sampled tally: members that reached a periapsis inside the window and neither struck nor entered. `None` when there is no tally.
+    pub tally_periapsis_misses: Option<u64>,
+    /// Sampled tally: members that never came into the window. `None` when there is no tally.
+    pub tally_wide_misses: Option<u64>,
+    /// Sampled tally: members whose earlier contact came first. `None` when there is no tally.
+    pub tally_absorbed: Option<u64>,
+    /// Sampled tally: members still inside the zone at the leg horizon (out of the denominator). `None` when there is no tally.
+    pub tally_unresolved: Option<u64>,
+    /// Sampled tally: members whose flight failed (out of the denominator). `None` when there is no tally.
+    pub tally_failed: Option<u64>,
+    /// Sampled tally sub-count: members left out of the target-plane moment because bound to the body. `None` when there is no tally.
+    pub tally_bound_to_body: Option<u64>,
+    /// Sampled tally sub-count: members left out of the target-plane moment because the approach is near parabolic. `None` when there is no tally.
+    pub tally_near_parabolic: Option<u64>,
+    /// Members drawn: the tally's, or the sampled contact's set size. `None` for other events.
+    pub drawn: Option<u64>,
+    /// `SampledContactOutsideEncounters` payload: `0` surface contact, `1` atmospheric entry that did not reach the surface. `None` for other events.
+    pub contact_kind: Option<ContactKind>,
+    /// `SampledContactOutsideEncounters` payload: the member's index in its set. `None` for other events.
+    pub member_index: Option<u64>,
+    /// `SampledContactOutsideEncounters` payload: why no encounter holds the contact, `0` no nominal close approach, `1` inside a nominal capture, `2` the encounter is withheld. `None` for other events.
+    pub unattributed_reason: Option<UnattributedContactReason>,
+    /// `SampledContactOutsideEncounters` payload: for reason `1` the capture's start (`None` when open), for reason `2` the withheld encounter's periapsis epoch. `None` otherwise. Delivered as an epoch in the request scale.
+    pub reason_start: Option<crate::Epoch>,
+    /// `SampledContactOutsideEncounters` payload: for reason `1` the capture's end (`None` when open). `None` otherwise. Delivered as an epoch in the request scale.
+    pub reason_end: Option<crate::Epoch>,
+    /// `CapturePeriapsis` payload: the passage's impact probability under the episode's method, a non-additive diagnostic. NaN when the method forms none or the rung refused, and for other events.
+    pub periapsis_probability: f64,
+    /// `CapturePeriapsis` payload: the expansion-validity verdict, `0` assessed, `1` no curvature propagated, `2` curvature not retained, `3` assessment failed, `4` position block not positive definite, `5` velocity block not positive definite, `6` both blocks not positive definite. `None` for other events.
+    pub validity_kind: Option<ExpansionValidityKind>,
+    /// `CapturePeriapsis` payload: the whitened expansion index (verdict `0` only). NaN otherwise.
+    pub validity_index: f64,
+    /// `CapturePeriapsis` payload: the bound the index is read against (verdict `0` only). NaN otherwise.
+    pub validity_bound: f64,
+    /// `HighSensitivity` (the STM sensitivity), `ChaoticRegion` (the Lyapunov exponent), `HighNonlinearity` (the index) and `Keyhole` (the keyhole metric) payload. NaN for other events.
+    pub diagnostic_value: f64,
+    /// `HighSensitivity`, `ChaoticRegion` and `HighNonlinearity` payload: the threshold the value crossed. NaN for other events.
+    pub diagnostic_threshold: f64,
+    /// `Keyhole` payload: the keyhole's width (km). NaN for other events.
+    pub keyhole_width_km: f64,
+    /// Free text carrying what the typed fields do not: for `bifurcation`, the bifurcation type and the second-order refusal's own message; for a `nominal_encounter` with an unresolved plane, the disc refusal's own message. Empty for other events.
+    pub detail: String,
+    /// `nominal_encounter`: whether the periapsis lies below the body's surface (the approach strikes, so the plane is read at the inbound crossing). `None` for other events.
+    pub periapsis_below_surface: Option<bool>,
+    /// `nominal_encounter`: which plane the record formed. `None` for other events.
+    pub plane_region: Option<crate::PlaneRegion>,
+    /// `nominal_encounter`: why no plane was formed, for an unresolved region. `None` otherwise.
+    pub plane_disc_refusal: Option<crate::DiscRefusalKind>,
+    /// `nominal_encounter`: where the nominal lands on the plane (km), first axis. NaN when no plane was formed and for other events.
+    pub plane_center_1_km: f64,
+    /// `nominal_encounter`: where the nominal lands on the plane (km), second axis. NaN when no plane was formed and for other events.
+    pub plane_center_2_km: f64,
+    /// `nominal_encounter`: the plane's disc radius (km). NaN when no plane was formed and for other events.
+    pub plane_radius_km: f64,
+    /// `nominal_encounter`: the plane's first in-plane axis (unit vector). NaN when no plane was formed and for other events.
+    pub plane_axis_1: [f64; 3],
+    /// `nominal_encounter`: the plane's second in-plane axis (unit vector). NaN when no plane was formed and for other events.
+    pub plane_axis_2: [f64; 3],
+    /// `nominal_encounter`: the state the plane is read at. `None` when none was obtained and for other events.
+    pub plane_state_point: Option<crate::PlaneStatePoint>,
+    /// `nominal_encounter`: the reference radius (au) of an inbound crossing. NaN otherwise.
+    pub plane_state_crossing_radius_au: f64,
+    /// `nominal_encounter`: the epoch the plane is read at. `None` when no state was obtained and for other events.
+    pub plane_state_epoch: Option<crate::Epoch>,
+    /// `nominal_encounter`: the body-relative position the plane is read at (au). NaN when none was obtained and for other events.
+    pub plane_state_position_au: [f64; 3],
+    /// `nominal_encounter`: the body-relative velocity at that state (au/day). NaN when none was obtained and for other events.
+    pub plane_state_velocity_au_day: [f64; 3],
 }
 
 impl Event {
@@ -489,7 +977,7 @@ impl Event {
         // Every other unresolvable tag is an error, not a `None`. The C
         // ABI grew `EMPYREAN_COVARIANCE_KIND_UNKNOWN` (0xFE) precisely so
         // that a kind this ABI has no tag for is refused rather than
-        // folded onto a concrete one — and swallowing it here would undo
+        // folded onto a concrete one, and swallowing it here would undo
         // that at the last hop, reporting "this event has no covariance
         // kind" for an event that has one this build cannot name. The two
         // facts are not the same and must not share a representation.
@@ -498,6 +986,24 @@ impl Event {
                 Ok(None)
             } else {
                 CovarianceKind::from_u8(tag).map(Some)
+            }
+        };
+        // An engine-found instant in the request scale; NaN is "absent".
+        let epoch_opt = |mjd: f64| -> Result<Option<crate::Epoch>> {
+            if mjd.is_nan() {
+                Ok(None)
+            } else {
+                crate::Epoch::from_mjd_tdb(mjd).to_scale(request).map(Some)
+            }
+        };
+        // A count: `-1` is "not applicable"; any other negative is refused.
+        let count_opt = |n: i64| -> Result<Option<u64>> {
+            match n {
+                -1 => Ok(None),
+                n if n >= 0 => Ok(Some(n as u64)),
+                other => Err(Error::invalid_input(format!(
+                    "C ABI returned a negative count: {other}"
+                ))),
             }
         };
         Ok(Self {
@@ -540,6 +1046,87 @@ impl Event {
             kappa: e.kappa,
             threshold_below: e.threshold_below,
             threshold_above: e.threshold_above,
+            capture_criterion: match e.capture_criterion {
+                0 => None,
+                c if c == empyrean_sys::EMPYREAN_CAPTURE_CRITERION_POPULATION => {
+                    Some(CaptureCriterion::Population)
+                }
+                c if c == empyrean_sys::EMPYREAN_CAPTURE_CRITERION_INDIVIDUAL => {
+                    Some(CaptureCriterion::Individual)
+                }
+                c if c == empyrean_sys::EMPYREAN_CAPTURE_CRITERION_ENERGY_ONLY => {
+                    Some(CaptureCriterion::EnergyOnly)
+                }
+                other => {
+                    return Err(Error::invalid_input(format!(
+                        "C ABI returned unknown capture criterion code: {other}"
+                    )));
+                }
+            },
+            episode_start: epoch_opt(e.episode_start_mjd_tdb)?,
+            starts_captured: match e.starts_captured {
+                -1 => None,
+                0 => Some(false),
+                1 => Some(true),
+                other => {
+                    return Err(Error::invalid_input(format!(
+                        "C ABI returned unknown starts_captured value: {other}"
+                    )));
+                }
+            },
+            episode_end: epoch_opt(e.end_epoch_mjd_tdb)?,
+            episode_method: kind_opt(e.episode_method)?,
+            episode_status: EpisodeProbabilityStatus::from_code(e.episode_status)?,
+            episode_probability: e.episode_probability,
+            episode_interval_lo: e.episode_interval_lo,
+            episode_interval_hi: e.episode_interval_hi,
+            contact_surface: ContactSurface::from_code(e.contact_surface)?,
+            sample_method: SampleMethod::from_code(e.sample_method)?,
+            tally_impactors: count_opt(e.tally_impactors)?,
+            tally_atmospheric_entries: count_opt(e.tally_atmospheric_entries)?,
+            tally_periapsis_misses: count_opt(e.tally_periapsis_misses)?,
+            tally_wide_misses: count_opt(e.tally_wide_misses)?,
+            tally_absorbed: count_opt(e.tally_absorbed)?,
+            tally_unresolved: count_opt(e.tally_unresolved)?,
+            tally_failed: count_opt(e.tally_failed)?,
+            tally_bound_to_body: count_opt(e.tally_bound_to_body)?,
+            tally_near_parabolic: count_opt(e.tally_near_parabolic)?,
+            drawn: count_opt(e.drawn)?,
+            contact_kind: ContactKind::from_code(e.contact_kind)?,
+            member_index: count_opt(e.member_index)?,
+            unattributed_reason: UnattributedContactReason::from_code(e.unattributed_reason)?,
+            reason_start: epoch_opt(e.reason_start_mjd_tdb)?,
+            reason_end: epoch_opt(e.reason_end_mjd_tdb)?,
+            periapsis_probability: e.periapsis_probability,
+            validity_kind: ExpansionValidityKind::from_code(e.validity_kind)?,
+            validity_index: e.validity_index,
+            validity_bound: e.validity_bound,
+            diagnostic_value: e.diagnostic_value,
+            diagnostic_threshold: e.diagnostic_threshold,
+            keyhole_width_km: e.keyhole_width_km,
+            detail: cstr_to_string(e.detail),
+            periapsis_below_surface: match e.periapsis_below_surface {
+                -1 => None,
+                0 => Some(false),
+                1 => Some(true),
+                other => {
+                    return Err(Error::invalid_input(format!(
+                        "C ABI returned periapsis_below_surface {other}"
+                    )));
+                }
+            },
+            plane_region: crate::PlaneRegion::from_code(e.plane_region)?,
+            plane_disc_refusal: crate::DiscRefusalKind::from_wire(e.plane_disc_refusal)?,
+            plane_center_1_km: e.plane_center_1_km,
+            plane_center_2_km: e.plane_center_2_km,
+            plane_radius_km: e.plane_radius_km,
+            plane_axis_1: [e.plane_axis_1_x, e.plane_axis_1_y, e.plane_axis_1_z],
+            plane_axis_2: [e.plane_axis_2_x, e.plane_axis_2_y, e.plane_axis_2_z],
+            plane_state_point: crate::PlaneStatePoint::from_code(e.plane_state_point)?,
+            plane_state_crossing_radius_au: e.plane_state_crossing_radius_au,
+            plane_state_epoch: epoch_opt(e.plane_state_epoch_mjd_tdb)?,
+            plane_state_position_au: [e.plane_state_x, e.plane_state_y, e.plane_state_z],
+            plane_state_velocity_au_day: [e.plane_state_vx, e.plane_state_vy, e.plane_state_vz],
         })
     }
 }
@@ -553,7 +1140,7 @@ impl Event {
 /// second-order mean correction is omitted by design). A consumer can
 /// evaluate
 /// \\(\sum_k w_k \\, \mathcal{N}(x \mid \mu_k, \Sigma_k)\\)
-/// directly at that epoch — no further propagation is needed.
+/// directly at that epoch; no further propagation is needed.
 ///
 /// Each component is basis-tagged, so the mixture is self-describing
 /// rather than relying on positional alignment with the propagated
@@ -567,20 +1154,26 @@ impl Event {
 /// `empyrean::propagate::MixtureComponent`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixtureComponent {
-    /// Prior split weight from the Gaussian splitting library — never
+    /// Prior split weight from the Gaussian splitting library, never
     /// likelihood-reweighted.
     pub weight: f64,
     /// Propagated sub-Gaussian centroid `[x, y, z, vx, vy, vz]` at the
-    /// CA epoch (AU, AU/day), in the basis given by
+    /// CA epoch (au, au/day), in the basis given by
     /// [`frame`](Self::frame) / [`origin`](Self::origin).
     pub mean: [f64; 6],
-    /// The component covariance as one packed joint — the single covariance
+    /// The component covariance as one packed joint, the single covariance
     /// home. Its leading \\(6 \times 6\\) is \\(\Phi \Sigma_k \Phi^\top\\) in
     /// the same basis as [`mean`](Self::mean).
-    pub joint: crate::PackedJoint,
+    ///
+    /// `None` when the engine formed no validity index for this component (a
+    /// capture-epoch record or a failed component): it has no
+    /// self-describing uncertainty, and none is stated rather than a block
+    /// of zeros. The weight, mean and [`status`](Self::status) are still
+    /// delivered.
+    pub joint: Option<crate::PackedJoint>,
     /// How this component resolved at the close approach.
     pub status: ComponentStatus,
-    /// Reference frame `mean` / `joint` are expressed in — the integration
+    /// Reference frame `mean` / `joint` are expressed in: the integration
     /// frame of the run.
     pub frame: Frame,
     /// Origin (center body) `mean` is expressed relative to. Matches the
@@ -588,6 +1181,20 @@ pub struct MixtureComponent {
     /// differ between CA epochs of the same chain when origin switching
     /// occurred.
     pub origin: Origin,
+    /// The component's curvature switch statistic at its epoch, its kind
+    /// named: the position trace growth of its second-order moment over its
+    /// first-order one. Says which moment the component publishes, not that
+    /// the moment is right. `None` where the engine formed none (a failed
+    /// component, a capture-epoch record).
+    pub expansion_index: Option<crate::Nonlinearity>,
+    /// The component's own whitened state validity index at its epoch, or
+    /// the named reason none was formed; `None` exactly when
+    /// [`joint`](Self::joint) is.
+    pub validity_index: Option<crate::ExpansionIndex>,
+    /// On a target-plane mixture, the radius (km) of the disc this
+    /// component's probability was integrated over; `None` on every other row
+    /// and where no disc was formed.
+    pub disc_radius_km: Option<f64>,
 }
 
 /// How one adaptive-Gaussian-mixture component resolved at a close approach.
@@ -599,20 +1206,21 @@ pub struct MixtureComponent {
 pub enum ComponentStatus {
     /// The component resolved to a usable second moment.
     Resolved,
-    /// The curvature test refused the second-order correction; `rho` is the
-    /// measured quadratic/linear ratio that drove the refusal.
-    CurvatureRefused {
-        /// The measured curvature ρ.
-        rho: f64,
-    },
+    /// The component's curvature was refused but its first-order image
+    /// stands: it stays in the mixture and in its collapse at that
+    /// first-order image. Carries no measured value.
+    CurvedDiscRefused,
     /// The component did not resolve at this epoch.
     Unresolved,
     /// The component's sub-propagation failed.
     Failed,
+    /// The component's periapsis lies below the body's surface (it strikes):
+    /// the engine formed no moment for it, so it carries its weight and mean
+    /// and no [`joint`](MixtureComponent::joint).
+    PeriapsisBelowSurface,
     /// The sampled on-sky ensemble overflowed the flat-sky linearization
     /// bound; `extent` is the measured on-sky angular spread in RADIANS that
-    /// drove the refusal — a different quantity from `CurvatureRefused`'s
-    /// dimensionless `rho`, carried through the same C ABI side-value slot.
+    /// drove the refusal, carried through the C ABI side-value slot.
     SkyLinearizationRefused {
         /// The measured on-sky angular extent, radians.
         extent: f64,
@@ -623,15 +1231,18 @@ impl ComponentStatus {
     pub(crate) fn from_ffi(status: u8, rho: f64) -> Result<Self> {
         Ok(match status as u32 {
             empyrean_sys::EMPYREAN_MIXTURE_COMPONENT_STATUS_RESOLVED => Self::Resolved,
-            empyrean_sys::EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVATURE_REFUSED => {
-                Self::CurvatureRefused { rho }
+            empyrean_sys::EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVED_DISC_REFUSED => {
+                Self::CurvedDiscRefused
             }
             empyrean_sys::EMPYREAN_MIXTURE_COMPONENT_STATUS_UNRESOLVED => Self::Unresolved,
             empyrean_sys::EMPYREAN_MIXTURE_COMPONENT_STATUS_FAILED => Self::Failed,
+            empyrean_sys::EMPYREAN_MIXTURE_COMPONENT_STATUS_PERIAPSIS_BELOW_SURFACE => {
+                Self::PeriapsisBelowSurface
+            }
             empyrean_sys::EMPYREAN_MIXTURE_COMPONENT_STATUS_SKY_LINEARIZATION_REFUSED => {
                 // The C ABI's single side-value slot (`rho`) carries the
                 // on-sky angular extent (radians) for this status, not a
-                // curvature — decoded here by name so a consumer never reads
+                // curvature; decoded here by name so a consumer never reads
                 // a radian spread as a ρ.
                 Self::SkyLinearizationRefused { extent: rho }
             }
@@ -644,7 +1255,7 @@ impl ComponentStatus {
     }
 }
 
-/// One orbit's retained AGM mixture decomposition — the components
+/// One orbit's retained AGM mixture decomposition, the components
 /// kept at each close approach where the splitter actually fired.
 ///
 /// Named to match `empyrean_core::propagation::MixtureChain` exactly;
@@ -671,7 +1282,7 @@ impl ComponentStatus {
 ///   [`MixtureComponent::weight`] and check.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixtureChain {
-    /// Orbit identifier — the caller's `Orbit.orbit_id`, or a positional
+    /// Orbit identifier: the caller's `Orbit.orbit_id`, or a positional
     /// `"orbit_{i}"` if the caller didn't tag the orbit.
     ///
     /// Empty on a row padded in for a batch the engine returned no
@@ -699,12 +1310,29 @@ impl MixtureComponent {
             ))
         })?;
         let frame = crate::coordinate::int_to_frame(c.frame)?;
-        let joint = unsafe { crate::PackedJoint::from_ffi(&c.joint) }?.ok_or_else(|| {
-            Error::invalid_input(
-                "C ABI returned a width-0 joint for a mixture component, which must carry a \
-                 covariance",
-            )
-        })?;
+        let joint = match c.has_joint {
+            0 => None,
+            1 => Some(
+                unsafe { crate::PackedJoint::from_ffi(&c.joint) }?.ok_or_else(|| {
+                    Error::invalid_input(
+                        "C ABI flagged a mixture component joint present but returned a \
+                         width-0 joint",
+                    )
+                })?,
+            ),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "C ABI returned has_joint = {other} for a mixture component (expected 0 or 1)"
+                )));
+            }
+        };
+        let validity_index = crate::ExpansionIndex::from_ffi(&c.validity_index)?;
+        if validity_index.is_some() != joint.is_some() {
+            return Err(Error::invalid_input(
+                "C ABI returned a mixture component whose joint and validity index disagree: \
+                 each is present exactly when the other is",
+            ));
+        }
         Ok(Self {
             weight: c.weight,
             mean: c.mean,
@@ -712,12 +1340,15 @@ impl MixtureComponent {
             status: ComponentStatus::from_ffi(c.status, c.rho)?,
             frame,
             origin,
+            expansion_index: crate::Nonlinearity::from_ffi(&c.expansion_index)?,
+            validity_index,
+            disc_radius_km: (!c.disc_radius_km.is_nan()).then_some(c.disc_radius_km),
         })
     }
 }
 
 impl MixtureChain {
-    /// A chain that retained nothing — no CA epochs, no components, no
+    /// A chain that retained nothing: no CA epochs, no components, no
     /// identifier.
     ///
     /// This is how "this orbit split nothing" is spelled, and it is what
@@ -740,7 +1371,7 @@ impl MixtureChain {
     /// nullable (an orbit that produced no mixture gets a row with
     /// `num_ca_epochs == 0` and all-null pointers), and
     /// `slice::from_raw_parts` requires a non-null pointer even for
-    /// length 0 — so each is guarded on its own rather than inferred
+    /// length 0, so each is guarded on its own rather than inferred
     /// from a sibling's count.
     ///
     /// `components_offset` / `components_per_epoch` cross an FFI
@@ -849,7 +1480,7 @@ impl MixtureChain {
 ///
 /// A per-orbit failure no longer ends the whole batch: the failing orbit's slot
 /// is [`Failed`](OrbitOutcome::Failed) while every other orbit delivers, and the
-/// call still succeeds. Delivery is this value alone — never a row count, which
+/// call still succeeds. Delivery is this value alone, never a row count, which
 /// is zero for a [`Delivered`](OrbitOutcome::Delivered) orbit whose marker stop
 /// fired before its first requested epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -883,7 +1514,7 @@ impl OrbitOutcome {
 ///
 /// `states` is flat and orbit-major: each input orbit's delivered rows form
 /// a contiguous block, in input order. It is `num_orbits × num_epochs` only
-/// when every orbit delivered every epoch — a failed or short orbit
+/// when every orbit delivered every epoch; a failed or short orbit
 /// contributes fewer rows (or none), so map rows to orbits with
 /// [`rows_for`](Self::rows_for) / [`outcomes`](Self::outcomes), never a
 /// uniform `orbit_index × num_epochs` grid.
@@ -893,8 +1524,8 @@ impl OrbitOutcome {
 /// / [`covariance_at_cartesian`](Self::covariance_at_cartesian)) can
 /// recompute the resolved-kind readback; it is freed on drop.
 ///
-/// That retained result is the larger half of this value — about 60 kB
-/// per (orbit, epoch) against roughly 4 kB for the states, measured — so
+/// That retained result is the larger half of this value, about 60 kB
+/// per (orbit, epoch) against roughly 4 kB for the states, measured, so
 /// a caller that reads nothing but [`states`](Self::states) is holding
 /// fifteen sixteenths of the weight for nothing until the value goes out
 /// of scope. [`into_states`](Self::into_states) is the way to hand it
@@ -902,26 +1533,34 @@ impl OrbitOutcome {
 #[derive(Debug)]
 pub struct PropagationResult {
     /// Propagated states (flat, orbit-major order). Within each orbit,
-    /// rows are in **ascending epoch order, always** — positional pairing
+    /// rows are in **ascending epoch order, always**; positional pairing
     /// against an ascending, duplicate-free request grid is exact; for
     /// any other request shape, join on each state's `epoch`.
     pub states: Vec<PropagatedState>,
     /// Object identifiers, one per delivered state row and positionally
-    /// parallel to [`states`](Self::states) (not one per input orbit — a
+    /// parallel to [`states`](Self::states) (not one per input orbit; a
     /// failed orbit contributes no row here). Map rows to input orbits with
     /// [`rows_for`](Self::rows_for) / [`outcomes`](Self::outcomes).
     pub object_ids: Vec<String>,
-    /// Detected events (one list across all orbits — disambiguate via
+    /// Detected events (one list across all orbits; disambiguate via
     /// `Event::orbit_id`).
     pub events: Vec<Event>,
-    /// Retained AGM mixture decompositions — **one row per input
+    /// The dense points of every encounter: one row per point the engine
+    /// sampled while an orbit flew through a close approach, in the engine's
+    /// order (encounter by encounter, in time inside one). Empty unless
+    /// [`EventConfig::dense_output`](super::EventConfig::dense_output) is
+    /// set, and for a run in which no orbit had an encounter. The
+    /// encounter's own events are in [`events`](Self::events); the engine
+    /// states no link from an event to its encounter.
+    pub encounters: Vec<EncounterPoint>,
+    /// Retained AGM mixture decompositions: **one row per input
     /// orbit**, positional with the input batch, not per state. An orbit
     /// whose splitter never fired carries an empty
     /// [`MixtureChain::components`] rather than being absent, so the
     /// positional join holds for every method and every batch.
     ///
     /// The engine returns no chains at all for a batch in which no orbit
-    /// produced sensitivity tensors — a batch whose orbits carry no
+    /// produced sensitivity tensors; a batch whose orbits carry no
     /// covariance, under any method. Those rows are padded here to empty
     /// chains, which is the same claim ("nothing split") the engine
     /// makes per-orbit; a padded row has an empty
@@ -937,6 +1576,21 @@ pub struct PropagationResult {
     /// read delivery from this, never from a row count. Map rows to orbits
     /// with [`rows_for`](Self::rows_for).
     pub outcomes: Vec<OrbitOutcome>,
+    /// The typed warnings the run raised, in the engine's order: each with
+    /// its kind, the orbit it names ([`crate::PropagationWarning::orbit_id`]), its
+    /// typed fields and the engine's message. A withheld or conditioned
+    /// covariance, a Monte Carlo run below its ensemble floor and an
+    /// Earth-orientation fallback are reported here and nowhere else; an
+    /// empty list is a run that raised none. Read one orbit's with
+    /// [`warnings_for`](Self::warnings_for).
+    pub warnings: Vec<crate::PropagationWarning>,
+    /// What [`UncertaintyMethod::Auto`](crate::UncertaintyMethod::Auto)
+    /// decided, one entry per input orbit in input order: the gate, the
+    /// close-approach windows it escalated, the rows it condemned and the
+    /// Monte Carlo run they climbed to. `None` for an orbit that did not run
+    /// `Auto` (every orbit, under any other method). Why each *row* carries
+    /// its rung is [`PropagatedState::auto_basis`].
+    pub auto_decisions: Vec<Option<crate::AutoDecision>>,
     /// Retained C-ABI result, freed on drop. The owned `states` /
     /// `object_ids` / `events` / `mixtures` above are independent
     /// copies; this is kept solely to back the lazy tagged-covariance
@@ -954,7 +1608,7 @@ pub struct PropagationResult {
 ///
 /// The `Drop` lives here rather than on [`PropagationResult`] for one
 /// reason: a type with a `Drop` impl cannot be destructured, and
-/// [`PropagationResult::into_states`] is exactly a destructuring — it
+/// [`PropagationResult::into_states`] is exactly a destructuring; it
 /// hands back the owned states and releases everything else. With the
 /// guard one level down, that method is ordinary safe code instead of a
 /// `ManuallyDrop` / `ptr::read` dance.
@@ -969,7 +1623,7 @@ thread_local! {
     /// otherwise invisible: the free happens across the FFI boundary and
     /// leaves nothing behind for the caller to inspect. Counting here is
     /// what lets [`PropagationResult::into_states`] be shown to release
-    /// **early** rather than merely eventually — the distinction the
+    /// **early** rather than merely eventually, the distinction the
     /// method exists for.
     ///
     /// Per-thread rather than process-wide because the test harness runs
@@ -997,19 +1651,25 @@ impl std::ops::Deref for RetainedFfiResult {
 }
 
 // SAFETY: the retained `EmpyreanPropagationResult` (and the rich result
-// behind its `lazy_handle`) is uniquely owned by this `PropagationResult`
-// — there is no shared mutable aliasing. The lazy accessors take `&self`
+// behind its `lazy_handle`) is uniquely owned by this `PropagationResult`;
+// there is no shared mutable aliasing. The lazy accessors take `&self`
 // and only read the retained result, and drop frees it exactly once on
 // the owning thread, so the value is sound to move between threads.
 unsafe impl Send for PropagationResult {}
 
 impl PropagationResult {
+    // One argument per retained channel of the result; each is moved in once
+    // by the single marshaling function.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         states: Vec<PropagatedState>,
         object_ids: Vec<String>,
         events: Vec<Event>,
         mixtures: Vec<MixtureChain>,
         outcomes: Vec<OrbitOutcome>,
+        warnings: Vec<crate::PropagationWarning>,
+        auto_decisions: Vec<Option<crate::AutoDecision>>,
+        encounters: Vec<EncounterPoint>,
         ffi: empyrean_sys::EmpyreanPropagationResult,
         request: crate::TimeScale,
     ) -> Self {
@@ -1017,8 +1677,11 @@ impl PropagationResult {
             states,
             object_ids,
             events,
+            encounters,
             mixtures,
             outcomes,
+            warnings,
+            auto_decisions,
             ffi: RetainedFfiResult(Box::new(ffi)),
             request,
         }
@@ -1031,7 +1694,7 @@ impl PropagationResult {
     /// copies a caller reads directly ([`states`](Self::states),
     /// [`object_ids`](Self::object_ids), [`events`](Self::events),
     /// [`mixtures`](Self::mixtures)) and the engine-side rich result
-    /// that backs the lazy accessors —
+    /// that backs the lazy accessors,
     /// [`covariance_series_cartesian`](Self::covariance_series_cartesian),
     /// [`covariance_at_cartesian`](Self::covariance_at_cartesian),
     /// [`joint_at`](Self::joint_at), [`mixture_at`](Self::mixture_at).
@@ -1044,7 +1707,7 @@ impl PropagationResult {
     /// This is the release valve, and it is the type system that makes
     /// it safe: the lazy accessors take `&self`, so consuming `self`
     /// proves none of them can be called afterwards. There is no config
-    /// flag and no "no lazy readback" mode to get wrong — a caller that
+    /// flag and no "no lazy readback" mode to get wrong; a caller that
     /// wants the tagged covariance simply does not call this.
     ///
     /// # What it releases
@@ -1059,8 +1722,8 @@ impl PropagationResult {
     /// | whole `PropagationResult` | ≈ 64 kB |
     /// | states alone, after `into_states` | ≈ 4 kB |
     ///
-    /// So roughly **60 kB per (orbit, epoch)** — about fifteen sixteenths
-    /// of what a result weighs — is the engine-side storage behind the
+    /// So roughly **60 kB per (orbit, epoch)**, about fifteen sixteenths
+    /// of what a result weighs, is the engine-side storage behind the
     /// lazy accessors, and this method is what gives it back. Both
     /// figures held to within a few percent across FirstOrder and
     /// SecondOrder requests: the engine retains its sensitivity storage
@@ -1071,14 +1734,14 @@ impl PropagationResult {
     /// sibling test pins at 888 bytes. It is resident set: the boxed
     /// tensor when one is present, the [`joint`](PropagatedState::joint)
     /// carrier's heap allocation, the per-orbit id strings, `Vec` growth
-    /// slack, and allocator rounding — none of which a `size_of` sees.
+    /// slack, and allocator rounding, none of which a `size_of` sees.
     /// Both columns are measured the same way, so the ratio between them
     /// is the number to trust.
     ///
     /// Those are the numbers to size a chunk from. A caller holding the
     /// results of a 4096-cell chunk is holding ≈ 260 MB it may have no
     /// use for; the same chunk through this method is ≈ 16 MB. Both are
-    /// resident-set figures on one machine and one allocator — read them
+    /// resident-set figures on one machine and one allocator; read them
     /// as the ratio and the order of magnitude, not as a guarantee.
     ///
     /// ```no_run
@@ -1098,8 +1761,11 @@ impl PropagationResult {
             states,
             object_ids,
             events,
+            encounters,
             mixtures,
             outcomes,
+            warnings,
+            auto_decisions,
             request: _,
             ffi,
         } = self;
@@ -1109,12 +1775,43 @@ impl PropagationResult {
         drop(ffi);
         drop(object_ids);
         drop(events);
+        drop(encounters);
         drop(mixtures);
         drop(outcomes);
+        drop(warnings);
+        drop(auto_decisions);
         states
     }
 
-    /// The INPUT orbit count — one [`OrbitOutcome`] per input orbit, whatever
+    /// The typed warnings that name input orbit `orbit_index`, in the
+    /// engine's order: those whose [`orbit_id`](crate::PropagationWarning::orbit_id)
+    /// is the id of the orbit the batch was given at that index. A warning
+    /// that names no orbit (an Earth-orientation fallback for the whole run)
+    /// belongs to none; read it from [`warnings`](Self::warnings). `None` when
+    /// `orbit_index` is out of range.
+    ///
+    /// The id is read from the orbit's delivered rows; an orbit that
+    /// delivered no rows (a failed orbit, or a stop before its first epoch)
+    /// has no recoverable id here, so its warnings are reached by matching
+    /// `orbit_id` on [`warnings`](Self::warnings).
+    pub fn warnings_for(&self, orbit_index: usize) -> Option<Vec<&crate::PropagationWarning>> {
+        let first = match self.outcomes.get(orbit_index)? {
+            OrbitOutcome::Delivered {
+                first_row,
+                num_rows,
+            } if *num_rows > 0 => *first_row,
+            _ => return Some(Vec::new()),
+        };
+        let id = self.object_ids.get(first)?.as_str();
+        Some(
+            self.warnings
+                .iter()
+                .filter(|w| w.orbit_id() == Some(id))
+                .collect(),
+        )
+    }
+
+    /// The INPUT orbit count, one [`OrbitOutcome`] per input orbit, whatever
     /// each delivered.
     pub fn num_orbits(&self) -> usize {
         self.outcomes.len()
@@ -1128,7 +1825,7 @@ impl PropagationResult {
     /// The delivered rows of input orbit `orbit_index`, or `None` if the index
     /// is out of range or the orbit failed. A delivered orbit with zero rows
     /// (a marker stop before its first requested epoch) returns an empty slice,
-    /// not `None` — delivery is the outcome, never the row count.
+    /// not `None`; delivery is the outcome, never the row count.
     pub fn rows_for(&self, orbit_index: usize) -> Option<&[PropagatedState]> {
         match self.outcomes.get(orbit_index)? {
             OrbitOutcome::Delivered {
@@ -1150,8 +1847,8 @@ impl PropagationResult {
     /// `None` rather than a panic.
     ///
     /// The components are the mixture *at that CA epoch*. Away from a
-    /// retained CA there is nothing to return — the engine keeps no
-    /// off-CA mixture — so this is not an interpolator.
+    /// retained CA there is nothing to return: the engine keeps no
+    /// off-CA mixture, so this is not an interpolator.
     pub fn mixture_at(
         &self,
         orbit_index: usize,
@@ -1175,14 +1872,14 @@ impl PropagationResult {
     }
 
     /// Resolved-kind tagged covariance at every output epoch for one
-    /// orbit, in the Cartesian basis — the honest readback that
+    /// orbit, in the Cartesian basis, the honest readback that
     /// distinguishes a second-order close-approach ellipsoid from the
     /// bare linear [`PropagatedState::covariance`].
     ///
     /// Entry `k` corresponds to the orbit's `k`-th delivered output epoch,
     /// aligned with the orbit's own block of
-    /// [`states`](Self::states) — [`rows_for`](Self::rows_for)`(orbit_index)[k]`
-    /// — not a uniform `orbit_index * num_epochs + k` grid, which a failed or
+    /// [`states`](Self::states), [`rows_for`](Self::rows_for)`(orbit_index)[k]`,
+    /// not a uniform `orbit_index * num_epochs + k` grid, which a failed or
     /// short earlier orbit shifts.
     pub fn covariance_series_cartesian(&self, orbit_index: usize) -> Result<Vec<TaggedCovariance>> {
         let mut out_series: *mut empyrean_sys::EmpyreanTaggedCovarianceSeries =
@@ -1210,7 +1907,7 @@ impl PropagationResult {
     }
 
     /// Resolved-kind tagged covariance at a single `(orbit_index,
-    /// epoch_index)`, Cartesian basis — the point query.
+    /// epoch_index)`, Cartesian basis, the point query.
     pub fn covariance_at_cartesian(
         &self,
         orbit_index: usize,
@@ -1232,7 +1929,7 @@ impl PropagationResult {
         TaggedCovariance::from_ffi(&init, self.request)
     }
 
-    /// The propagated joint at one `(orbit_index, epoch_index)` — the whole
+    /// The propagated joint at one `(orbit_index, epoch_index)`, the whole
     /// \\((6+P)\\)-wide covariance as one packed object, whose leading
     /// \\(6 \times 6\\) state block is the same matrix
     /// [`TaggedCovariance::matrix`](crate::TaggedCovariance::matrix) returns.
@@ -1241,14 +1938,14 @@ impl PropagationResult {
     ///
     /// The C ABI owns the joint's triangle (`tri`), so asking for the joint is
     /// an explicit acquisition there, freed with the dedicated free call. This
-    /// mirrors that shape rather than folding the two together — the parity
+    /// mirrors that shape rather than folding the two together; the parity
     /// rule is by name and semantics.
     ///
     /// Rust callers get the allocation released for them: the triangle is
     /// copied into an owned Rust value and freed before this returns.
     ///
-    /// `None` means the engine produced a width-0 joint at this row — the
-    /// orbit declared no covariance — not that the terms were zero.
+    /// `None` means the engine produced a width-0 joint at this row: the
+    /// orbit declared no covariance, not that the terms were zero.
     pub fn joint_at(
         &self,
         orbit_index: usize,
@@ -1310,13 +2007,12 @@ mod order_lock_tests {
     #[test]
     fn covariance_series_is_index_ordered_with_states() {
         let Some(ctx) = try_context() else {
-            eprintln!("skipping covariance_series_is_index_ordered_with_states: no data dir");
-            return;
+            panic!("cannot run covariance_series_is_index_ordered_with_states: no data dir");
         };
 
         let t0_mjd = 60000.0;
         let t0 = Epoch::from_mjd_tdb(t0_mjd);
-        // Near-circular heliocentric state at ~2 AU.
+        // Near-circular heliocentric state at ~2 au.
         let mut cov = [[0.0_f64; 6]; 6];
         for i in 0..3 {
             cov[i][i] = 1e-12;
@@ -1417,14 +2113,14 @@ mod tests {
     /// Every mixture-component status decodes from its C-ABI `(status, rho)`
     /// pair, including `SkyLinearizationRefused` (code 4, new in villeneuve
     /// 1.26.0): its side value is the on-sky angular extent in radians,
-    /// carried through the same slot `CurvatureRefused`'s ρ uses but decoded
-    /// to a distinct variant by name. Collapsing the code-4 arm makes the C
+    /// carried through the side-value slot but decoded to a distinct variant
+    /// by name. Collapsing the code-4 arm makes the C
     /// ABI return an "unknown status tag" error, failing this round-trip.
     #[test]
     fn component_status_round_trips_c_tags() {
         use super::ComponentStatus;
         use empyrean_sys::{
-            EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVATURE_REFUSED,
+            EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVED_DISC_REFUSED,
             EMPYREAN_MIXTURE_COMPONENT_STATUS_FAILED, EMPYREAN_MIXTURE_COMPONENT_STATUS_RESOLVED,
             EMPYREAN_MIXTURE_COMPONENT_STATUS_SKY_LINEARIZATION_REFUSED,
             EMPYREAN_MIXTURE_COMPONENT_STATUS_UNRESOLVED,
@@ -1435,8 +2131,11 @@ mod tests {
             ComponentStatus::Resolved
         );
         assert_eq!(
-            f(EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVATURE_REFUSED, 2.5),
-            ComponentStatus::CurvatureRefused { rho: 2.5 }
+            f(
+                EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVED_DISC_REFUSED,
+                f64::NAN
+            ),
+            ComponentStatus::CurvedDiscRefused
         );
         assert_eq!(
             f(EMPYREAN_MIXTURE_COMPONENT_STATUS_UNRESOLVED, f64::NAN),
@@ -1454,6 +2153,7 @@ mod tests {
             ComponentStatus::SkyLinearizationRefused { extent: 0.5 }
         );
         // An unknown tag is refused loudly, never silently defaulted.
+        assert_eq!(f(6, f64::NAN), ComponentStatus::PeriapsisBelowSurface);
         assert!(ComponentStatus::from_ffi(7, f64::NAN).is_err());
     }
 }
@@ -1462,8 +2162,8 @@ mod tests {
 mod event_kind_decode_tests {
     use super::Event;
 
-    /// A zeroed `EmpyreanEvent` — every pointer null (the string readers
-    /// handle null) and every payload 0 — so a test can set exactly the
+    /// A zeroed `EmpyreanEvent`: every pointer null (the string readers
+    /// handle null) and every payload 0, so a test can set exactly the
     /// two tag fields it is about. `#[repr(C)]` POD with raw pointers,
     /// so an all-zero bit pattern is a valid value.
     fn blank_event() -> empyrean_sys::EmpyreanEvent {
@@ -1490,7 +2190,7 @@ mod event_kind_decode_tests {
     /// `None` says "this event carries no covariance kind", while 0xFE
     /// says "it carries one this build has no name for". Swallowing the
     /// second into the first would undo, at the last hop, the entire
-    /// reason the UNKNOWN tag exists — and the C ABI's own documentation
+    /// reason the UNKNOWN tag exists, and the C ABI's own documentation
     /// promises the wrappers above it stop on an unrecognised tag.
     #[test]
     fn the_unknown_kind_tag_errors_rather_than_reading_as_absent() {
@@ -1505,7 +2205,7 @@ mod event_kind_decode_tests {
             "the error must name the tag it could not resolve, got {msg:?}"
         );
 
-        // ...and on the other tag field too — both are decoded, so both
+        // ...and on the other tag field too; both are decoded, so both
         // must refuse.
         let mut e = blank_event();
         e.previous_kind = 0xFE;
@@ -1514,6 +2214,163 @@ mod event_kind_decode_tests {
             Event::from_ffi(&e, crate::TimeScale::TDB).is_err(),
             "previous_kind must refuse an UNKNOWN tag as well"
         );
+    }
+}
+
+#[cfg(test)]
+mod event_payload_decode_tests {
+    use super::{
+        CaptureCriterion, ContactKind, ContactSurface, CovarianceKind, EpisodeProbabilityStatus,
+        Event, ExpansionValidityKind, SampleMethod, UnattributedContactReason,
+    };
+
+    /// A row with every new payload field at its "not applicable" value.
+    fn blank_event() -> empyrean_sys::EmpyreanEvent {
+        let mut e: empyrean_sys::EmpyreanEvent = unsafe { std::mem::zeroed() };
+        e.previous_kind = 0xFF;
+        e.resolved_kind = 0xFF;
+        e.episode_method = 0xFF;
+        e.n_periapses = -1;
+        e.starts_captured = -1;
+        e.episode_status = -1;
+        e.contact_surface = -1;
+        e.sample_method = -1;
+        e.contact_kind = -1;
+        e.unattributed_reason = -1;
+        e.validity_kind = -1;
+        for v in [
+            &mut e.episode_start_mjd_tdb,
+            &mut e.end_epoch_mjd_tdb,
+            &mut e.reason_start_mjd_tdb,
+            &mut e.reason_end_mjd_tdb,
+        ] {
+            *v = f64::NAN;
+        }
+        for v in [
+            &mut e.tally_impactors,
+            &mut e.tally_atmospheric_entries,
+            &mut e.tally_periapsis_misses,
+            &mut e.tally_wide_misses,
+            &mut e.tally_absorbed,
+            &mut e.tally_unresolved,
+            &mut e.tally_failed,
+            &mut e.tally_bound_to_body,
+            &mut e.tally_near_parabolic,
+            &mut e.drawn,
+            &mut e.member_index,
+        ] {
+            *v = -1;
+        }
+        e
+    }
+
+    fn decode(e: &empyrean_sys::EmpyreanEvent) -> crate::error::Result<Event> {
+        Event::from_ffi(e, crate::TimeScale::TDB)
+    }
+
+    #[test]
+    fn a_row_without_payload_decodes_to_absent_fields() {
+        let ev = decode(&blank_event()).expect("blank decodes");
+        assert!(ev.capture_criterion.is_none());
+        assert!(ev.episode_start.is_none() && ev.episode_end.is_none());
+        assert!(ev.starts_captured.is_none() && ev.episode_method.is_none());
+        assert!(ev.episode_status.is_none() && ev.tally_impactors.is_none());
+        assert!(ev.drawn.is_none() && ev.member_index.is_none());
+        assert!(ev.unattributed_reason.is_none() && ev.validity_kind.is_none());
+        assert!(ev.detail.is_empty());
+    }
+
+    #[test]
+    fn an_episode_row_decodes_every_field() {
+        let mut e = blank_event();
+        e.episode_start_mjd_tdb = 59000.0;
+        e.end_epoch_mjd_tdb = 59100.0;
+        e.starts_captured = 1;
+        e.episode_method = empyrean_sys::EMPYREAN_COVARIANCE_KIND_MONTE_CARLO as u8;
+        e.episode_status = 0;
+        e.episode_probability = 0.03;
+        e.episode_interval_lo = 0.01;
+        e.episode_interval_hi = 0.07;
+        e.contact_surface = 1;
+        e.sample_method = 1;
+        e.tally_impactors = 3;
+        e.tally_near_parabolic = 7;
+        e.drawn = 105;
+        let ev = decode(&e).expect("decodes");
+        assert_eq!(ev.episode_start.unwrap().mjd_tdb().unwrap(), 59000.0);
+        assert_eq!(ev.episode_end.unwrap().mjd_tdb().unwrap(), 59100.0);
+        assert_eq!(ev.starts_captured, Some(true));
+        assert_eq!(ev.episode_method, Some(CovarianceKind::MonteCarlo));
+        assert_eq!(
+            ev.episode_status,
+            Some(EpisodeProbabilityStatus::MonteCarlo)
+        );
+        assert_eq!(ev.episode_probability, 0.03);
+        assert_eq!(
+            (ev.episode_interval_lo, ev.episode_interval_hi),
+            (0.01, 0.07)
+        );
+        assert_eq!(ev.contact_surface, Some(ContactSurface::Sphere));
+        assert_eq!(ev.sample_method, Some(SampleMethod::MonteCarlo));
+        assert_eq!(ev.tally_impactors, Some(3));
+        assert_eq!(ev.tally_near_parabolic, Some(7));
+        assert_eq!(ev.drawn, Some(105));
+    }
+
+    #[test]
+    fn a_contact_and_a_periapsis_row_decode_every_field() {
+        let mut e = blank_event();
+        e.contact_kind = 1;
+        e.member_index = 17;
+        e.unattributed_reason = 2;
+        e.reason_start_mjd_tdb = 59005.0;
+        e.capture_criterion = empyrean_sys::EMPYREAN_CAPTURE_CRITERION_ENERGY_ONLY;
+        e.validity_kind = 6;
+        e.validity_index = 0.25;
+        e.periapsis_probability = 0.01;
+        e.detail = std::ptr::null_mut();
+        let ev = decode(&e).expect("decodes");
+        assert_eq!(ev.contact_kind, Some(ContactKind::AtmosphericEntry));
+        assert_eq!(ev.member_index, Some(17));
+        assert_eq!(
+            ev.unattributed_reason,
+            Some(UnattributedContactReason::EncounterWithheld)
+        );
+        assert_eq!(ev.reason_start.unwrap().mjd_tdb().unwrap(), 59005.0);
+        assert!(ev.reason_end.is_none());
+        assert_eq!(ev.capture_criterion, Some(CaptureCriterion::EnergyOnly));
+        assert_eq!(
+            ev.validity_kind,
+            Some(ExpansionValidityKind::BothBlocksNotPositiveDefinite)
+        );
+        assert_eq!(ev.validity_index, 0.25);
+        assert_eq!(ev.periapsis_probability, 0.01);
+    }
+
+    /// A code this build has no name for is refused, never folded onto a
+    /// named variant or read as "absent".
+    #[test]
+    fn an_unknown_code_is_refused_on_every_coded_field() {
+        type Poke = fn(&mut empyrean_sys::EmpyreanEvent);
+        let pokes: [(&str, Poke); 9] = [
+            ("capture_criterion", |e| e.capture_criterion = 99),
+            ("starts_captured", |e| e.starts_captured = 7),
+            ("episode_status", |e| e.episode_status = 9),
+            ("contact_surface", |e| e.contact_surface = 9),
+            ("sample_method", |e| e.sample_method = 9),
+            ("contact_kind", |e| e.contact_kind = 9),
+            ("unattributed_reason", |e| e.unattributed_reason = 9),
+            ("validity_kind", |e| e.validity_kind = 9),
+            ("tally_failed", |e| e.tally_failed = -5),
+        ];
+        for (field, poke) in pokes {
+            let mut e = blank_event();
+            poke(&mut e);
+            assert!(
+                decode(&e).is_err(),
+                "{field}: an unknown code must be refused"
+            );
+        }
     }
 }
 
@@ -1548,12 +2405,22 @@ mod mixture_marshal_tests {
                 functional: 0,
                 provenance: 0,
                 asserted_source: empyrean_sys::EMPYREAN_JOINT_ASSERTED_SOURCE_NONE as u8,
+                expansion_index: empyrean_sys::EmpyreanExpansionIndex::default(),
             },
             status: 0,
             rho: f64::NAN,
-            // 0 = ICRF, 399 = Earth — the encodings the C ABI documents.
+            // 0 = ICRF, 399 = Earth, the encodings the C ABI documents.
             frame: 0,
             origin: 399,
+            has_joint: 1,
+            expansion_index: empyrean_sys::EmpyreanExpansionIndex::default(),
+            validity_index: empyrean_sys::EmpyreanExpansionIndex {
+                verdict: empyrean_sys::EMPYREAN_EXPANSION_INDEX_FORMED as i32,
+                kind: empyrean_sys::EMPYREAN_NONLINEARITY_KIND_STATE_EXPANSION_WHITENED as i32,
+                first: 0.25,
+                second: 0.5,
+            },
+            disc_radius_km: f64::NAN,
         }
     }
 
@@ -1608,7 +2475,7 @@ mod mixture_marshal_tests {
             .collect();
         assert_eq!(weights, vec![vec![1.0, 2.0], vec![], vec![3.0, 4.0, 5.0]]);
         // An epoch with zero components is an empty group, not a
-        // dropped epoch — the epoch list and the group list stay
+        // dropped epoch; the epoch list and the group list stay
         // index-aligned.
         assert!(out.components[1].is_empty());
         assert_eq!(out.components[0][0].frame, Frame::ICRF);
@@ -1661,8 +2528,8 @@ mod mixture_marshal_tests {
         );
     }
 
-    /// A non-mixture orbit's row — `num_ca_epochs == 0` with all-null
-    /// pointers — marshals to an empty chain. `slice::from_raw_parts`
+    /// A non-mixture orbit's row, `num_ca_epochs == 0` with all-null
+    /// pointers, marshals to an empty chain. `slice::from_raw_parts`
     /// requires a non-null pointer even at length 0, so this must never
     /// reach it.
     #[test]
@@ -1684,7 +2551,7 @@ mod mixture_marshal_tests {
     }
 
     /// A declared epoch count with a null parallel array is a loud
-    /// error, one per pointer — the four are guarded independently
+    /// error, one per pointer; the four are guarded independently
     /// rather than inferred from a sibling's count.
     #[test]
     fn null_parallel_array_with_nonzero_count_errors() {
@@ -1731,7 +2598,7 @@ mod mixture_marshal_tests {
     }
 
     /// An unknown basis tag is refused rather than defaulted to
-    /// ICRF / SSB — the same loud path `PropagatedState::from_ffi` takes.
+    /// ICRF / SSB, the same loud path `PropagatedState::from_ffi` takes.
     #[test]
     fn unknown_basis_tags_error_rather_than_default() {
         let mut epochs = [60000.0_f64];
@@ -1755,8 +2622,60 @@ mod mixture_marshal_tests {
         );
     }
 
+    /// The three component fields read back with their kind or reason; the
+    /// disc radius is a value or none, never a NaN; a joint without its
+    /// validity index (or the reverse) is refused, never defaulted.
+    #[test]
+    fn a_components_indices_and_disc_radius_read_back() {
+        use empyrean_sys as sys;
+        let mut c = comp(0.5);
+        c.expansion_index = sys::EmpyreanExpansionIndex {
+            verdict: sys::EMPYREAN_EXPANSION_INDEX_FORMED as i32,
+            kind: sys::EMPYREAN_NONLINEARITY_KIND_POSITION_TRACE_GROWTH as i32,
+            first: 7.5,
+            second: f64::NAN,
+        };
+        c.disc_radius_km = 6371.0;
+        let got = MixtureComponent::from_ffi(&c).unwrap();
+        assert_eq!(
+            got.expansion_index,
+            Some(crate::Nonlinearity::PositionTraceGrowth { value: 7.5 })
+        );
+        assert_eq!(
+            got.validity_index,
+            Some(crate::ExpansionIndex::Formed(
+                crate::Nonlinearity::StateExpansionWhitened {
+                    position: 0.25,
+                    velocity: 0.5
+                }
+            ))
+        );
+        assert_eq!(got.disc_radius_km, Some(6371.0));
+
+        // Not applicable and NaN read as none; a named reason is kept.
+        let mut c = comp(0.5);
+        c.validity_index = sys::EmpyreanExpansionIndex {
+            verdict: sys::EMPYREAN_EXPANSION_INDEX_CURVATURE_NOT_RETAINED as i32,
+            kind: 0,
+            first: f64::NAN,
+            second: f64::NAN,
+        };
+        let got = MixtureComponent::from_ffi(&c).unwrap();
+        assert_eq!(got.expansion_index, None);
+        assert_eq!(got.disc_radius_km, None);
+        assert_eq!(
+            got.validity_index,
+            Some(crate::ExpansionIndex::CurvatureNotRetained)
+        );
+
+        // A joint with no validity index is refused.
+        let mut c = comp(0.5);
+        c.validity_index = sys::EmpyreanExpansionIndex::default();
+        assert!(MixtureComponent::from_ffi(&c).is_err());
+    }
+
     /// `mixture_at` picks the nearest retained CA within the tolerance
-    /// and returns `None` outside it — it is a lookup, not an
+    /// and returns `None` outside it; it is a lookup, not an
     /// interpolator.
     #[test]
     fn mixture_at_selects_nearest_within_tolerance() {
@@ -1764,7 +2683,7 @@ mod mixture_marshal_tests {
             MixtureComponent {
                 weight,
                 mean: [0.0; 6],
-                joint: crate::PackedJoint {
+                joint: Some(crate::PackedJoint {
                     layout: crate::AxisLayout {
                         present: 0b111_111,
                         considered: 0,
@@ -1777,10 +2696,19 @@ mod mixture_marshal_tests {
                     functional: crate::JointFunctional::State,
                     provenance: crate::JointProvenance::Derived,
                     asserted_source: None,
-                },
+                    expansion_index: None,
+                }),
                 status: super::ComponentStatus::Resolved,
                 frame: Frame::ICRF,
                 origin: Origin::EARTH,
+                expansion_index: None,
+                validity_index: Some(crate::ExpansionIndex::Formed(
+                    crate::Nonlinearity::StateExpansionWhitened {
+                        position: 0.0,
+                        velocity: 0.0,
+                    },
+                )),
+                disc_radius_km: None,
             }
         }
         let result = super::PropagationResult::new(
@@ -1796,6 +2724,9 @@ mod mixture_marshal_tests {
                 components: vec![vec![component(0.25)], vec![component(0.75)]],
             }],
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
             empyrean_sys::EmpyreanPropagationResult {
                 states: std::ptr::null_mut(),
                 num_states: 0,
@@ -1807,6 +2738,14 @@ mod mixture_marshal_tests {
                 lazy_handle: std::ptr::null_mut(),
                 num_orbits: 0,
                 outcomes: std::ptr::null_mut(),
+                warnings: std::ptr::null_mut(),
+                num_warnings: 0,
+                auto_decisions: std::ptr::null_mut(),
+                num_auto_decisions: 0,
+                auto_row_bases: std::ptr::null_mut(),
+                num_auto_row_bases: 0,
+                encounters: std::ptr::null_mut(),
+                num_encounters: 0,
             },
             crate::TimeScale::TDB,
         );
@@ -1833,7 +2772,7 @@ mod result_weight_tests {
     /// The pre-boxing layout, so the win is measured rather than
     /// asserted from memory: identical to [`PropagatedState`] except
     /// that the STT is inline. Kept in step with the real type by the
-    /// field-for-field assertions below — if a field is added to one and
+    /// field-for-field assertions below; if a field is added to one and
     /// not the other, `size_without_stt` stops agreeing and this test
     /// fails rather than silently comparing two unrelated numbers.
     #[allow(dead_code)]
@@ -1849,6 +2788,8 @@ mod result_weight_tests {
         resolved_kind: super::CovarianceKind,
         joint: Option<crate::PackedJoint>,
         mixture_tally: Option<super::MixtureTally>,
+        auto_basis: Option<Box<crate::AutoRowBasis>>,
+        covariance_refusal: Option<crate::RowRefusal>,
     }
 
     /// Boxing the STT is the whole of F4's per-state win, and it is
@@ -1869,10 +2810,10 @@ mod result_weight_tests {
         assert_eq!(
             std::mem::size_of::<Option<Box<[[[f64; 6]; 6]; 6]>>>(),
             8,
-            "a boxed STT slot is one niche-optimized pointer — no discriminant word"
+            "a boxed STT slot is one niche-optimized pointer with no discriminant word"
         );
-        assert_eq!(inline, 2520, "PropagatedState with the tensor inline");
-        assert_eq!(boxed, 792, "PropagatedState with the tensor boxed");
+        assert_eq!(inline, 2616, "PropagatedState with the tensor inline");
+        assert_eq!(boxed, 888, "PropagatedState with the tensor boxed");
         assert_eq!(
             inline - boxed,
             1728,
@@ -1895,17 +2836,20 @@ mod result_weight_tests {
         );
     }
 
-    /// The C-ABI row is untouched. The boundary hands back a flat
-    /// `EmpyreanPropagatedState` with the tensor inline, exactly as it
-    /// did in 0.10.0 — the boxing is a wrapper-side layout choice made
-    /// while copying off that row, not an ABI change. A C consumer that
-    /// hand-mirrored this struct keeps its layout.
+    /// The C-ABI row keeps the tensor inline. The boundary hands back a flat
+    /// `EmpyreanPropagatedState`; the boxing is a wrapper-side layout choice
+    /// made while copying off that row, not an ABI change. The row's size
+    /// moved from 2504 to 2520 bytes when the mixture tally gained its two
+    /// counters in 0.12, from 2520 to 2544 when the packed joint gained its
+    /// expansion index, and from 2544 to 2576 when the row gained its
+    /// covariance refusal (pinned field by field in the C crate's contract
+    /// tests).
     #[test]
     fn the_c_abi_row_still_carries_the_tensor_inline() {
         assert_eq!(
             std::mem::size_of::<empyrean_sys::EmpyreanPropagatedState>(),
-            2504,
-            "the C row must not move: F4 is a wrapper-side change"
+            2576,
+            "the C row moves only by a recorded ABI change (0.12 added the two mixture tally counters, the joint's expansion index and the row's covariance refusal); the tensor stays inline"
         );
     }
 }
@@ -1921,10 +2865,13 @@ mod into_states_tests {
 
     /// A result with nothing in it. `empyrean_propagation_result_free`
     /// guards every pointer on null and every count on zero, so a zeroed
-    /// C struct is a safe thing to hand it — which is what lets these
+    /// C struct is a safe thing to hand it, which is what lets these
     /// tests exercise the release path without a data directory.
     fn empty_result() -> PropagationResult {
         PropagationResult::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -2008,7 +2955,7 @@ mod outcome_channel_tests {
 
     /// An orbit the engine refuses to integrate: a finite state whose epoch is
     /// far outside the ephemeris span, so the perturber lookup fails on the
-    /// first integration step — a carried per-orbit `Failed`, not a call-level
+    /// first integration step: a carried per-orbit `Failed`, not a call-level
     /// error.
     fn refused(id: &str) -> Orbit {
         let state = CoordinateState::cartesian(
@@ -2026,8 +2973,7 @@ mod outcome_channel_tests {
     #[test]
     fn a_mixed_batch_exposes_outcomes_and_rows_for() {
         let Some(ctx) = try_context() else {
-            eprintln!("skipping a_mixed_batch_exposes_outcomes_and_rows_for: no data dir");
-            return;
+            panic!("cannot run a_mixed_batch_exposes_outcomes_and_rows_for: no data dir");
         };
         let orbits = [delivered("a", 1.0), refused("b"), delivered("c", 1.2)];
         let epochs: Vec<Epoch> = [59000.0, 59005.0, 59012.0]
@@ -2088,7 +3034,7 @@ mod outcome_channel_tests {
     /// batch (delivered, failed, delivered) resolved to a SINGLE target epoch
     /// gives `num_states` (2) < `num_orbits` (3). The marshal once sized the
     /// object-id read by `num_orbits`, reading one `*const c_char` past the
-    /// C-allocated array — a release segfault (debug survived by heap luck).
+    /// C-allocated array: a release segfault (debug survived by heap luck).
     /// Reaching these assertions at all proves the read stayed in bounds; the
     /// object-id column is parallel to `states` (one per delivered row), never
     /// to the input orbits. Reverting the read length to `num_orbits` makes
@@ -2096,8 +3042,7 @@ mod outcome_channel_tests {
     #[test]
     fn a_single_epoch_mixed_batch_reads_object_ids_safely() {
         let Some(ctx) = try_context() else {
-            eprintln!("skipping a_single_epoch_mixed_batch_reads_object_ids_safely: no data dir");
-            return;
+            panic!("cannot run a_single_epoch_mixed_batch_reads_object_ids_safely: no data dir");
         };
         let orbits = [delivered("a", 1.0), refused("b"), delivered("c", 1.2)];
         let epochs = [Epoch::from_mjd_tdb(59012.0)];
@@ -2112,7 +3057,7 @@ mod outcome_channel_tests {
             2,
             "two delivered orbits, one epoch each; num_states < num_orbits"
         );
-        // The object-id column — the array the OOB read ran past — is sized by
+        // The object-id column, the array the OOB read ran past, is sized by
         // num_states (parallel to states), not num_orbits.
         assert_eq!(
             result.object_ids.len(),
@@ -2125,7 +3070,7 @@ mod outcome_channel_tests {
         assert_eq!(result.rows_for(2).map(<[_]>::len), Some(1));
     }
 
-    /// A covariance-bearing orbit at the standard epoch — needed for a tagged
+    /// A covariance-bearing orbit at the standard epoch, needed for a tagged
     /// covariance series to exist.
     fn delivered_with_cov(id: &str, px: f64) -> Orbit {
         let mut cov = [[0.0_f64; 6]; 6];
@@ -2145,20 +3090,19 @@ mod outcome_channel_tests {
     /// Regression pin for the lazy covariance-series accessor's row index: a
     /// covariance-bearing mixed batch (delivered, FAILED, delivered) over
     /// several epochs. The accessor co-locates each series entry's nominal
-    /// state through the engine's per-orbit row ranges, so querying orbit 2 —
+    /// state through the engine's per-orbit row ranges, so querying orbit 2,
     /// whose block is shifted earlier because the failed orbit 1 delivered no
-    /// rows — returns orbit 2's own states, bit-identical to the delivered
+    /// rows, returns orbit 2's own states, bit-identical to the delivered
     /// state table's slice. The old `orbit_index * n_times` grid indexed past
     /// orbit 2's block and refused the whole series (STATE_MISSING); restoring
     /// it makes this fail.
     #[test]
     fn covariance_series_reindexes_through_orbit_blocks_for_a_mixed_batch() {
         let Some(ctx) = try_context() else {
-            eprintln!(
-                "skipping covariance_series_reindexes_through_orbit_blocks_for_a_mixed_batch: \
+            panic!(
+                "cannot run covariance_series_reindexes_through_orbit_blocks_for_a_mixed_batch: \
                  no data dir"
             );
-            return;
         };
         let orbits = [
             delivered_with_cov("a", 1.0),

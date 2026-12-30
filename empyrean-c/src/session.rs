@@ -4,7 +4,7 @@
 //! `scott::session`). A session owns an observation set, a mask of
 //! currently-disabled observations, and a fit history. The typical
 //! workflow is *fit → look at residuals → mask one bad night → re-fit
-//! → compare χ²* — see the upstream Session docs for the rationale.
+//! → compare χ²*; see the upstream Session docs for the rationale.
 //!
 //! This is the only place in the C ABI where a long-lived mutable
 //! handle (other than `EmpyreanContext`) is exposed. All mutations
@@ -12,15 +12,12 @@
 
 use std::panic::AssertUnwindSafe;
 
-use empyrean_core::convert::{coordinates_to_coordinate_state, frame_to_int};
-use empyrean_core::coordinates::{AU, Coordinates};
 use empyrean_core::determination::{ODResult, Session, SessionDiff};
 
 use crate::od::{
     EmpyreanODConfig, EmpyreanODResult, EmpyreanObservation, build_od_config_from_c,
     c_observations_to_optical,
 };
-use crate::propagate::EmpyreanPropagatedState;
 use crate::{EmpyreanContext, set_last_error};
 
 // ────────────────────────────────────────────────────────────────────
@@ -31,7 +28,7 @@ use crate::{EmpyreanContext, set_last_error};
 ///
 /// Owns observations, the mask state, and the fit history. Construct
 /// with [`empyrean_session_new`]; release with
-/// [`empyrean_session_free`]. The handle is **not** thread-safe — do
+/// [`empyrean_session_free`]. The handle is **not** thread-safe: do
 /// not share between threads without external synchronization.
 pub type EmpyreanSession = Session;
 
@@ -41,8 +38,8 @@ pub struct EmpyreanSessionDiff {
     /// Δ reduced χ² (positive ⇒ current fit is worse than prior).
     pub reduced_chi2_delta: f64,
     /// Δ iteration count, over
-    /// [`EmpyreanODResult::iterations`](crate::od::EmpyreanODResult::iterations)
-    /// — a TOTAL across each fit's solves. Two fits that reached the
+    /// [`EmpyreanODResult::iterations`](crate::od::EmpyreanODResult::iterations),
+    /// a TOTAL across each fit's solves. Two fits that reached the
     /// same orbit by different ladders differ here without either being
     /// worse.
     pub iterations_delta: i64,
@@ -50,7 +47,7 @@ pub struct EmpyreanSessionDiff {
     /// masked between prior and current).
     pub n_observations_delta: i64,
     /// [`EmpyreanODResult::update_norm`](crate::od::EmpyreanODResult::update_norm)
-    /// on the current fit — the μ-DAMPED last accepted step, **not** a
+    /// on the current fit, the μ-DAMPED last accepted step, **not** a
     /// convergence metric and **not** comparable to
     /// [`EmpyreanODConfig::convergence_tol`](crate::od::EmpyreanODConfig::convergence_tol).
     /// It is here as a damping-trajectory diagnostic between two fits of
@@ -78,13 +75,17 @@ impl EmpyreanSessionDiff {
 // ────────────────────────────────────────────────────────────────────
 
 /// Construct a new orbit-determination session over a fixed
-/// observation set.
+/// observation set: the optical rows and, beside them, the radar rows (`null`
+/// with 0 is none; `null` with a count is refused). Radar rows with no optical
+/// row are refused. The masking, history and diff index the optical rows
+/// first and the radar rows after them, as one list of
+/// `num_observations + num_radar`.
 ///
 /// `config` is parsed by the same builder the one-shot
 /// `empyrean_determine` / `empyrean_evaluate` / `empyrean_refine`
-/// entry points use, so every field — weighting preset and additional
+/// entry points use, so every field, weighting preset and additional
 /// layers, debiasing, rejection, solve-for, origin and output-epoch
-/// policy — resolves identically on both surfaces. A malformed
+/// policy, resolves identically on both surfaces. A malformed
 /// weighting layer is rejected here, before any fitting: the call
 /// returns null with the reason in `empyrean_last_error`.
 ///
@@ -95,15 +96,21 @@ impl EmpyreanSessionDiff {
 pub unsafe extern "C" fn empyrean_session_new(
     observations: *const EmpyreanObservation,
     num_observations: usize,
+    radar: *const crate::od::EmpyreanRadarObservation,
+    num_radar: usize,
     config: *const EmpyreanODConfig,
 ) -> *mut EmpyreanSession {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        if observations.is_null() || config.is_null() {
+        if (observations.is_null() && num_observations > 0) || config.is_null() {
             set_last_error("null pointer argument");
             return std::ptr::null_mut();
         }
         let cfg_ref = unsafe { &*config };
-        let obs_slice = unsafe { std::slice::from_raw_parts(observations, num_observations) };
+        let obs_slice: &[EmpyreanObservation] = if num_observations == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(observations, num_observations) }
+        };
         let obs_vec = match c_observations_to_optical(obs_slice) {
             Ok(o) => o,
             Err(e) => {
@@ -111,11 +118,22 @@ pub unsafe extern "C" fn empyrean_session_new(
                 return std::ptr::null_mut();
             }
         };
+        let radar_vec = match crate::od::radar_rows_from_c(radar, num_radar) {
+            Ok(r) => r,
+            Err(e) => {
+                set_last_error(&e);
+                return std::ptr::null_mut();
+            }
+        };
+        if let Err(e) = crate::od::refuse_radar_without_optical(obs_vec.len(), radar_vec.len()) {
+            set_last_error(&e);
+            return std::ptr::null_mut();
+        }
         // Parsed by the SAME builder the one-shot determine / evaluate /
         // refine entry points use. A session-local parser existed here
         // and read only the force model and the four convergence knobs,
         // so a caller who configured weighting or debiasing on a session
-        // silently got scott's `ODConfig::default()` instead — no
+        // silently got scott's `ODConfig::default()` instead, no
         // diagnostic, no parity with the one-shot surface. Every layer
         // validation error the shared builder raises now propagates out
         // of this constructor as a null return + `set_last_error`, which
@@ -127,7 +145,27 @@ pub unsafe extern "C" fn empyrean_session_new(
                 return std::ptr::null_mut();
             }
         };
-        let session = Session::new(obs_vec, cfg);
+        // A session hands out the fit's own basis. A frame or a
+        // representation the one-shot entry points would deliver is refused
+        // by name here rather than ignored.
+        if cfg_ref.frame != 0 {
+            set_last_error(
+                "a session delivers ICRF only; request another frame on the one-shot \
+                 determine or refine entry points",
+            );
+            return std::ptr::null_mut();
+        }
+        if cfg_ref.output_representation != crate::od::EMPYREAN_REPRESENTATION_CARTESIAN {
+            set_last_error(
+                "a session delivers Cartesian only; request another representation on \
+                 the one-shot determine or refine entry points",
+            );
+            return std::ptr::null_mut();
+        }
+        let session = Session::new(
+            empyrean_core::determination::Observations::new(obs_vec, radar_vec),
+            cfg,
+        );
         Box::into_raw(Box::new(session))
     }));
     match result {
@@ -303,7 +341,7 @@ pub unsafe extern "C" fn empyrean_session_refine(
         match write_od_result(od, result_out) {
             Ok(()) => 0,
             Err(e) => {
-                // Release the partial write before reporting failure —
+                // Release the partial write before reporting failure,
                 // by the time the joint marshal can fail, the writer has
                 // already published the observation and station-bias
                 // arrays onto `result_out`, and a caller told `-3` will
@@ -362,7 +400,7 @@ pub unsafe extern "C" fn empyrean_session_get_history(
         match write_od_result(entry, result_out) {
             Ok(()) => 0,
             Err(e) => {
-                // Release the partial write before reporting failure —
+                // Release the partial write before reporting failure,
                 // by the time the joint marshal can fail, the writer has
                 // already published the observation and station-bias
                 // arrays onto `result_out`, and a caller told `-3` will
@@ -434,9 +472,10 @@ pub unsafe extern "C" fn empyrean_session_diff(
 // ────────────────────────────────────────────────────────────────────
 
 fn write_od_result(od: &ODResult, result_out: *mut EmpyreanODResult) -> Result<(), String> {
-    let prop_state = od_orbit_to_propagated_local(&od.orbit, &od.covariance)?;
+    // A session delivers the fit's own basis (ICRF, Cartesian); a session
+    // is refused at creation for any other, so this never needs the context.
+    let basis = crate::od::deliver_basis(None, od, 0)?;
     unsafe {
-        (*result_out).orbit = prop_state;
         // Same writer as the one-shot entry points: this
         // path used to populate a subset by hand, so a session caller got
         // an all-zero `covariance`, `NaN` non-gravitational parameters, a
@@ -448,85 +487,9 @@ fn write_od_result(od: &ODResult, result_out: *mut EmpyreanODResult) -> Result<(
         // who did not zero-initialize the out-struct.
         // A session holds one object's observations, so the per-row
         // grouping key is the caller's, not the engine's: null object_id.
-        crate::od::write_od_result_fields(result_out, od, None)?;
+        crate::od::write_od_result_fields(result_out, od, &basis, None)?;
     }
     Ok(())
-}
-
-fn od_orbit_to_propagated_local(
-    orbit: &empyrean_core::orbits::Orbits<AU>,
-    covariance: &[[f64; 6]; 6],
-) -> Result<EmpyreanPropagatedState, String> {
-    let (_id, coord) = orbit
-        .get(0)
-        .ok_or_else(|| "session OD result orbit is empty".to_string())?;
-    let (epoch, x, y, z, vx, vy, vz, frame, origin) = match coord {
-        Coordinates::Cartesian(c) => (c.t, c.x, c.y, c.z, c.vx, c.vy, c.vz, c.frame, c.origin),
-        _ => {
-            // Convert to Cartesian via empyrean-core's converter so we
-            // get a uniform [x y z vx vy vz] regardless of whether the
-            // session emitted Keplerian etc.
-            // Coordinates from session are in radians by upstream
-            // convention; convert to degrees for FFI parity with the
-            // rest of the C ABI.
-            let coord_deg = coord.into_angular::<empyrean_core::coordinates::Degrees>();
-            // Fallible since the engine stopped panicking on an origin
-            // with no NAIF id (an MPC site code). Surface it rather than
-            // invent a sentinel: a made-up integer read back through the
-            // ABI would name a different body.
-            // The flat state 6×6 is set from `covariance` below (the OD
-            // result's state covariance), not from the coordinate, so no
-            // uncertainty is threaded into the conversion here.
-            let cs = coordinates_to_coordinate_state(&coord_deg, None)
-                .map_err(|e| format!("session OD result orbit: {e}"))?;
-            return Ok(EmpyreanPropagatedState {
-                epoch_mjd_tdb: cs.epoch_mjd_tdb,
-                x: cs.elements[0],
-                y: cs.elements[1],
-                z: cs.elements[2],
-                vx: cs.elements[3],
-                vy: cs.elements[4],
-                vz: cs.elements[5],
-                origin: cs.origin,
-                frame: cs.frame,
-                covariance: *covariance,
-                has_covariance: 1,
-                stm: [[0.0; 6]; 6],
-                has_stm: 0,
-                stt: [[[0.0; 6]; 6]; 6],
-                has_stt: 0,
-                resolved_kind: 0,
-                // Filled by `write_od_result_fields` below.
-                orbit_cov: crate::joint::empty_packed_joint(),
-                // An OD fit's covariance is linear, never a mixture.
-                has_mixture_tally: 0,
-                mixture_tally: crate::joint::absent_mixture_tally(),
-            });
-        }
-    };
-    Ok(EmpyreanPropagatedState {
-        epoch_mjd_tdb: epoch.mjd_tdb(),
-        x,
-        y,
-        z,
-        vx,
-        vy,
-        vz,
-        origin: origin.naif_id(),
-        frame: frame_to_int(frame),
-        covariance: *covariance,
-        has_covariance: 1,
-        stm: [[0.0; 6]; 6],
-        has_stm: 0,
-        stt: [[[0.0; 6]; 6]; 6],
-        has_stt: 0,
-        resolved_kind: 0,
-        // Filled by `write_od_result_fields` below.
-        orbit_cov: crate::joint::empty_packed_joint(),
-        // An OD fit's covariance is linear, never a mixture.
-        has_mixture_tally: 0,
-        mixture_tally: crate::joint::absent_mixture_tally(),
-    })
 }
 
 // DELETED (0.11.0 ruling): `session_joint_basis_tests`

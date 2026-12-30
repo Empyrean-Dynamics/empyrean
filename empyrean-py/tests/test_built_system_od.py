@@ -5,7 +5,7 @@ module-level :func:`empyrean.determine` / :func:`empyrean.evaluate` /
 :func:`empyrean.refine` argument for argument. Two things have to hold and
 are pinned here:
 
-1. A fit through a matching handle is *identical* to the one-shot — the
+1. A fit through a matching handle is *identical* to the one-shot: the
    handle changes only when the force model is assembled.
 2. A mismatched handle **refuses** the fit rather than quietly assembling
    a per-solve force model. The engine's own adoption filter degrades
@@ -30,7 +30,7 @@ APOPHIS_MULTIAPP = DATA_DIR / "99942_apophis_multiapp.psv"
 # A short slice of the bundled multi-apparition arc: enough to fit, small
 # enough that a twenty-call refine loop is seconds rather than minutes.
 _ARC_ROWS = 120
-# The loop length the reuse claim is actually about — a measure-and-extend
+# The loop length the reuse claim is actually about: a measure-and-extend
 # consumer refines the same object over and over.
 _LOOP = 20
 
@@ -38,7 +38,7 @@ _LOOP = 20
 @pytest.fixture(scope="module")
 def short_arc():
     if not APOPHIS_MULTIAPP.exists():
-        pytest.skip(f"missing fixture: {APOPHIS_MULTIAPP}")
+        pytest.fail(f"missing fixture: {APOPHIS_MULTIAPP}", pytrace=False)
     optical, _radar = read_ades(APOPHIS_MULTIAPP)
     return optical[:_ARC_ROWS]
 
@@ -75,11 +75,11 @@ def test_od_system_freezes_the_recipe_a_fit_runs_under() -> None:
     system = od_system()
     assert system.force_model is ForceModelTier.STANDARD
     assert system.frame is Frame.ECLIPTICJ2000, "OD does not integrate in ICRF"
-    assert system.encounter_floor_angle == pytest.approx(0.04631500395488421)
+    assert system.encounter_floor_angle == pytest.approx(0.08942027294891369)
 
     described = system.describe()
     assert described.frame is Frame.ECLIPTICJ2000
-    assert described.encounter_floor_angle == pytest.approx(0.04631500395488421)
+    assert described.encounter_floor_angle == pytest.approx(0.08942027294891369)
     assert described.force_model is ForceModelTier.STANDARD
 
 
@@ -130,7 +130,7 @@ def test_a_refine_loop_is_identical_to_the_same_loop_without_a_handle(
     """The measure-and-extend shape, twenty deep.
 
     One handle serves every call in the loop, and every result matches the
-    handle-less loop element for element — so the amortization is free of
+    handle-less loop element for element, so the amortization is free of
     numerical consequence, which is the only way it is worth having.
     """
     system = od_system()
@@ -149,8 +149,12 @@ def test_an_icrf_handle_is_refused_by_axis(short_arc, prior_orbit) -> None:
     OD integrates in EclipticJ2000. This must be a loud refusal, not a
     silent per-solve rebuild."""
     icrf = build_system(force_model="standard", frame="icrf")
-    with pytest.raises(ValueError, match="frame mismatch"):
+    with pytest.raises(ValueError, match="frame mismatch") as err:
         icrf.refine(prior_orbit, short_arc)
+    # The refusal says a fit integrates in EclipticJ2000 whatever ODConfig.frame
+    # says, and which call freezes the handle a fit can use.
+    assert "ODConfig.frame" in str(err.value)
+    assert "od_system()" in str(err.value)
     with pytest.raises(ValueError, match="identity guard"):
         icrf.evaluate(prior_orbit, short_arc)
 
@@ -166,7 +170,7 @@ def test_auto_force_model_is_refused_rather_than_silently_unamortized(
     short_arc, prior_orbit
 ) -> None:
     """``auto_force_model`` lets the fit re-pick its own tier part-way
-    through, and no frozen handle can follow it — the engine would drop the
+    through, and no frozen handle can follow it; the engine would drop the
     handle mid-fit and reassemble per solve while the call still returned a
     result. Nothing about the handle is wrong, so the refusal is its own
     guard axis, and it has to name the field."""

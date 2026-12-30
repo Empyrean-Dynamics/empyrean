@@ -6,11 +6,11 @@ use std::ffi::{CStr, CString};
 use crate::error::{Error, Result};
 use crate::observers::obs_code_from_bytes;
 
-/// A single astrometric observation — full ADES schema.
+/// A single astrometric observation: full ADES schema.
 ///
 /// In the safe Rust API, [`Observations`] (plural) is the RAII owner of
 /// the underlying FFI array. Individual observations here are snapshots
-/// materialized from that array — modifying them does not affect the
+/// materialized from that array; modifying them does not affect the
 /// stored observations.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Observation {
@@ -63,6 +63,16 @@ pub struct Observation {
     pub rms_dec_arcsec: f64,
     /// RA-Dec correlation coefficient.
     pub rms_corr: Option<f64>,
+    /// The random error of the observation time, seconds (ADES `rmsTime`).
+    /// The fit carries it into the row's weight through the object's sky
+    /// rate; a stated value must be finite and positive.
+    pub rms_time_s: Option<f64>,
+    /// The precision of the stated observation time, millionths of a day
+    /// (ADES `precTime`; 10 for a stamp to 1e-5 day). The fit carries the
+    /// stamp's rounding into the row's weight beside
+    /// [`rms_time_s`](Self::rms_time_s); without it the stamp's own digits
+    /// set the rounding. A stated value must be finite and positive.
+    pub prec_time_microday: Option<f64>,
 
     // ── Astrometric catalog ──────────────────────────────
     /// Star catalog used for astrometric reduction.
@@ -95,6 +105,30 @@ pub struct Observation {
     pub notes: Option<String>,
     /// Free-text observer remarks.
     pub remarks: Option<String>,
+
+    // ── Archive and submission (ADES; the fit reads none of them but
+    //    `deprecated`) ──────────────────────────────────
+    /// The MPC's tracklet grouping (ADES `trkMPC`).
+    pub trk_mpc: Option<String>,
+    /// Precision of the stated RA, seconds of time (ADES `precRA`).
+    pub prec_ra: Option<f64>,
+    /// Precision of the stated Dec, arcseconds (ADES `precDec`).
+    pub prec_dec: Option<f64>,
+    /// The observer's estimate of a systematic clock error, seconds (ADES
+    /// `uncTime`).
+    pub unc_time: Option<f64>,
+    /// The publication that carries the observation (ADES `ref`).
+    pub reference: Option<String>,
+    /// Discovery flag (ADES `disc`: `*` or `+`).
+    pub disc: Option<String>,
+    /// The frame the angles were first submitted in (ADES `subFrm`).
+    pub sub_frm: Option<String>,
+    /// The format the observation was first submitted in (ADES `subFmt`).
+    pub sub_fmt: Option<String>,
+    /// The MPC's deprecation mark (ADES `deprecated`, `X`). A row that
+    /// states one is never fitted: it comes back as a named, unselected row
+    /// (rejection reason `DeprecatedObservation`).
+    pub deprecated: Option<String>,
 }
 
 impl Observation {
@@ -140,6 +174,8 @@ impl Observation {
             rms_ra_arcsec: o.rms_ra_arcsec,
             rms_dec_arcsec: o.rms_dec_arcsec,
             rms_corr: nan_to_opt(o.rms_corr),
+            rms_time_s: nan_to_opt(o.rms_time_s),
+            prec_time_microday: nan_to_opt(o.prec_time_microday),
             ast_cat: cstr_opt(o.ast_cat),
             mag: nan_to_opt(o.mag),
             rms_mag: nan_to_opt(o.rms_mag),
@@ -157,12 +193,21 @@ impl Observation {
             },
             notes: cstr_opt(o.notes),
             remarks: cstr_opt(o.remarks),
+            trk_mpc: cstr_opt(o.trk_mpc),
+            prec_ra: nan_to_opt(o.prec_ra),
+            prec_dec: nan_to_opt(o.prec_dec),
+            unc_time: nan_to_opt(o.unc_time),
+            reference: cstr_opt(o.reference),
+            disc: cstr_opt(o.disc),
+            sub_frm: cstr_opt(o.sub_frm),
+            sub_fmt: cstr_opt(o.sub_fmt),
+            deprecated: cstr_opt(o.deprecated),
         }
     }
 }
 
 /// The delay-or-Doppler measurement carried by a [`RadarObservation`]
-/// (ADES `RadarValue` choice). All values are ADES-native — no unit
+/// (ADES `RadarValue` choice). All values are ADES-native: no unit
 /// conversion is applied anywhere in the safe wrapper.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RadarMeasurement {
@@ -185,7 +230,7 @@ pub enum RadarMeasurement {
     },
 }
 
-/// A single radar observation — full ADES radar schema.
+/// A single radar observation: full ADES radar schema.
 ///
 /// Mirrors [`Observation`] (the optical record): individual radar
 /// observations are snapshots materialized from the FFI array owned by
@@ -221,7 +266,7 @@ pub struct RadarObservation {
     pub frq_mhz: f64,
     /// Center-of-mass flag (ADES `com`). `Some(true)` = reduced to the
     /// target center of mass; `Some(false)` = reduced to the peak-power
-    /// (leading-edge) point. `None` when the column is absent — ADES treats
+    /// (leading-edge) point. `None` when the column is absent: ADES treats
     /// a missing `com` as center-of-mass, but that default is applied
     /// explicitly downstream, not silently here.
     pub com: Option<bool>,
@@ -358,7 +403,7 @@ impl Observations {
     ///
     /// This is the entry point for callers that already have
     /// observations as in-memory arrays and don't want to round-trip
-    /// through ADES PSV — it parallels [`Context::read_ades`](super::Context::read_ades) in carrying
+    /// through ADES PSV; it parallels [`Context::read_ades`](super::Context::read_ades) in carrying
     /// both tables through to
     /// [`Context::determine`](super::Context::determine). Either slice
     /// may be empty (the corresponding FFI array is then null / length 0).
@@ -431,6 +476,12 @@ impl Observations {
             let phot_cat_ptr = opt_str_ptr(&obs.phot_cat, "phot_cat", &mut keep_strings)?;
             let notes_ptr = opt_str_ptr(&obs.notes, "notes", &mut keep_strings)?;
             let remarks_ptr = opt_str_ptr(&obs.remarks, "remarks", &mut keep_strings)?;
+            let trk_mpc_ptr = opt_str_ptr(&obs.trk_mpc, "trk_mpc", &mut keep_strings)?;
+            let reference_ptr = opt_str_ptr(&obs.reference, "reference", &mut keep_strings)?;
+            let disc_ptr = opt_str_ptr(&obs.disc, "disc", &mut keep_strings)?;
+            let sub_frm_ptr = opt_str_ptr(&obs.sub_frm, "sub_frm", &mut keep_strings)?;
+            let sub_fmt_ptr = opt_str_ptr(&obs.sub_fmt, "sub_fmt", &mut keep_strings)?;
+            let deprecated_ptr = opt_str_ptr(&obs.deprecated, "deprecated", &mut keep_strings)?;
             let time_c = CString::new(obs.obs_time.as_bytes())
                 .map_err(|_| Error::invalid_input("obs_time contains a NUL byte"))?;
             let time_ptr = time_c.as_ptr() as *mut std::ffi::c_char;
@@ -440,7 +491,7 @@ impl Observations {
             // Same contract as the ephemeris observer path: the code rides
             // into the fixed 4-byte field, left-aligned and NUL-padded, and
             // a 4-character code fills all four bytes. A code longer than the
-            // field is refused by name rather than truncated — a clipped code
+            // field is refused by name rather than truncated: a clipped code
             // silently aliases a different observatory.
             if bytes.len() > 4 {
                 return Err(Error::invalid_input(format!(
@@ -471,6 +522,8 @@ impl Observations {
                 rms_ra_arcsec: obs.rms_ra_arcsec,
                 rms_dec_arcsec: obs.rms_dec_arcsec,
                 rms_corr: obs.rms_corr.unwrap_or(f64::NAN),
+                rms_time_s: obs.rms_time_s.unwrap_or(f64::NAN),
+                prec_time_microday: obs.prec_time_microday.unwrap_or(f64::NAN),
                 ast_cat: ast_cat_ptr,
                 mag: obs.mag.unwrap_or(f64::NAN),
                 rms_mag: obs.rms_mag.unwrap_or(f64::NAN),
@@ -484,6 +537,15 @@ impl Observations {
                 n_stars: obs.n_stars.map(|v| v as i32).unwrap_or(-1),
                 notes: notes_ptr,
                 remarks: remarks_ptr,
+                trk_mpc: trk_mpc_ptr,
+                prec_ra: obs.prec_ra.unwrap_or(f64::NAN),
+                prec_dec: obs.prec_dec.unwrap_or(f64::NAN),
+                unc_time: obs.unc_time.unwrap_or(f64::NAN),
+                reference: reference_ptr,
+                disc: disc_ptr,
+                sub_frm: sub_frm_ptr,
+                sub_fmt: sub_fmt_ptr,
+                deprecated: deprecated_ptr,
             });
         }
         let mut out_ptr: *mut empyrean_sys::EmpyreanObservation = std::ptr::null_mut();
@@ -499,14 +561,14 @@ impl Observations {
         if code != 0 {
             return Err(Error::capture(code));
         }
-        // `keep_strings` is dropped here — the C ABI duplicates the
+        // `keep_strings` is dropped here: the C ABI duplicates the
         // strings into its own allocations.
         drop(keep_strings);
         Ok((out_ptr, out_num))
     }
 
     /// Pack a slice of [`RadarObservation`] into a C-ABI-owned radar
-    /// array — the inverse of [`RadarObservation::from_ffi`]. Returns a
+    /// array, the inverse of [`RadarObservation::from_ffi`]. Returns a
     /// null pointer / length 0 for an empty slice. All values stay
     /// ADES-native; no unit conversion is applied here.
     fn build_radar_ffi(
@@ -540,7 +602,7 @@ impl Observations {
         // Pack a station code String into the fixed 4-byte field,
         // left-aligned and NUL-padded (mirrors how `from_array` packs
         // `obs_code`). A 4-character code fills all four bytes; a code
-        // longer than the field is refused by name rather than truncated —
+        // longer than the field is refused by name rather than truncated:
         // a clipped code names a different station.
         fn station_bytes(code: &str, field: &str) -> Result<[u8; 4]> {
             let bytes = code.as_bytes();
@@ -565,7 +627,7 @@ impl Observations {
             let time_ptr = time_c.as_ptr() as *mut std::ffi::c_char;
             keep_strings.push(time_c);
             // Select the live value pair by `kind`; NaN the inactive pair
-            // so the discriminator — not a magic 0.0 — distinguishes a
+            // so the discriminator, not a magic 0.0, distinguishes a
             // zero-valued Doppler from an absent one.
             let (kind, delay_seconds, rms_delay_microseconds, doppler_hz, rms_doppler_hz) =
                 match &obs.measurement {
@@ -626,7 +688,7 @@ impl Observations {
         if code != 0 {
             return Err(Error::capture(code));
         }
-        // `keep_strings` is dropped here — the C ABI duplicates the
+        // `keep_strings` is dropped here: the C ABI duplicates the
         // strings into its own allocations.
         drop(keep_strings);
         Ok((out_ptr, out_num))
@@ -650,7 +712,7 @@ impl Observations {
     /// Return a new [`Observations`] containing only the rows whose
     /// `obs_time` falls in the half-open interval `[start, end)`.
     ///
-    /// Bounds are [`Epoch`](crate::Epoch) values — they carry their
+    /// Bounds are [`Epoch`](crate::Epoch) values; they carry their
     /// own [`TimeScale`](crate::TimeScale) so callers don't have to
     /// track "is this MJD UTC or TDB?" separately. Pass `None` to
     /// leave either bound unbounded.
@@ -789,8 +851,8 @@ mod tests {
     /// Round-trips radar observations through the FFI boundary the
     /// `query_radar` path relies on: build the C array (`build_radar_ffi`),
     /// snapshot it back (`from_ffi` via `radar()`), and free it on `Drop`.
-    /// Every field — including the `com` tri-state's `None` and the
-    /// delay-vs-Doppler measurement arm — must survive verbatim (ADES-native,
+    /// Every field, including the `com` tri-state's `None` and the
+    /// delay-vs-Doppler measurement arm, must survive verbatim (ADES-native,
     /// no unit conversion), and the free must balance the alloc.
     #[test]
     fn radar_round_trips_through_ffi_and_frees_on_drop() {
@@ -836,7 +898,7 @@ mod tests {
             input,
             "radar round-trip through the FFI must preserve every field"
         );
-        // Dropping `obs` frees the FFI radar array via the C ABI — a leak or
+        // Dropping `obs` frees the FFI radar array via the C ABI: a leak or
         // double-free in the wrapper Drop / C free would surface here under
         // miri/ASAN.
         drop(obs);

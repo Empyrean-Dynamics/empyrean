@@ -9,7 +9,7 @@
 //! set rather than of the order its rows arrived in.
 //!
 //! The fixture is fabricated, not a catalog object: two short tracklets
-//! that the pipeline cannot fit. That is deliberate — the property under
+//! that the pipeline cannot fit. That is deliberate: the property under
 //! test is that a failed object is *reported*, and a failure needs no
 //! real astrometry to produce. A converging multi-object fit belongs to
 //! the validation catalog, not to a unit fixture.
@@ -55,7 +55,7 @@ fn engine_loads() -> bool {
 }
 
 /// Two synthetic objects, two rows each. `interleaved` decides whether
-/// the rows arrive grouped by object or alternating between them — the
+/// the rows arrive grouped by object or alternating between them; the
 /// outputs must not be able to tell the difference.
 ///
 /// Two rows is below the three IOD needs, so each object fails cleanly
@@ -121,19 +121,17 @@ fn temp_dir(tag: &str) -> PathBuf {
 #[test]
 fn every_input_object_gets_a_fit_summary_row_in_both_formats() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let dir = temp_dir("both-formats");
     let out = determine_into(&dir, &two_object_psv(false), &data_dir);
     let stderr = String::from_utf8_lossy(&out.stderr);
 
-    // BOTH formats, always — the CSV is what makes the run readable at a
+    // BOTH formats, always; the CSV is what makes the run readable at a
     // terminal without a parquet tool.
     let csv_path = dir.join("fit_summary.csv");
     let parquet_path = dir.join("fit_summary.parquet");
@@ -178,7 +176,7 @@ fn every_input_object_gets_a_fit_summary_row_in_both_formats() {
     // is asserted against written rows in the wrapper's
     // `residual_object_id` integration test.)
 
-    // The two-row arcs are below the IOD minimum, so both objects fail —
+    // The two-row arcs are below the IOD minimum, so both objects fail,
     // and each says so in its own row rather than vanishing.
     let statuses: Vec<&str> = data_rows
         .iter()
@@ -217,12 +215,10 @@ fn every_input_object_gets_a_fit_summary_row_in_both_formats() {
 #[test]
 fn output_is_independent_of_input_row_order() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let grouped_dir = temp_dir("grouped");
@@ -257,20 +253,18 @@ fn one_id_less_psv() -> String {
 
 /// scott #126 at the CLI: a batch carrying a row with no object identifier
 /// aborts by name rather than silently skipping the row. The process exit
-/// code is a plain input-error non-zero — never `0`, and never one of the
-/// delivery-outcome codes (`3` some delivered / `4` none delivered) — so a
+/// code is a plain input-error non-zero, never `0`, and never one of the
+/// delivery-outcome codes (`3` some delivered / `4` none delivered), so a
 /// batch abort cannot be mistaken for a delivery verdict. stderr names the
 /// cause and the offending optical row index, and nothing is written
 /// because the abort precedes every per-object result.
 #[test]
 fn an_id_less_row_aborts_the_batch_by_name() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let dir = temp_dir("id-less");
@@ -326,16 +320,14 @@ const EXIT_NONE_DELIVERED: i32 = 4;
 /// `determine --uncertainty-method second-order` is refused by name. The OD
 /// fit is first-order by construction; the gate fires before IOD, so the
 /// short-arc fixture's failure is the method refusal (naming the method and
-/// the entry point), not an IOD failure — and no object is delivered.
+/// the entry point), not an IOD failure, and no object is delivered.
 #[test]
 fn second_order_uncertainty_method_is_refused_by_name() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let dir = temp_dir("uncertainty-second-order");
@@ -374,17 +366,15 @@ fn second_order_uncertainty_method_is_refused_by_name() {
 
 /// `determine --uncertainty-method auto` is honoured, never refused by name:
 /// `Auto` resolves to the first-order fit on the OD seam. The synthetic short
-/// arc still fails IOD, but that is the ordinary outcome — the uncertainty
+/// arc still fails IOD, but that is the ordinary outcome: the uncertainty
 /// gate does not fire, so the method-refusal message never appears.
 #[test]
 fn auto_uncertainty_method_is_accepted_not_refused() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let dir = temp_dir("uncertainty-auto");
@@ -410,4 +400,70 @@ fn auto_uncertainty_method_is_accepted_not_refused() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The first run of `window` characters occurring at two positions of `text`.
+fn repeated_run(text: &str, window: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 2 * window {
+        return None;
+    }
+    for i in 0..=chars.len() - window {
+        let probe: String = chars[i..i + window].iter().collect();
+        // A run inside a CSV row's repeated NaN/false cells is not prose.
+        if probe.contains(',') || probe.chars().filter(|c| c.is_alphabetic()).count() < 12 {
+            continue;
+        }
+        let rest: String = chars[i + 1..].iter().collect();
+        if rest.contains(&probe) {
+            return Some(probe);
+        }
+    }
+    None
+}
+
+/// A failed object's message appears once in each place the CLI writes it:
+/// the summary file, stderr and stdout. (A message that came back as
+/// `failed:code_9(<msg>) <msg>` would fail here.)
+#[test]
+fn a_failed_object_message_is_stated_once_in_the_cli_output() {
+    let data_dir =
+        resolve_data_dir().expect("EMPYREAN_DATA_DIR must name the registered kernel set");
+    assert!(engine_loads(), "libempyrean must load for this build");
+    let dir = temp_dir("message-once");
+    let out = determine_into(&dir, &two_object_psv(false), &data_dir);
+    let summary = std::fs::read_to_string(dir.join("fit_summary.csv")).expect("fit_summary.csv");
+    assert!(
+        summary.lines().count() > 2,
+        "both failed objects are listed: {summary}"
+    );
+    // The header names columns that share a long prefix (`destruction_probabilities`
+    // and `destruction_probabilities_upper`); only the rows hold a message.
+    for line in summary.lines().skip(1) {
+        assert_eq!(
+            repeated_run(line, 24),
+            None,
+            "summary row repeats itself: {line}"
+        );
+    }
+    for (name, text) in [
+        ("stderr", String::from_utf8_lossy(&out.stderr).into_owned()),
+        ("stdout", String::from_utf8_lossy(&out.stdout).into_owned()),
+    ] {
+        for line in text.lines() {
+            assert_eq!(
+                repeated_run(line, 24),
+                None,
+                "{name} line repeats itself: {line}"
+            );
+        }
+    }
+    // Positive control: the detector flags the repeated shape.
+    assert!(
+        repeated_run(
+            "failed:code_9(the arc is too short to fit an orbit) the arc is too short to fit an orbit",
+            24
+        )
+        .is_some()
+    );
 }

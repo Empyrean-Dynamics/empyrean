@@ -3,15 +3,15 @@
 Two flat quivr Tables, one row per ``(orbit, epoch)`` (or
 ``(orbit, observer, epoch)`` for the observation side):
 
-- :class:`StateSensitivities` — STM (and optional STT) at each output
+- :class:`StateSensitivities`: STM (and optional STT) at each output
   epoch of a propagation. ``stm`` / ``stt`` ride as row-major flattened
   ``LargeListColumn`` values (length 36 / 216).
-- :class:`ObservationSensitivities` — observation Jacobian (and
+- :class:`ObservationSensitivities`, observation Jacobian (and
   optional Hessian) at each ephemeris epoch. ``n_params`` column
   documents the inner shape (6 for state-only DC, 9 with non-grav);
   ``jacobian`` / ``hessian`` are variable-length flattened lists
   (length ``6·n_params`` / ``6·n_params²``). Their leading axis is the
-  observable — range, RA, Dec, and their rates, in that order; index it
+  observable: range, RA, Dec, and their rates, in that order; index it
   with the ``SENSITIVITY_ROW_*`` constants defined here.
 
 Filter to one chain with the standard quivr pattern before calling
@@ -43,13 +43,13 @@ from empyrean.coordinates.epoch import Epochs, _require_single_epoch
 # ── Observation-sensitivity row order ─────────────────────────────────
 #
 # Row indices into the observation Jacobian's leading axis, shared by
-# the Hessian. The angles are in degrees and the range in AU, so a
-# wrong row is wrong in unit as well as in observable — reading row 0
-# as RA yields a range partial in AU, which is finite, plausible, and
+# the Hessian. The angles are in degrees and the range in au, so a
+# wrong row is wrong in unit as well as in observable; reading row 0
+# as RA yields a range partial in au, which is finite, plausible, and
 # silently wrong. Use these instead of literals.
 
 SENSITIVITY_ROW_RANGE = 0
-"""Row of the range (topocentric distance) partials, in AU per input unit."""
+"""Row of the range (topocentric distance) partials, in au per input unit."""
 
 SENSITIVITY_ROW_RA = 1
 """Row of the right-ascension partials, in degrees per input unit."""
@@ -58,7 +58,7 @@ SENSITIVITY_ROW_DEC = 2
 """Row of the declination partials, in degrees per input unit."""
 
 SENSITIVITY_ROW_VRANGE = 3
-"""Row of the range-rate partials, in AU/day per input unit."""
+"""Row of the range-rate partials, in au/day per input unit."""
 
 SENSITIVITY_ROW_VRA = 4
 """Row of the RA-rate partials, in deg/day per input unit. The rate is
@@ -89,7 +89,7 @@ class StateSensitivities(qv.Table):
 
     - ``stm`` is the 6×6 STM Φ flattened to length 36
       (``stm[6·r + c] = Φ[r, c]``). ``None`` per row when the
-      propagation did not trace an STM for that row — which is the case
+      propagation did not trace an STM for that row, which is the case
       for a sampling method, and for an analytic method on an orbit with
       neither an input covariance nor
       :attr:`~empyrean.PropagationConfig.compute_stm` set.
@@ -98,7 +98,7 @@ class StateSensitivities(qv.Table):
       propagation method did not carry STTs (anything other than
       ``UncertaintyMethod.SECOND_ORDER``).
 
-    The accessors below operate on whatever rows are present —
+    The accessors below operate on whatever rows are present,
     typically a single chain after ``select("orbit_id", oid)``, but
     work on the full table too when shapes are uniform.
     """
@@ -120,12 +120,12 @@ class StateSensitivities(qv.Table):
     not resolve a covariance for this row."""
 
     # The engine's pre-retention Gaussian-mixture accounting for this row's
-    # covariance — the six tallies that ride WITH a mixture covariance
+    # covariance, the six tallies that ride WITH a mixture covariance
     # (distinct from the retained-component status table on
     # :class:`~empyrean.propagation.mixtures.MixtureChains`). The column names
     # match the validation schema so a channel row maps 1:1. ``None`` on every
     # non-mixture row, and ``None`` (not 0) on a count the engine did not
-    # carry — read absence by name, never as a 0.
+    # carry; read absence by name, never as a 0.
     mix_n_components_total = qv.Int64Column(nullable=True)
     """Total components before retention, or ``None`` on a non-mixture row."""
     mix_weight_delivered = qv.Float64Column(nullable=True)
@@ -138,7 +138,7 @@ class StateSensitivities(qv.Table):
     """Components refused for state-space curvature, or ``None`` when not carried."""
     mix_n_sky_linearization_refused = qv.Int64Column(nullable=True)
     """Components refused by the flat-sky linearization, or ``None`` when not
-    carried — engine-``None`` on the propagation seam at the current engine
+    carried, engine-``None`` on the propagation seam at the current engine
     pin, so read as absent, never 0."""
 
     # ── Introspection ─────────────────────────────────────────
@@ -161,7 +161,7 @@ class StateSensitivities(qv.Table):
         Returns ``None`` when every row has a null STM. Null rows
         within an otherwise-populated chain are filled with NaN.
         Raises :class:`ValueError` if the table holds more than one
-        unique ``orbit_id`` — filter via ``select`` first.
+        unique ``orbit_id``, filter via ``select`` first.
         """
         _require_single_state_chain(self, "stms_array")
         col = self.column("stm")
@@ -182,7 +182,7 @@ class StateSensitivities(qv.Table):
 
         Returns ``None`` when every row has a null STT.
         Raises :class:`ValueError` if the table holds more than one
-        unique ``orbit_id`` — filter via ``select`` first.
+        unique ``orbit_id``, filter via ``select`` first.
         """
         _require_single_state_chain(self, "stts_array")
         col = self.column("stt")
@@ -205,11 +205,11 @@ class StateSensitivities(qv.Table):
 
         ``epoch`` is a length-1 :class:`Epochs` in any time scale; it is
         converted to MJD TDB and matched within ``atol``. Build one with
-        ``Epochs.from_mjd([value], scale="tdb")`` (or ``scale="utc"``) —
+        ``Epochs.from_mjd([value], scale="tdb")`` (or ``scale="utc"``),
         a bare float carries no time scale and is refused.
 
         Raises :class:`ValueError` if no row matches, or if the table
-        holds more than one unique ``orbit_id`` — filter via ``select``
+        holds more than one unique ``orbit_id``; filter via ``select``
         first.
         """
         _require_single_state_chain(self, "index_at")
@@ -245,8 +245,8 @@ class StateSensitivities(qv.Table):
     ) -> tuple[np.ndarray, np.ndarray]:
         """Forward-propagate a covariance through the chain.
 
-        Filter to a single chain via ``select("orbit_id", oid)`` first
-        — this method assumes the chain's STMs share a common t₀.
+        Filter to a single chain via ``select("orbit_id", oid)`` first;
+        this method assumes the chain's STMs share a common t₀.
 
         Parameters
         ----------
@@ -269,7 +269,7 @@ class StateSensitivities(qv.Table):
         stms = self.stms_array()
         if stms is None:
             raise ValueError(
-                "chain has no STMs — the propagation did not trace them (a "
+                "chain has no STMs: the propagation did not trace them (a "
                 "sampling method such as Monte Carlo / SigmaPoint, or an "
                 "analytic method on an orbit with no input covariance and "
                 "compute_stm unset; set PropagationConfig.compute_stm=True to "
@@ -339,13 +339,13 @@ class ObservationSensitivities(qv.Table):
     Holds ∂h/∂x₀ at every ephemeris epoch for each ``(orbit, observer)``
     pair, plus the observation Hessians when the underlying propagation
     carried STTs. The rows exist whenever that propagation traced the
-    STM — from an input covariance, or from
+    STM, from an input covariance, or from
     :attr:`~empyrean.PropagationConfig.compute_stm` alone with no
     covariance at all. The Jacobian composes ∂(obs)/∂(state at t_obs) ·
     Φ(t_obs, t₀) and omits the light-time terms (the −v·∂τ/∂x partial;
     the STM is sampled at t_obs rather than emission t_obs − τ): both
     are O(τ), landing in the velocity columns of the angle rows with
-    fractional error ≈ τ/Δt (τ ≈ 0.006–0.017 d) — negligible for
+    fractional error ≈ τ/Δt (τ ≈ 0.006-0.017 d), negligible for
     multi-night arcs, growing as the arc shrinks toward intra-night.
     Filter to one chain via two ``select`` calls before using the
     per-chain accessors::
@@ -363,8 +363,8 @@ class ObservationSensitivities(qv.Table):
     - ``hessian`` is ``(6, n_params, n_params)`` flattened to length
       ``6·n_params²``.
 
-    The Hessian is COMPOSED to the same input axis as the Jacobian — the
-    orbit-epoch state in ``frame``/``origin`` — so the pair is one
+    The Hessian is COMPOSED to the same input axis as the Jacobian, the
+    orbit-epoch state in ``frame``/``origin``, so the pair is one
     second-order expansion (villeneuve 1.25.0; earlier engines published
     the LOCAL topocentric second derivative here, a different input
     domain from the Jacobian beside it, and any consumer that contracted
@@ -379,7 +379,7 @@ class ObservationSensitivities(qv.Table):
     mean-shift outer product ``δμ_a · δμ_b``, with
     ``δμ_a = ½ tr(H_a Σ)`` built from this tensor. A consumer building
     its own bias-corrected update must not ALSO subtract that shift from
-    the innovation while using the delivered matrix as its noise term —
+    the innovation while using the delivered matrix as its noise term,
     that double-counts the correction.
 
     The ``n_params`` column documents which: ``6`` for a state-only DC,
@@ -388,16 +388,16 @@ class ObservationSensitivities(qv.Table):
     ``n_params``. Columns ``0:6`` are the input Cartesian state; any
     further columns are the extra solved-for parameters.
 
-    The leading axis — of both the Jacobian and the Hessian — is the
+    The leading axis, of both the Jacobian and the Hessian, is the
     topocentric spherical observable, in this order:
 
     ==== ============================ ============ ====================
     row  constant                     observable   unit per input unit
     ==== ============================ ============ ====================
-    0    ``SENSITIVITY_ROW_RANGE``    range        AU
+    0    ``SENSITIVITY_ROW_RANGE``    range        au
     1    ``SENSITIVITY_ROW_RA``       RA           deg
     2    ``SENSITIVITY_ROW_DEC``      Dec          deg
-    3    ``SENSITIVITY_ROW_VRANGE``   range rate   AU/day
+    3    ``SENSITIVITY_ROW_VRANGE``   range rate   au/day
     4    ``SENSITIVITY_ROW_VRA``      RA rate      deg/day
     5    ``SENSITIVITY_ROW_VDEC``     Dec rate     deg/day
     ==== ============================ ============ ====================
@@ -542,8 +542,8 @@ class ObservationSensitivities(qv.Table):
         ``i=None``: ``(n_t, 6, 6)``, ``(n_t, 6)``
         ``i=int``:  ``(6, 6)``, ``(6,)``
 
-        Both are in the observable basis — the ``SENSITIVITY_ROW_*``
-        order (range, RA, Dec, and their rates), with AU on the range
+        Both are in the observable basis, the ``SENSITIVITY_ROW_*``
+        order (range, RA, Dec, and their rates), with au on the range
         axes and degrees on the angle axes. A sky-plane 2×2 is the
         ``[SENSITIVITY_ROW_RA, SENSITIVITY_ROW_DEC]`` submatrix of
         ``Σ_obs``, in deg², before any cos(Dec) scaling.
@@ -551,7 +551,7 @@ class ObservationSensitivities(qv.Table):
         jacs = self.jacobians_array()
         if jacs is None:
             raise ValueError(
-                "chain has no Jacobians — ephemeris generation did not trace the "
+                "chain has no Jacobians: ephemeris generation did not trace the "
                 "STM for it (the input orbit carried no covariance and "
                 "compute_stm was not set; re-run generate_ephemeris with "
                 "config.propagation.compute_stm=True to request partials "

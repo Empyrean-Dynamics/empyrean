@@ -17,7 +17,7 @@ def get_observer_states(
 
     Cross product: ``N`` obs codes × ``M`` epochs = ``N*M`` observers.
 
-    Thin wrapper around :meth:`Observers.from_codes` — prefer the
+    Thin wrapper around :meth:`Observers.from_codes`; prefer the
     classmethod when writing new code.
 
     Parameters

@@ -1,5 +1,5 @@
 //! Regression: `download_data` actually provisions a usable data directory and
-//! is idempotent — it is no longer a no-op resolver.
+//! is idempotent; it is no longer a no-op resolver.
 //!
 //! Ignored by default: the provision path reaches NAIF / MPC / PDS
 //! unconditionally, so a default `cargo test` stays offline-safe. Run the

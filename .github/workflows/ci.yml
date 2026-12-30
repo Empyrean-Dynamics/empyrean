@@ -12,7 +12,7 @@ env:
 
 jobs:
   # ── Every written version against its source ────────────────────
-  # The table of surfaces is scripts/versions.py. `scripts/set-version.py` writes them, this compares
+  # The table of surfaces is scripts/versions.py. `scripts/set-version.py` writes them; this compares
   # them (a version tag must be reachable, hence the full history).
   versions:
     name: Version surfaces
@@ -155,7 +155,7 @@ jobs:
       # comments. `cargo test --doc` extracts each ``` block, attaches
       # the test harness, and compiles + runs (or just compiles when
       # annotated `no_run` / skipped when annotated `ignore`). Catches
-      # API drift, if a docstring example references a renamed or
+      # API drift: if a docstring example references a renamed or
       # removed item, this surfaces it here instead of when a user
       # copies the snippet into their own code. empyrean-cli is a
       # binary crate, so no lib doctests; empyrean-c is C-ABI-only.
@@ -165,7 +165,7 @@ jobs:
           EMPYREAN_OFFLINE: "1"
 
       # Verify rustdoc generation itself succeeds without unresolved
-      # intra-doc links or other warnings, catches dangling [`Foo`]
+      # intra-doc links or other warnings: catches dangling [`Foo`]
       # references in /// comments before they become broken HTML.
       - name: Build rustdoc (deny warnings)
         run: |
@@ -332,7 +332,7 @@ jobs:
           uv pip install --system mypy
           cd empyrean-py && mypy --config-file pyproject.toml python/empyrean/
 
-      # empyrean-sys links libempyrean from target/release, build the
+      # empyrean-sys links libempyrean from target/release; build the
       # cdylib before the wheel (empyrean-c is a workspace member, not
       # a cargo dependency of empyrean-py, so maturin won't build it).
       - name: Build libempyrean (release)

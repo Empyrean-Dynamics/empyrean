@@ -1,6 +1,6 @@
 //! C ABI exports for the reusable pre-built force-model handle.
 //!
-//! Wraps [`empyrean_core::propagation::BuiltSystem`] — the force model
+//! Wraps [`empyrean_core::propagation::BuiltSystem`], the force model
 //! (perturber set, harmonics, relativistic correction, integration frame)
 //! assembled **once** for a frozen `{force_model, frame, divisor}` key and
 //! reused across every forward-model call made through it. For workloads
@@ -9,14 +9,14 @@
 //! it away. Results are bit-identical to the one-shot
 //! [`empyrean_propagate`](crate::propagate::empyrean_propagate) /
 //! [`empyrean_generate_ephemeris`](crate::ephemeris::empyrean_generate_ephemeris)
-//! entry points on the matching key — the handle only changes *when* the
+//! entry points on the matching key; the handle only changes *when* the
 //! assembly happens.
 //!
 //! **Identity guard.** Every forward-model call validates, before it runs,
 //! that (a) the handle was built from the SAME ephemeris data the passed
 //! context holds, (b) the per-call config matches the frozen key, and (c)
 //! the source data has not been mutated since the handle was built. Any
-//! mismatch returns a loud, distinct error code — never a silent rebuild,
+//! mismatch returns a loud, distinct error code, never a silent rebuild,
 //! never wrong physics. Rebuild the handle after any context load.
 //!
 //! The handle is `Send + Sync` (it holds only `Arc`-shared kernels), so a
@@ -28,6 +28,7 @@ use std::ffi::c_char;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use empyrean_core::Origin;
 use empyrean_core::convert::frame_to_int;
 use empyrean_core::coordinates::AU;
 use empyrean_core::data::{KernelKind, KernelProvenance, KernelRecord};
@@ -36,12 +37,15 @@ use empyrean_core::ephemeris::{
     EphemerisConfig, EphemerisGenerationError, EphemerisPropagationConfig,
 };
 use empyrean_core::orbits::Orbits;
-use empyrean_core::propagation::{BuiltSystem, PropagationError, SystemKeyMismatch};
+use empyrean_core::propagation::{
+    AdvancedIntegratorConfig, BuiltSystem, PropagationError, SystemKeyMismatch,
+};
 use empyrean_core::time::Epoch;
 
 use crate::ephemeris::{
     EmpyreanEphemerisConfig, EmpyreanEphemerisResult, build_ephemeris_config_from_c,
-    build_observers_from_c, build_orbits_for_ephemeris, marshal_ephemeris_result,
+    build_observers_from_c, build_orbits_for_ephemeris, caller_object_ids, caller_orbit_ids,
+    marshal_ephemeris_result,
 };
 use crate::observers::EmpyreanObserver;
 use crate::propagate::{
@@ -52,7 +56,7 @@ use crate::propagate::{
 use crate::{EmpyreanContext, ErrorBatch, set_last_error};
 
 // ────────────────────────────────────────────────────────────────────
-// Return codes — split by identity-guard axis
+// Return codes: split by identity-guard axis
 // ────────────────────────────────────────────────────────────────────
 
 /// Success.
@@ -70,7 +74,7 @@ pub const EMPYREAN_BUILTSYSTEM_PROPAGATION: i32 = -3;
 pub const EMPYREAN_BUILTSYSTEM_ALLOC: i32 = -5;
 /// Identity guard (a): the handle was NOT built from the ephemeris data the
 /// passed context holds (`Arc` identity). The handle would otherwise serve
-/// physics from a foreign kernel set — rebuild it against this context.
+/// physics from a foreign kernel set; rebuild it against this context.
 pub const EMPYREAN_BUILTSYSTEM_DATA_MISMATCH: i32 = -20;
 /// Identity guard (b): the per-call config's output frame diverges from the
 /// handle's frozen frame.
@@ -85,9 +89,9 @@ pub const EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_FORCE_MODEL: i32 = -22;
 pub const EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_ENCOUNTER_FLOOR: i32 = -23;
 /// Identity guard (c): the context's ephemeris data was mutated (a kernel
 /// load) after the handle was built. The handle refuses to serve results
-/// assembled from since-replaced kernels — rebuild it.
+/// assembled from since-replaced kernels; rebuild it.
 pub const EMPYREAN_BUILTSYSTEM_STALE: i32 = -24;
-/// Guard (0): the *config* — not the handle — would move the frozen key
+/// Guard (0): the *config*, not the handle, would move the frozen key
 /// during the call, so no handle could be followed to the end of it.
 /// Today this is `EmpyreanODConfig::auto_force_model`, which lets an OD
 /// fit re-pick its own force-model tier part-way through. Nothing about
@@ -108,6 +112,10 @@ pub const EMPYREAN_KERNEL_KIND_TPC: i32 = 2;
 pub const EMPYREAN_KERNEL_KIND_GRAVITY: i32 = 3;
 /// Observatory-code registry.
 pub const EMPYREAN_KERNEL_KIND_OBSCODES: i32 = 4;
+/// Earth-orientation uncertainty table: the IERS 14 C04 file (`eopc04.1962-now`)
+/// or the IERS Rapid Service file (`finals2000A.all`) that gives the UT1 and
+/// polar-motion sigmas the orbit-determination weight reads.
+pub const EMPYREAN_KERNEL_KIND_EOP_SIGMA: i32 = 5;
 
 // ── Kernel-record `provenance` tag (EmpyreanKernelRecord.provenance) ─
 /// Loaded from a file on disk; `path`, `sha256`, and `bytes` are populated.
@@ -132,7 +140,7 @@ pub const EMPYREAN_KERNEL_PROVENANCE_BUILT_IN: i32 = 2;
 pub struct EmpyreanBuiltSystem {
     /// `Arc`-shared because the OD entry points hand the very same handle
     /// to the engine through `ODConfig::built_system`, which is typed
-    /// `Option<Arc<BuiltSystem>>` — and `BuiltSystem` is not `Clone`. The
+    /// `Option<Arc<BuiltSystem>>`, and `BuiltSystem` is not `Clone`. The
     /// struct is opaque to C, so widening the field is not a layout
     /// change at the ABI.
     system: Arc<BuiltSystem>,
@@ -154,7 +162,7 @@ const _: fn() = || {
 
 /// One entry of the kernel-identity manifest captured by a handle.
 ///
-/// Names the provenance of each loaded data file — never any tuning
+/// Names the provenance of each loaded data file, never any tuning
 /// rationale. Free the owning [`EmpyreanSystemDescription`] with
 /// [`empyrean_builtsystem_description_free`]; do not free these fields
 /// individually.
@@ -180,9 +188,9 @@ pub struct EmpyreanKernelRecord {
 /// A reproducibility summary of a handle's frozen force model plus its
 /// captured kernel-identity manifest.
 ///
-/// Populated in full by [`empyrean_builtsystem_describe`] — every field
+/// Populated in full by [`empyrean_builtsystem_describe`], every field
 /// reflects the assembled system; nothing is defaulted. Names the citable
-/// menu (tier, frame, GR, perturbers, BPC, kernel hashes) — never selection
+/// menu (tier, frame, GR, perturbers, BPC, kernel hashes), never selection
 /// logic or tuning rationale. Release the heap-owned arrays with
 /// [`empyrean_builtsystem_description_free`].
 #[repr(C)]
@@ -229,7 +237,7 @@ pub struct EmpyreanSystemDescription {
 ///
 /// The handle snapshots `ctx`'s kernel manifest at construction so
 /// [`empyrean_builtsystem_describe`] is self-contained. After you load any
-/// additional kernel into `ctx`, rebuild the handle — a stale handle is
+/// additional kernel into `ctx`, rebuild the handle; a stale handle is
 /// rejected loudly by every forward-model call, never silently reused.
 ///
 /// Returns [`EMPYREAN_BUILTSYSTEM_OK`] on success; on error, `out` is left
@@ -277,6 +285,13 @@ pub unsafe extern "C" fn empyrean_builtsystem_new(
             }
         };
 
+        // The handle is frozen at the distribution's default GR15 tolerance,
+        // the value every configuration in this ABI resolves a zero
+        // `epsilon` to. The engine derives the encounter floor from the
+        // tolerance and freezes it into the key, so a call whose resolved
+        // tolerance differs is refused by the key check
+        // (`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_ENCOUNTER_FLOOR`), never
+        // served under a different integration.
         let system = match ctx_ref.built_system(fm.into(), fr) {
             Ok(s) => s,
             Err(e) => {
@@ -284,9 +299,13 @@ pub unsafe extern "C" fn empyrean_builtsystem_new(
                 return EMPYREAN_BUILTSYSTEM_INVALID_ARGUMENT;
             }
         };
-        // The encounter floor angle is no longer a construction knob: the
-        // engine freezes the value it derives from the integrator tolerance
-        // into the key, so there is nothing to override here.
+        let system = match system.with_epsilon(crate::propagate::EMPYREAN_DEFAULT_GR15_EPSILON) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(&e.to_string());
+                return EMPYREAN_BUILTSYSTEM_INVALID_ARGUMENT;
+            }
+        };
 
         let handle = Box::new(EmpyreanBuiltSystem {
             system: Arc::new(system),
@@ -314,7 +333,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_new(
 /// `ODConfig` exposes no frame or divisor knob, and the fit derives both
 /// from the engine defaults.
 ///
-/// Use this — not [`empyrean_builtsystem_new`] — for
+/// Use this, not [`empyrean_builtsystem_new`], for
 /// [`empyrean_builtsystem_determine`] / `_evaluate` / `_refine`. A handle
 /// built with `frame = 0` (ICRF), which every propagation example in this
 /// header uses, is rejected on the OD path with
@@ -327,7 +346,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_new(
 ///   call.
 /// - `out`: receives the heap-allocated handle on success.
 ///
-/// The handle it returns is an ordinary one — free it with
+/// The handle it returns is an ordinary one; free it with
 /// [`empyrean_builtsystem_free`], describe it with
 /// [`empyrean_builtsystem_describe`], and use it for propagation too if a
 /// matching config asks for the same frame.
@@ -402,7 +421,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_propagate(
         // context must never silently integrate against this ctx's kernels.
         if !handle.system.built_from(ctx_ref.ephemeris_data()) {
             set_last_error(
-                "BuiltSystem was not built from this context's ephemeris data — \
+                "BuiltSystem was not built from this context's ephemeris data, \
                  rebuild the handle after loading a new context or any kernel",
             );
             return EMPYREAN_BUILTSYSTEM_DATA_MISMATCH;
@@ -423,7 +442,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_propagate(
                 return EMPYREAN_BUILTSYSTEM_INVALID_ARGUMENT;
             }
         };
-        // Same refusal as the one-shot path — a frozen force model does
+        // Same refusal as the one-shot path; a frozen force model does
         // not change what a config may ask for.
         if let Err(e) = crate::propagate::refuse_detection_off_with_ca_driven_method(
             cfg.events.detection_enabled,
@@ -432,15 +451,17 @@ pub unsafe extern "C" fn empyrean_builtsystem_propagate(
             set_last_error(&e);
             return EMPYREAN_BUILTSYSTEM_INVALID_ARGUMENT;
         }
-        let times: Vec<Epoch> = times_slice
-            .iter()
-            .map(|&t| Epoch::from_mjd_tdb(t))
-            .collect();
+        // Same refusal as the one-shot path.
+        if let Err(e) = crate::propagate::refuse_non_finite_target_times(times_slice) {
+            set_last_error(&e);
+            return EMPYREAN_BUILTSYSTEM_INVALID_ARGUMENT;
+        }
+        let times: Vec<Epoch> = times_slice.iter().map(|&t| Epoch::from_mjd(t)).collect();
 
         // Identity guards (b) + (c): dispatch through the frozen system. Its
         // check_fresh + check_key run before any integration and reject a
         // stale handle or a config that diverges on frame / force model /
-        // divisor — mapped here to distinct loud codes. NO silent rebuild.
+        // divisor, mapped here to distinct loud codes. NO silent rebuild.
         let prop_result = match handle.system.propagate(&orbits, &times, &cfg) {
             Ok(res) => res,
             Err(e) => {
@@ -457,7 +478,28 @@ pub unsafe extern "C" fn empyrean_builtsystem_propagate(
             }
         };
 
-        marshal_propagation_result(prop_result, &input_orbit_ids, &input_object_ids, result_out)
+        // A barycentric dense point is placed against its body through the
+        // system's own kernels, which state ICRF: a point in another frame
+        // has no distance formed here (NaN, and said so on the field).
+        let spk = handle.system.spk();
+        let body_position = |body: Origin, epoch: Epoch, frame: empyrean_core::Frame| {
+            if frame != empyrean_core::Frame::ICRF {
+                return None;
+            }
+            let s = spk.get_state(body.naif_id(), 0, epoch).ok()?;
+            Some([
+                s[0] / empyrean_core::constants::KM_PER_AU,
+                s[1] / empyrean_core::constants::KM_PER_AU,
+                s[2] / empyrean_core::constants::KM_PER_AU,
+            ])
+        };
+        marshal_propagation_result(
+            prop_result,
+            &input_orbit_ids,
+            &input_object_ids,
+            &body_position,
+            result_out,
+        )
     }));
     match r {
         Ok(c) => c,
@@ -478,7 +520,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_propagate(
 /// bit-identical to the one-shot. Note the C-ABI ephemeris config carries no
 /// divisor knob, so a handle frozen at a non-default divisor is rejected here
 /// with [`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_ENCOUNTER_FLOOR`] rather than served under
-/// the wrong dynamics — build the handle with the default divisor for
+/// the wrong dynamics; build the handle with the default divisor for
 /// ephemeris reuse.
 ///
 /// On success populates `result_out`; free it with
@@ -514,7 +556,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_generate_ephemeris(
         // Identity guard (a): data identity.
         if !handle.system.built_from(ctx_ref.ephemeris_data()) {
             set_last_error(
-                "BuiltSystem was not built from this context's ephemeris data — \
+                "BuiltSystem was not built from this context's ephemeris data, \
                  rebuild the handle after loading a new context or any kernel",
             );
             return EMPYREAN_BUILTSYSTEM_DATA_MISMATCH;
@@ -547,7 +589,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_generate_ephemeris(
         let eph_result = match handle.system.generate_optical(&orbits, &observers, &config) {
             Ok(res) => res,
             Err(e) => {
-                // Assembled on the failing path only — one String per
+                // Assembled on the failing path only; one String per
                 // orbit is not a cost a successful ephemeris call should
                 // carry.
                 let ids: Vec<String> = orbit_slice
@@ -564,7 +606,12 @@ pub unsafe extern "C" fn empyrean_builtsystem_generate_ephemeris(
             }
         };
 
-        marshal_ephemeris_result(&eph_result, result_out)
+        marshal_ephemeris_result(
+            &eph_result,
+            &caller_orbit_ids(orbit_slice),
+            &caller_object_ids(orbit_slice),
+            result_out,
+        )
     }));
     match r {
         Ok(c) => c,
@@ -583,7 +630,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_generate_ephemeris(
 ///
 /// The fit derives its ephemeris config from the `ODConfig`, taking the
 /// integration frame and the encounter-timescale divisor from
-/// `EphemerisConfig::default()` — `ODConfig` carries no knob for either —
+/// `EphemerisConfig::default()`, `ODConfig` carries no knob for either,
 /// and only the force-model tier from the caller. The key is exactly
 /// \\((\text{force\_model}, \text{frame}, \text{divisor})\\), so this
 /// reproduces the two derived members and leaves the tier to
@@ -593,11 +640,15 @@ fn od_key_config() -> EphemerisConfig {
 }
 
 /// [`od_key_config`] with the tier a specific fit will run under.
-fn od_key_config_for(force_model: UpstreamForceModelTier) -> EphemerisConfig {
+fn od_key_config_for(force_model: UpstreamForceModelTier, epsilon: f64) -> EphemerisConfig {
     let base = od_key_config();
     EphemerisConfig {
         propagation: EphemerisPropagationConfig {
             force_model,
+            advanced: AdvancedIntegratorConfig {
+                epsilon,
+                ..base.propagation.advanced
+            },
             ..base.propagation
         },
         ..base
@@ -608,8 +659,8 @@ fn od_key_config_for(force_model: UpstreamForceModelTier) -> EphemerisConfig {
 /// config it is about to serve, returning the handle to inject on pass or
 /// a loud C code on failure.
 ///
-/// This runs the same three guards the propagate path documents — data
-/// identity, the frozen key split by axis, and staleness — and returns
+/// This runs the same three guards the propagate path documents: data
+/// identity, the frozen key split by axis, and staleness, and returns
 /// the same `EMPYREAN_BUILTSYSTEM_*` code space, preceded by a guard the
 /// propagate path has no need for: a config that will *move* the frozen
 /// key mid-fit.
@@ -620,7 +671,7 @@ fn od_key_config_for(force_model: UpstreamForceModelTier) -> EphemerisConfig {
 /// nothing else. That is defensible for a handle the engine injected for
 /// itself. It is not defensible here: a caller who named this entry point
 /// asked to reuse a specific frozen force model, and silently fitting
-/// under a differently-assembled one — while reporting success — is
+/// under a differently-assembled one, while reporting success, is
 /// exactly the hidden fallback the house rules forbid. So a mismatched
 /// handle refuses the fit.
 fn guard_handle_for_od(
@@ -631,7 +682,7 @@ fn guard_handle_for_od(
     // Guard (0): the config must not move the tier this guard is about to
     // validate. `auto_force_model` lets the fit re-pick its own
     // force-model tier part-way through, and the engine's adoption filter
-    // re-checks the handle against the *new* tier — so a handle that
+    // re-checks the handle against the *new* tier, so a handle that
     // passes every check here is dropped downstream and the caller pays a
     // per-solve assembly while the call returns success. That is precisely
     // the silent non-amortization this entry point exists to make
@@ -642,7 +693,7 @@ fn guard_handle_for_od(
         set_last_error(
             "ODConfig::auto_force_model cannot be combined with a pre-built force-model \
              handle: the fit re-picks its own force-model tier part-way through, and no \
-             frozen handle can follow it — the handle would be dropped mid-fit and every \
+             frozen handle can follow it, the handle would be dropped mid-fit and every \
              solve would reassemble the force model while this call reported success. \
              Clear auto_force_model and freeze the handle at the tier you want, or drop \
              the handle and call the one-shot entry point, which selects the tier freely.",
@@ -653,22 +704,23 @@ fn guard_handle_for_od(
     // built from a different context can never serve this one's physics.
     if !handle.system.built_from(ctx.ephemeris_data()) {
         set_last_error(
-            "BuiltSystem was not built from this context's ephemeris data — \
+            "BuiltSystem was not built from this context's ephemeris data, \
              rebuild the handle after loading a new context or any kernel",
         );
         return Err(EMPYREAN_BUILTSYSTEM_DATA_MISMATCH);
     }
     // Guards (b) + (c): key and freshness. Both live behind the engine's
     // forward-model entry points, so the cheapest way to run exactly the
-    // engine's own checks — rather than a re-implementation that can drift
-    // from them — is a zero-work forward model: no orbits, no observers,
+    // engine's own checks, rather than a re-implementation that can drift
+    // from them, is a zero-work forward model: no orbits, no observers,
     // no integration, but `check_fresh` + `check_key` run first and reject
     // before returning.
     let probe: Orbits<AU> = Orbits::empty();
-    if let Err(e) = handle
-        .system
-        .generate_optical(&probe, &[], &od_key_config_for(cfg.force_model))
-    {
+    if let Err(e) = handle.system.generate_optical(
+        &probe,
+        &[],
+        &od_key_config_for(cfg.force_model, cfg.epsilon),
+    ) {
         return Err(map_eph_error_to_code(&e, None));
     }
     Ok(Arc::clone(&handle.system))
@@ -700,7 +752,7 @@ fn resolve_od_handle(
 /// [`empyrean_builtsystem_propagate`] relates to `empyrean_propagate`.
 /// Every other argument keeps its name, position and meaning. Results are
 /// bit-identical to the one-shot with the same config and a matching
-/// handle — the handle only changes *when* the force model is assembled.
+/// handle; the handle only changes *when* the force model is assembled.
 ///
 /// # The handle must be an OD handle
 ///
@@ -710,7 +762,7 @@ fn resolve_od_handle(
 /// [`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_FRAME`].
 ///
 /// The identity guard runs before any fitting and **refuses** on a
-/// mismatch — data identity ([`EMPYREAN_BUILTSYSTEM_DATA_MISMATCH`]),
+/// mismatch: data identity ([`EMPYREAN_BUILTSYSTEM_DATA_MISMATCH`]),
 /// frozen key ([`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_FRAME`] /
 /// `_FORCE_MODEL` / `_DIVISOR`), staleness
 /// ([`EMPYREAN_BUILTSYSTEM_STALE`]). It never degrades to a per-solve
@@ -788,6 +840,8 @@ pub unsafe extern "C" fn empyrean_builtsystem_evaluate(
     orbit: *const EmpyreanOrbit,
     observations: *const crate::od::EmpyreanObservation,
     num_observations: usize,
+    radar: *const crate::od::EmpyreanRadarObservation,
+    num_radar: usize,
     config: *const crate::od::EmpyreanODConfig,
     result_out: *mut crate::od::EmpyreanEvaluateResult,
 ) -> i32 {
@@ -798,6 +852,8 @@ pub unsafe extern "C" fn empyrean_builtsystem_evaluate(
             orbit,
             observations,
             num_observations,
+            radar,
+            num_radar,
             config,
             result_out,
         )
@@ -829,6 +885,8 @@ pub unsafe extern "C" fn empyrean_builtsystem_refine(
     orbit: *const EmpyreanOrbit,
     observations: *const crate::od::EmpyreanObservation,
     num_observations: usize,
+    radar: *const crate::od::EmpyreanRadarObservation,
+    num_radar: usize,
     config: *const crate::od::EmpyreanODConfig,
     result_out: *mut crate::od::EmpyreanODResult,
 ) -> i32 {
@@ -839,6 +897,8 @@ pub unsafe extern "C" fn empyrean_builtsystem_refine(
             orbit,
             observations,
             num_observations,
+            radar,
+            num_radar,
             config,
             result_out,
         )
@@ -875,7 +935,7 @@ pub(crate) fn od_handle_for(
 /// force model and its captured kernel manifest.
 ///
 /// Every field is populated from the system description and the manifest
-/// snapshot — no field is left defaulted. Returns
+/// snapshot; no field is left defaulted. Returns
 /// [`EMPYREAN_BUILTSYSTEM_OK`] on success. The caller owns the heap arrays
 /// inside `out` and must release them with
 /// [`empyrean_builtsystem_description_free`].
@@ -956,7 +1016,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_describe(
 /// Free the heap arrays inside a description populated by
 /// [`empyrean_builtsystem_describe`] (the perturber-id array and the kernel
 /// records with their C strings). After this returns `desc` is
-/// zero-initialized — safe to drop on the caller's stack. Passing null is a
+/// zero-initialized, safe to drop on the caller's stack. Passing null is a
 /// no-op.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_builtsystem_description_free(
@@ -996,7 +1056,7 @@ pub unsafe extern "C" fn empyrean_builtsystem_description_free(
 /// Map a handle-dispatch [`PropagationError`] onto its identity-guard C code.
 /// The `KeyMismatch` axes and staleness each get a distinct loud code; every
 /// other propagation failure surfaces its message under the generic
-/// propagation code — never a silent success.
+/// propagation code, never a silent success.
 fn map_prop_error_to_code(e: &PropagationError, batch: Option<&ErrorBatch<'_>>) -> i32 {
     let code = match e {
         PropagationError::KeyMismatch(SystemKeyMismatch::Frame { .. }) => {
@@ -1056,9 +1116,9 @@ fn propagation_error_orbit_id(e: &PropagationError) -> Option<&str> {
         | PropagationError::DuplicateOrbitId { orbit_id, .. }
         | PropagationError::SigmaPointConstruction { orbit_id, .. }
         | PropagationError::SampledParameterOutOfDomain { orbit_id, .. } => Some(orbit_id),
-        // The remaining variants are batch-wide or body-wide — an
+        // The remaining variants are batch-wide or body-wide (an
         // empty epoch grid, a missing GM, a thread-pool failure, the
-        // identity guards — and have no single offending row. Reporting
+        // identity guards) and have no single offending row. Reporting
         // none is the honest answer; naming orbit 0 would not be.
         //
         // The arm is a wildcard because the engine's error enum is
@@ -1105,12 +1165,13 @@ fn kernel_kind_to_int(kind: KernelKind) -> i32 {
         KernelKind::TPC => EMPYREAN_KERNEL_KIND_TPC,
         KernelKind::Gravity => EMPYREAN_KERNEL_KIND_GRAVITY,
         KernelKind::ObsCodes => EMPYREAN_KERNEL_KIND_OBSCODES,
+        KernelKind::EOPSigma => EMPYREAN_KERNEL_KIND_EOP_SIGMA,
     }
 }
 
 /// Allocate and populate a C array of [`EmpyreanKernelRecord`] from the
 /// captured manifest. Each provenance variant populates exactly its own
-/// fields (file: path/sha256/bytes; built-in: name; in-memory: none) — no
+/// fields (file: path/sha256/bytes; built-in: name; in-memory: none); no
 /// field is fabricated. Returns `(null, 0)` for an empty manifest, or
 /// `Err(())` on allocation failure.
 fn alloc_kernel_records(
@@ -1223,7 +1284,7 @@ mod tests {
             .into_owned()
     }
 
-    /// A gravity-only heliocentric Cartesian orbit (AU, AU/day).
+    /// A gravity-only heliocentric Cartesian orbit (au, au/day).
     fn base_orbit() -> EmpyreanOrbit {
         EmpyreanOrbit {
             state: crate::CoordinateState {
@@ -1254,6 +1315,7 @@ mod tests {
             n_thrust_arcs: 0,
             dv_corrections: std::ptr::null(),
             n_dv_corrections: 0,
+            dv_frame: crate::propagate::EMPYREAN_THRUST_FRAME_UNSET,
             has_srp: 0,
             srp_amrat: 0.0,
             srp_cr: 0.0,
@@ -1276,15 +1338,14 @@ mod tests {
     }
 
     /// A handle propagation is bit-identical to the one-shot `empyrean_propagate`
-    /// for the same orbit/config — the handle only changes *when* the force
+    /// for the same orbit/config; the handle only changes *when* the force
     /// model is assembled, not the numerics.
     #[test]
     fn builtsystem_propagate_matches_one_shot() {
         let ctx = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_propagate_matches_one_shot: no data dir");
-                return;
+                panic!("cannot run builtsystem_propagate_matches_one_shot: no data dir");
             }
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
@@ -1368,8 +1429,7 @@ mod tests {
         let ctx = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_describe_reports_provenance: no data dir");
-                return;
+                panic!("cannot run builtsystem_describe_reports_provenance: no data dir");
             }
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
@@ -1456,15 +1516,14 @@ mod tests {
 
     /// Ephemeris generation through the handle is bit-identical to the
     /// one-shot `empyrean_generate_ephemeris` for the same orbit / observer /
-    /// config — exercising the second forward-model method and the shared
+    /// config, exercising the second forward-model method and the shared
     /// ephemeris marshaling.
     #[test]
     fn builtsystem_generate_ephemeris_matches_one_shot() {
         let ctx = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_generate_ephemeris_matches_one_shot: no data dir");
-                return;
+                panic!("cannot run builtsystem_generate_ephemeris_matches_one_shot: no data dir");
             }
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
@@ -1479,7 +1538,7 @@ mod tests {
         cfg.compute_diagnostics = 1;
 
         let orbits = [base_orbit()];
-        // A geocentric-ish SSB observer state (AU, AU/day) at the orbit epoch.
+        // A geocentric-ish SSB observer state (au, au/day) at the orbit epoch.
         let observers = [EmpyreanObserver {
             obs_code: [b'5', b'0', b'0', 0],
             epoch_mjd_tdb: 59000.0,
@@ -1493,6 +1552,8 @@ mod tests {
             // The construction basis ephemeris generation requires.
             frame: 0,  // ICRF
             origin: 0, // solar-system barycenter
+            stamp_scale: 0,
+            stamp_mjd: 0.0,
         }];
 
         // One-shot baseline.
@@ -1571,8 +1632,7 @@ mod tests {
         let ctx = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping ephemeris_row_carries_sky_kind_and_joint: no data dir");
-                return;
+                panic!("cannot run ephemeris_row_carries_sky_kind_and_joint: no data dir");
             }
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
@@ -1611,6 +1671,8 @@ mod tests {
             observing_night: -1,
             frame: 0,
             origin: 0,
+            stamp_scale: 0,
+            stamp_mjd: 0.0,
         }];
 
         let mut result: EmpyreanEphemerisResult = unsafe { std::mem::zeroed() };
@@ -1662,16 +1724,82 @@ mod tests {
         unsafe { crate::ephemeris::empyrean_ephemeris_result_free(&mut result) };
     }
 
+    /// A target time that is NaN or infinite is refused by name through the
+    /// handle exactly as the one-shot refuses it: the same words, no rows.
+    ///
+    /// Mutation record: delete the `refuse_non_finite_target_times` call in
+    /// `empyrean_builtsystem_propagate` and the handle leg goes red.
+    #[test]
+    fn a_non_finite_target_time_is_refused_through_the_handle_and_the_one_shot() {
+        let ctx = match try_context() {
+            Some(c) => c,
+            None => {
+                panic!("cannot run the non-finite target time test: no data dir");
+            }
+        };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let cfg = standard_first_config();
+        let orbits = [base_orbit()];
+        let mut handle: *mut EmpyreanBuiltSystem = std::ptr::null_mut();
+        let hc = unsafe { empyrean_builtsystem_new(ctx_ptr, 2, 0, &mut handle) };
+        assert_eq!(hc, EMPYREAN_BUILTSYSTEM_OK, "{}", last_err());
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let times = [59000.0f64, bad];
+            let mut one_shot: EmpyreanPropagationResult = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                crate::propagate::empyrean_propagate(
+                    ctx_ptr,
+                    orbits.as_ptr(),
+                    1,
+                    times.as_ptr(),
+                    times.len(),
+                    &cfg,
+                    &mut one_shot,
+                )
+            };
+            assert_ne!(rc, 0, "the one-shot must refuse a target time of {bad}");
+            let one_shot_text = last_err();
+            assert!(
+                one_shot_text.contains("target time 1") && one_shot_text.contains("finite MJD"),
+                "the one-shot refusal names the time: {one_shot_text}"
+            );
+
+            let mut via_handle: EmpyreanPropagationResult = unsafe { std::mem::zeroed() };
+            let hc = unsafe {
+                empyrean_builtsystem_propagate(
+                    handle,
+                    ctx_ptr,
+                    orbits.as_ptr(),
+                    1,
+                    times.as_ptr(),
+                    times.len(),
+                    &cfg,
+                    &mut via_handle,
+                )
+            };
+            assert_eq!(
+                hc, EMPYREAN_BUILTSYSTEM_INVALID_ARGUMENT,
+                "the handle must refuse a target time of {bad}"
+            );
+            assert_eq!(
+                last_err(),
+                one_shot_text,
+                "the handle refuses in the one-shot's own words"
+            );
+        }
+        unsafe { empyrean_builtsystem_free(handle) };
+    }
+
     /// The identity guard fires loudly and by-axis for a per-call config that
-    /// diverges from the frozen key — never a silent rebuild under the wrong
+    /// diverges from the frozen key, never a silent rebuild under the wrong
     /// dynamics.
     #[test]
     fn builtsystem_guard_fires_on_key_mismatch() {
         let ctx = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_guard_fires_on_key_mismatch: no data dir");
-                return;
+                panic!("cannot run builtsystem_guard_fires_on_key_mismatch: no data dir");
             }
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
@@ -1738,30 +1866,28 @@ mod tests {
         // The encounter-timescale DIVISOR knob is gone from the C advanced
         // config, so a divisor mismatch can no longer be triggered from the C
         // side. The `_ENCOUNTER_FLOOR` axis exists (renamed from `_DIVISOR`)
-        // but has no C-config knob to perturb — the floor derives from the
-        // integrator epsilon — so its key-mismatch successor is out of this
+        // but has no C-config knob to perturb: the floor derives from the
+        // integrator epsilon, so its key-mismatch successor is out of this
         // test's scope.
 
         unsafe { empyrean_builtsystem_free(handle) };
     }
 
     /// A handle used with a *different* context (distinct ephemeris-data
-    /// instance) is rejected as a data mismatch — never silently rebuilt
+    /// instance) is rejected as a data mismatch, never silently rebuilt
     /// against the foreign kernels.
     #[test]
     fn builtsystem_guard_fires_on_data_mismatch() {
         let ctx_a = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_guard_fires_on_data_mismatch: no data dir");
-                return;
+                panic!("cannot run builtsystem_guard_fires_on_data_mismatch: no data dir");
             }
         };
         let ctx_b = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_guard_fires_on_data_mismatch: second context");
-                return;
+                panic!("cannot run builtsystem_guard_fires_on_data_mismatch: second context");
             }
         };
         let a_ptr: *const EmpyreanContext = &ctx_a;

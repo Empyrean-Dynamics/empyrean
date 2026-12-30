@@ -165,7 +165,7 @@ Origin.NEPTUNE_BARYCENTER = Origin("Neptune Barycenter")
 Origin.PLUTO_BARYCENTER = Origin("Pluto Barycenter")
 """Pluto system barycenter."""
 
-# Internal — used by `Origin.from_string` to enumerate the named
+# Internal: used by `Origin.from_string` to enumerate the named
 # bodies. Tests can rely on this list being complete.
 _NAMED_ORIGINS = (
     Origin.SSB,

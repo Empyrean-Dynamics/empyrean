@@ -3,7 +3,7 @@
 The engine's ``SolvedAxisUnconstrained`` refusal (OD error code 53) must reach
 the Python layer by name: a fit that marks an axis solved but whose
 observations carry no information on it raises, naming the axis and stating
-that its posterior σ did not fall below the prior — never a converged result
+that its posterior σ did not fall below the prior, never a converged result
 publishing the prior back as a posterior.
 
 This is the complement of the zero-seeded-non-grav fix: that fix keeps the
@@ -31,7 +31,7 @@ from empyrean import (
 )
 
 # The Marsden axes are priored far tighter than any real optical arc can
-# improve on, so their posterior σ cannot fall below the prior — a prior
+# improve on, so their posterior σ cannot fall below the prior, a prior
 # echo the guard must refuse rather than publish as an estimate.
 _SIGMA_MARSDEN = 1e-16
 
@@ -62,7 +62,7 @@ def _prior_joint(state6: np.ndarray) -> PackedJoint:
 
 
 def _early_arc(obs):
-    """The 1999–2000 discovery arc — the same short optical arc the
+    """The 1999-2000 discovery arc, the same short optical arc the
     zero-seeded-non-grav regression determines and refines on."""
     years = [t[:4] for t in obs.table.column("obs_time").to_pylist()]
     idx = np.nonzero(np.array([y in ("1999", "2000") for y in years]))[0]
@@ -85,7 +85,7 @@ def test_unconstrained_marsden_axis_is_refused_by_name() -> None:
     primed = primed.set_column("covariance", PackedJoints.from_joints([_prior_joint(state6)]))
 
     # The Marsden block is priored far tighter than this optical arc can
-    # improve on, so the solve would return the prior back as a posterior —
+    # improve on, so the solve would return the prior back as a posterior,
     # the fit must refuse by name instead.
     with pytest.raises(Exception) as excinfo:
         empyrean.refine(primed, short, config=ODConfig(solve_for=SolveForParams.STATE_AND_NONGRAV))

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 /// Resolve a usable data dir: `EMPYREAN_DATA_DIR` (CI) else
 /// `~/.empyrean/data` (local). Returns `None` to skip when neither
-/// yields a working Context — except under `EMPYREAN_DATA_DIR`, where
+/// yields a working Context, except under `EMPYREAN_DATA_DIR`, where
 /// the kernels are supposed to be present and a skip would hide a
 /// regression rather than tolerate a bare machine.
 fn try_context() -> Option<Context> {
@@ -43,8 +43,7 @@ fn try_context() -> Option<Context> {
             Err(_) => {}
         }
     }
-    eprintln!("skipping: no data directory");
-    None
+    panic!("cannot run: no data directory")
 }
 
 /// 99942 Apophis, heliocentric ecliptic Cartesian at MJD 61000 TDB.
@@ -61,12 +60,12 @@ const APOPHIS: [f64; 6] = [
 const T0_MJD: f64 = 61000.0;
 /// Just over one orbital period (~324 days), so the arc contains a
 /// periapsis and the detectors have something to find, without reaching
-/// the 2029 Earth encounter — which is far more expensive to integrate
+/// the 2029 Earth encounter, which is far more expensive to integrate
 /// and would make this a slow test for no extra coverage.
 const T1_MJD: f64 = 61400.0;
 const N_ORBITS: usize = 64;
 
-/// A covariance-free batch — the shape a caller uses when it wants
+/// A covariance-free batch, the shape a caller uses when it wants
 /// states and nothing else, and the shape the cost was measured on.
 fn batch() -> Vec<Orbit> {
     (0..N_ORBITS)
@@ -134,7 +133,7 @@ fn config(detection_enabled: bool) -> PropagationConfig {
     }
 }
 
-/// Detection off means no events, and detection on means some — the
+/// Detection off means no events, and detection on means some; the
 /// second half is the positive control without which the first proves
 /// only that the batch is dull.
 #[test]
@@ -161,7 +160,7 @@ fn detection_off_yields_no_events_and_on_yields_some() {
 }
 
 /// Detection is observation, not dynamics. Switching it off must move no
-/// propagated number — and "number" has to mean the covariance and the
+/// propagated number, and "number" has to mean the covariance and the
 /// STM too, not just the position: the covariance is exactly where a
 /// silent degradation would hide, and a covariance-free batch cannot see
 /// one. Run on a covariance-carrying batch with the STM requested, so
@@ -238,8 +237,8 @@ fn time_once(ctx: &Context, orbits: &[Orbit], detection_enabled: bool) -> Durati
 /// numbers, and judged on the median of three pairs, because a shared
 /// machine moves absolute wall-clocks around far more than it moves the
 /// ratio between two calls run back to back. The bound is deliberately
-/// slack against the effect it guards — the measured saving is around a
-/// third of the call, and the assertion only requires a tenth — so this
+/// slack against the effect it guards, the measured saving is around a
+/// third of the call, and the assertion only requires a tenth, so this
 /// catches the switch being dropped again without failing under load.
 ///
 /// A wall-clock measurement, so it is not part of the per-commit run: a
@@ -280,7 +279,7 @@ fn detection_off_is_measurably_faster() {
 
 /// The blocker this switch would otherwise ship: `Auto` resolves itself
 /// from detected close approaches, so with detection off it does not
-/// fail — it quietly returns `Linear` everywhere and no impact
+/// fail; it quietly returns `Linear` everywhere and no impact
 /// probabilities. Refused by name instead.
 #[test]
 fn auto_under_detection_off_is_refused() {

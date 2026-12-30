@@ -41,7 +41,11 @@ fn seed_temp_missing_bias() -> Option<PathBuf> {
 #[test]
 fn concurrent_construction_reprovisions_without_racing() {
     let Some(tmp) = seed_temp_missing_bias() else {
-        eprintln!("skipping concurrent-construction test: default data dir unavailable");
+        // The race needs the network twice: to provision the default directory
+        // and to re-fetch the omitted `bias.dat`. Offline there is nothing to
+        // race, so the test names that and does not run (it is not a check of
+        // anything the engine delivers).
+        eprintln!("not run: provisioning the default data dir needs the network");
         return;
     };
 

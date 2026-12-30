@@ -10,17 +10,17 @@ use crate::thrust::{ThrustArc, ThrustParams};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum PhaseFunction {
-    /// HG (two-parameter) — Bowell et al. 1989. Default for asteroids.
+    /// HG (two-parameter): Bowell et al. 1989. Default for asteroids.
     HG = 0,
-    /// HG1G2 (three-parameter) — Muinonen et al. 2010.
+    /// HG1G2 (three-parameter): Muinonen et al. 2010.
     HG1G2 = 1,
-    /// HG12 (two-parameter, single-slope) — Muinonen et al. 2010.
+    /// HG12 (two-parameter, single-slope): Muinonen et al. 2010.
     HG12 = 2,
 }
 
 /// Solar-radiation-pressure force slot: an area-to-mass ratio (the fittable
 /// AMRAT) and a fixed radiation-pressure coefficient Cr. An additive force
-/// slot — combinable with the Marsden non-grav on the same orbit.
+/// slot, combinable with the Marsden non-grav on the same orbit.
 ///
 /// Only the product \\(C_r \cdot \text{AMRAT}\\) enters the dynamics, so a
 /// fitted AMRAT absorbs Cr (the JPL AMR convention); Cr is fixed, never fitted.
@@ -29,10 +29,10 @@ pub enum PhaseFunction {
 /// solve-for configuration, not by this slot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SRPParams {
-    /// Area-to-mass ratio AMRAT (m²/kg) — the SRP-effective, fittable
+    /// Area-to-mass ratio AMRAT (m²/kg), the SRP-effective, fittable
     /// parameter. Must be finite and > 0.
     pub amrat: f64,
-    /// Radiation-pressure coefficient Cr (typically 1.0–2.0). Fixed, never
+    /// Radiation-pressure coefficient Cr (typically 1.0-2.0). Fixed, never
     /// fitted. Must be finite and > 0.
     pub cr: f64,
 }
@@ -70,29 +70,29 @@ impl SRPParams {
 /// downstream tooling can join results back to their input rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Orbit {
-    /// Caller-supplied orbit identifier — primary key for joining
+    /// Caller-supplied orbit identifier, primary key for joining
     /// outputs back to inputs. When `None`, the C ABI fabricates a
     /// positional `"orbit_{i}"` tag.
     pub orbit_id: Option<String>,
-    /// Caller-supplied object identifier — typically the SBDB
+    /// Caller-supplied object identifier, typically the SBDB
     /// designation or full provisional name. Distinct from `orbit_id`
     /// so that multiple orbit hypotheses for the same object can share
     /// an `object_id`.
     pub object_id: Option<String>,
     /// Initial coordinate state.
     pub state: CoordinateState,
-    /// Radial non-grav coefficient (AU/day²). Zero if unused.
+    /// Radial non-grav coefficient (au/day²). Zero if unused.
     pub a1: f64,
-    /// Transverse non-grav coefficient (AU/day²). Zero if unused.
+    /// Transverse non-grav coefficient (au/day²). Zero if unused.
     pub a2: f64,
-    /// Normal non-grav coefficient (AU/day²). Zero if unused.
+    /// Normal non-grav coefficient (au/day²). Zero if unused.
     pub a3: f64,
     /// g(r) function parameter α (normalizing constant).
     /// All-zeros across (alpha, r0, m, n, k) selects the inverse-square
     /// default at the FFI layer; otherwise the explicit values are used
     /// to build a Marsden g(r).
     pub ng_alpha: f64,
-    /// g(r) reference distance r₀ (AU).
+    /// g(r) reference distance r₀ (au).
     pub ng_r0: f64,
     /// g(r) inner power-law exponent m.
     pub ng_m: f64,
@@ -112,11 +112,11 @@ pub struct Orbit {
     pub phot_system: Option<PhaseFunction>,
     /// Absolute magnitude H. Only honored when `phot_system` is `Some`.
     pub h_mag: f64,
-    /// Slope parameter slot 1 — G (HG), G₁ (HG1G2), or G₁₂ (HG12).
+    /// Slope parameter slot 1: G (HG), G₁ (HG1G2), or G₁₂ (HG12).
     pub slope1: f64,
-    /// Slope parameter slot 2 — G₂ (HG1G2 only); 0 for HG / HG12.
+    /// Slope parameter slot 2: G₂ (HG1G2 only); 0 for HG / HG12.
     pub slope2: f64,
-    /// Photometric 3×3 covariance over (H, slope1, slope2), row-major —
+    /// Photometric 3×3 covariance over (H, slope1, slope2), row-major,
     /// the same parameter order as [`h_mag`](Self::h_mag) /
     /// [`slope1`](Self::slope1) / [`slope2`](Self::slope2), so which
     /// slope a row names follows [`phot_system`](Self::phot_system).
@@ -135,7 +135,7 @@ pub struct Orbit {
     /// [`with_photometry_covariance`](Self::with_photometry_covariance)).
     /// The orbit file formats carry only the six lower-triangle cells
     /// and mirror them on read, so an asymmetric matrix has no file
-    /// representation — which is why it is refused rather than written
+    /// representation, which is why it is refused rather than written
     /// short.
     pub phot_covariance: Option<[[f64; 3]; 3]>,
     /// Continuous-thrust parameters (arcs + optional Δv corrections).
@@ -147,7 +147,7 @@ pub struct Orbit {
     /// Marsden non-grav above.
     pub srp: Option<SRPParams>,
     /// The orbit's covariance over the state and solved parameters, as one
-    /// packed joint — the single covariance home.
+    /// packed joint, the single covariance home.
     ///
     /// `None` is an orbit with no covariance, which is what every hand-built
     /// orbit is. Set it from a fit's own joint (a
@@ -188,7 +188,7 @@ impl Orbit {
         }
     }
 
-    /// Attach an orbit identifier — the primary key by which downstream
+    /// Attach an orbit identifier, the primary key by which downstream
     /// outputs (states, events, ephemeris, B-planes, IP) are joined
     /// back to the input row.
     pub fn with_orbit_id(mut self, id: impl Into<String>) -> Self {
@@ -196,7 +196,7 @@ impl Orbit {
         self
     }
 
-    /// Attach an object identifier — typically the SBDB designation.
+    /// Attach an object identifier, typically the SBDB designation.
     /// Carried through every downstream output alongside `orbit_id`.
     pub fn with_object_id(mut self, id: impl Into<String>) -> Self {
         self.object_id = Some(id.into());
@@ -207,6 +207,13 @@ impl Orbit {
     /// inverse-square g(r) (asteroid Yarkovsky / SRP); pair with
     /// [`Orbit::with_g_function`] when SBDB provides comet-specific
     /// values.
+    ///
+    /// An orbit whose [`covariance`](Self::covariance) declares an A1, A2, A3
+    /// or delay axis must state a model: the coefficients as the point
+    /// estimate the joint is about (zeros if zero is meant) and the law with
+    /// [`Orbit::with_g_function`], `(1, 1, 2, 0, 0)` for the inverse-square
+    /// law. The engine refuses an orbit that declares the axis and states no
+    /// model, rather than fly it with no force.
     pub fn with_nongrav(mut self, a1: f64, a2: f64, a3: f64) -> Self {
         self.a1 = a1;
         self.a2 = a2;
@@ -216,8 +223,8 @@ impl Orbit {
 
     /// Attach an explicit Marsden g(r) parameter set
     /// \\((\alpha, r_0, m, n, k)\\). Common SBDB values:
-    /// inverse-square (asteroid default — leave unset / `(1, 1, 2, 0, 0)`),
-    /// water-ice (Marsden comets — `(0.1113, 2.808, 2.15, 5.093, 4.6142)`).
+    /// inverse-square (asteroid default: leave unset / `(1, 1, 2, 0, 0)`),
+    /// water-ice (Marsden comets: `(0.1112620426, 2.808, 2.15, 5.093, 4.6142)`).
     pub fn with_g_function(mut self, alpha: f64, r0: f64, m: f64, n: f64, k: f64) -> Self {
         self.ng_alpha = alpha;
         self.ng_r0 = r0;
@@ -230,7 +237,7 @@ impl Orbit {
     /// Set the SBDB non-grav time delay (days). Pass `None` to disable
     /// (the default; appropriate for asteroids and short-period comets
     /// SBDB doesn't fit a delay for). Pass `Some(dt)` for objects where
-    /// SBDB's `model_pars[]` exposes a `DT` field — Jupiter-family
+    /// SBDB's `model_pars[]` exposes a `DT` field; Jupiter-family
     /// comets like 67P (DT≈+46d), 46P/Wirtanen (−14d), 103P/Hartley 2
     /// (+12d), and 2I/Borisov (−65d) are the common cases.
     pub fn with_non_grav_dt(mut self, dt: Option<f64>) -> Self {
@@ -238,7 +245,7 @@ impl Orbit {
         self
     }
 
-    /// Attach the orbit's covariance as one packed joint — the single
+    /// Attach the orbit's covariance as one packed joint, the single
     /// covariance home. Set it from a fit's own joint so a fitted orbit
     /// re-feeds the whole \\((6+P)\\)-wide matrix into the next leg.
     pub fn with_covariance(mut self, joint: crate::PackedJoint) -> Self {
@@ -247,7 +254,7 @@ impl Orbit {
     }
 
     /// Attach photometric parameters. The slot mapping depends on the
-    /// model — see [`PhaseFunction`].
+    /// model; see [`PhaseFunction`].
     ///
     /// `h` must be a real absolute magnitude: `0.0` is the C ABI's
     /// "no absolute magnitude supplied" value (what `memset(0)` leaves
@@ -290,12 +297,12 @@ impl Orbit {
     /// covariance and a covariance of the H-only shape
     /// \\(\mathrm{diag}(\sigma_H^2, 0, 0)\\) reports
     /// \\(\sigma_V = \sigma_H\\) exactly; a covariance carrying slope
-    /// variances or \\(H\\)–slope covariances reports
+    /// variances or \\(H\\)-slope covariances reports
     /// \\(\sigma_V > \sigma_H\\), because those terms contract against
     /// \\(\partial V/\partial\text{slope}\\), which vanishes only at
     /// zero phase angle.
     ///
-    /// The matrix must be **symmetric** — it is a covariance, and the
+    /// The matrix must be **symmetric**: it is a covariance, and the
     /// orbit file formats store only its lower triangle, so an
     /// asymmetric matrix could not round-trip. Symmetry is checked when
     /// the orbit crosses the C ABI (propagate / ephemeris / impact / OD
@@ -360,7 +367,7 @@ impl Orbit {
         let (phase_int, h, s1, s2) = match self.phot_system {
             Some(pf) => {
                 // The C ABI reads `h_mag == 0.0` as "no photometry
-                // supplied" — it is what `memset(0)` leaves there, and
+                // supplied"; it is what `memset(0)` leaves there, and
                 // `EMPYREAN_PHASE_FUNCTION_HG` is 0 too, so a
                 // zero-initialized orbit would otherwise claim HG at
                 // H = 0. A wrapper `Orbit` states presence in its own
@@ -371,7 +378,7 @@ impl Orbit {
                     return Err(crate::error::Error::invalid_input(
                         "photometry was attached with h_mag = 0.0, which the C ABI reads as \
                          'no absolute magnitude supplied' (it is the memset(0) value). No \
-                         solar-system minor body has H = 0 — supply the real absolute \
+                         solar-system minor body has H = 0, supply the real absolute \
                          magnitude, or attach no photometry at all.",
                     ));
                 }
@@ -379,7 +386,7 @@ impl Orbit {
             }
             None => (-1, f64::NAN, 0.0, 0.0),
         };
-        // Empty CString for absent ids — the C side checks the pointer's
+        // Empty CString for absent ids; the C side checks the pointer's
         // first byte for an explicit "id absent" sentinel without having
         // to handle null. Using `CString::default()` avoids fallible
         // construction.
@@ -391,7 +398,7 @@ impl Orbit {
         let object_id_ptr = object_id_cstr.as_ptr();
         // Marshal the optional thrust params into caller-owned side arrays
         // held by the keepalive. The `EmpyreanOrbit` borrows raw pointers
-        // into these Vecs — a Vec's heap buffer address is stable across
+        // into these Vecs; a Vec's heap buffer address is stable across
         // the move into `OrbitFfiKeep` and the outer keep vector, so the
         // pointers stay valid for the FFI call (same contract as the id
         // CStrings above). Absent thrust → null pointers + zero lengths.
@@ -429,7 +436,7 @@ impl Orbit {
         // keepalive owns the Vec and the `EmpyreanPackedJoint` on
         // `EmpyreanOrbit::covariance` borrows a raw pointer into it (a Vec's
         // heap buffer address is stable across the move into the keep). An
-        // absent joint is the width-0 default — null `tri`, nothing to free.
+        // absent joint is the width-0 default: null `tri`, nothing to free.
         let cov_tri: Vec<f64> = self
             .covariance
             .as_ref()
@@ -451,7 +458,7 @@ impl Orbit {
             ng_m: self.ng_m,
             ng_n: self.ng_n,
             ng_k: self.ng_k,
-            // C ABI uses NaN as the "no time delay" sentinel — the FFI
+            // C ABI uses NaN as the "no time delay" sentinel; the FFI
             // struct can't carry an Option directly. The C side checks
             // is_finite() to decide whether to populate NonGravParams.dt.
             non_grav_dt: self.non_grav_dt.unwrap_or(f64::NAN),
@@ -474,6 +481,12 @@ impl Orbit {
             // side reads the 3×3 only when the switch is 1.
             has_phot_covariance: u8::from(self.phot_covariance.is_some()),
             phot_covariance: self.phot_covariance.unwrap_or([[0.0; 3]; 3]),
+            // The frame of the Δv corrections: unset when the record states
+            // none, which the C ABI refuses by name beside a correction.
+            dv_frame: crate::thrust::thrust_frame_code(
+                self.thrust.as_ref().and_then(|tp| tp.dv_frame),
+                "dv_frame",
+            )?,
         };
         let keep = OrbitFfiKeep {
             _orbit_id: orbit_id_cstr,
@@ -489,7 +502,7 @@ impl Orbit {
 /// Relative tolerance on the photometric covariance's symmetry.
 ///
 /// A covariance assembled from a fit is symmetric to round-off, not to
-/// the bit — the tolerance admits that and nothing wider. It is
+/// the bit; the tolerance admits that and nothing wider. It is
 /// relative to the larger of the two entries, so a genuinely transposed
 /// or half-filled matrix (one side zero) fails at any magnitude.
 const PHOT_COV_SYMMETRY_RTOL: f64 = 1e-12;
@@ -497,7 +510,7 @@ const PHOT_COV_SYMMETRY_RTOL: f64 = 1e-12;
 /// Reject an asymmetric photometric 3×3 by name.
 ///
 /// A covariance is symmetric by definition, and the orbit file formats
-/// store only its six lower-triangle cells — so an asymmetric matrix has
+/// store only its six lower-triangle cells, so an asymmetric matrix has
 /// no file representation and would come back silently truncated (the
 /// upper entry dropped, not mirrored), with `mag_sigma` changing across
 /// a round trip. Refusing here, at the one boundary every C-ABI path
@@ -509,9 +522,9 @@ fn validate_photometry_covariance_symmetry(cov: &[[f64; 3]; 3]) -> crate::error:
         for (j, v) in row.iter().enumerate() {
             if !v.is_finite() {
                 return Err(crate::error::Error::invalid_input(format!(
-                    "photometric covariance entry [{i}][{j}] ({}–{}) is {v}, not a finite \
+                    "photometric covariance entry [{i}][{j}] ({}-{}) is {v}, not a finite \
                      number. A non-finite entry contracts to a NaN σ_V, which reads \
-                     downstream as 'no photometric uncertainty was supplied' — supply the \
+                     downstream as 'no photometric uncertainty was supplied', supply the \
                      real variance, or leave the covariance absent.",
                     NAME[i], NAME[j],
                 )));
@@ -524,10 +537,10 @@ fn validate_photometry_covariance_symmetry(cov: &[[f64; 3]; 3]) -> crate::error:
             let scale = a.abs().max(b.abs());
             if (a - b).abs() > PHOT_COV_SYMMETRY_RTOL * scale {
                 return Err(crate::error::Error::invalid_input(format!(
-                    "photometric covariance is not symmetric: [{i}][{j}] = {a} ({}–{}) but \
+                    "photometric covariance is not symmetric: [{i}][{j}] = {a} ({}-{}) but \
                      [{j}][{i}] = {b}. It is a covariance over (H, slope1, slope2), and the \
                      orbit file formats store only its lower triangle, so an asymmetric \
-                     matrix cannot round-trip — mirror the term you meant onto both sides.",
+                     matrix cannot round-trip, mirror the term you meant onto both sides.",
                     NAME[i], NAME[j],
                 )));
             }
@@ -554,10 +567,10 @@ pub(crate) struct OrbitFfiKeep {
 /// Marshal a batch of orbits into their FFI representation plus the
 /// keepalive that owns the heap storage each `EmpyreanOrbit` borrows.
 ///
-/// Single conversion path shared by every forward-model entry point — the
+/// Single conversion path shared by every forward-model entry point, the
 /// one-shot [`Context::propagate`](crate::Context::propagate) /
 /// [`Context::generate_ephemeris`](crate::Context::generate_ephemeris) and
-/// the pre-built [`BuiltSystem`](crate::BuiltSystem) — so all of them feed
+/// the pre-built [`BuiltSystem`](crate::BuiltSystem), so all of them feed
 /// the engine byte-identical orbit rows. The returned keepalive `Vec` must
 /// outlive every use of the returned `EmpyreanOrbit` slice.
 pub(crate) fn orbits_to_ffi(
@@ -633,6 +646,7 @@ mod srp_tests {
             functional: crate::JointFunctional::State,
             provenance: crate::JointProvenance::Derived,
             asserted_source: None,
+            expansion_index: None,
         };
         let o = cartesian_orbit().with_covariance(joint);
         let (ffi, _keep) = o.to_ffi_with_keep().unwrap();
@@ -668,7 +682,7 @@ mod photometry_marshal_tests {
         ))
     }
 
-    /// A symmetric covariance crosses unchanged — the guard is about
+    /// A symmetric covariance crosses unchanged; the guard is about
     /// asymmetry, not about covariances in general.
     #[test]
     fn a_symmetric_covariance_marshals_unchanged() {
@@ -701,8 +715,8 @@ mod photometry_marshal_tests {
         assert!(o.to_ffi_with_keep().is_ok());
     }
 
-    /// An off-diagonal filled on ONE side only — the transposed /
-    /// upper-triangular convention nothing in the API forbade — is
+    /// An off-diagonal filled on ONE side only, the transposed /
+    /// upper-triangular convention nothing in the API forbade, is
     /// refused by name.
     ///
     /// FAILS (marshals silently) without the guard, and the file
@@ -730,7 +744,7 @@ mod photometry_marshal_tests {
     }
 
     /// A non-finite entry contracts to a NaN σ_V, which reads as "no
-    /// photometric uncertainty was supplied" — a different failure axis
+    /// photometric uncertainty was supplied", a different failure axis
     /// with its own message.
     #[test]
     fn a_non_finite_covariance_entry_is_refused_on_its_own_axis() {
@@ -750,7 +764,7 @@ mod photometry_marshal_tests {
 
     /// `h_mag = 0.0` is the C ABI's "no absolute magnitude supplied"
     /// value. A wrapper `Orbit` states presence in its own `Option`, so
-    /// the two disagree — and the photometry must not simply vanish at
+    /// the two disagree, and the photometry must not simply vanish at
     /// the boundary.
     #[test]
     fn photometry_with_a_zero_magnitude_is_refused_rather_than_dropped() {

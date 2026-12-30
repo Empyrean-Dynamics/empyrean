@@ -18,7 +18,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
@@ -27,19 +27,23 @@ import pyarrow.compute as pc
 import quivr as qv
 
 from empyrean.coordinates.epoch import Epochs
-from empyrean.orbits.joint import CovarianceKind, PackedJoints
+from empyrean.orbits.joint import CovarianceKind, ExpansionIndex, PackedJoints
 from empyrean.propagation.config import (
     ForceModelTier,
     UncertaintyMethod,
     UncertaintyMethodLike,
     _uncertainty_method_to_wire,
 )
+from empyrean.propagation.warnings import PropagationWarnings
+
+if TYPE_CHECKING:
+    from empyrean.od.result import WeightingConfig
 
 # pyarrow's compute functions are generated at runtime into the
 # ``pyarrow.compute`` module namespace, so the bundled type stubs do not
 # declare them. Bind the ones we use to precisely-typed module-level
 # aliases via the module ``__dict__`` (the alias is the same function
-# object — runtime behavior is unchanged) so every call site gets a real
+# object; runtime behavior is unchanged) so every call site gets a real
 # signature.
 _is_in: Callable[..., pa.BooleanArray] = pc.__dict__["is_in"]
 
@@ -65,9 +69,9 @@ class RadarMode(str, Enum):
     """Which radar observable(s) a candidate would measure."""
 
     DELAY = "delay"
-    """Round-trip delay only — a range measurement."""
+    """Round-trip delay only: a range measurement."""
     DOPPLER = "doppler"
-    """Doppler shift only — a range-rate measurement."""
+    """Doppler shift only: a range-rate measurement."""
     BOTH = "both"
     """Both delay and Doppler."""
 
@@ -78,7 +82,7 @@ class RadarStation(str, Enum):
     GOLDSTONE_DSS14 = "goldstone_dss14"
     """Goldstone DSS-14, the 70 m transmit/receive antenna."""
     GREEN_BANK = "green_bank"
-    """The Green Bank Telescope, receive-only — pair it with a
+    """The Green Bank Telescope, receive-only; pair it with a
     transmitting dish for a bistatic observation."""
     ARECIBO = "arecibo"
     """Arecibo. Collapsed in 2020; accepted only so a historical plan can
@@ -97,7 +101,7 @@ class LogDetWithheld(str, Enum):
     """
 
     NONE = "none"
-    """``log_det`` is delivered — a finite number, nothing withheld."""
+    """``log_det`` is delivered: a finite number, nothing withheld."""
     SECOND_ORDER_MOMENT = "second_order_moment"
     """Withheld past a closed-form second-order moment transport."""
     SAMPLED_MOMENT = "sampled_moment"
@@ -136,7 +140,7 @@ _RADAR_STATION_TO_INT: dict[RadarStation | str, int] = {
 }
 
 # Inverse maps for the tags that come BACK from the engine. Without
-# them, an unrecognized tag would have to be coerced to some default —
+# them, an unrecognized tag would have to be coerced to some default,
 # silently relabelling the row rather than surfacing the mismatch.
 _INT_TO_KIND: dict[int, str] = {0: "optical", 1: "radar"}
 
@@ -158,8 +162,8 @@ _INT_TO_LOG_DET_WITHHELD: dict[int, str] = {
 # Stable text labels for the ``stage`` column of :class:`PlanMetrics`.
 # They line up with the ``prior`` / ``posterior`` wording used
 # throughout the planning surface, so a caller can filter with
-# ``metrics.select("stage", STAGE_POSTERIOR)`` — or the
-# :meth:`PlanMetrics.posterior` helper — without an extra mapping step.
+# ``metrics.select("stage", STAGE_POSTERIOR)``, or the
+# :meth:`PlanMetrics.posterior` helper, without an extra mapping step.
 
 STAGE_PRIOR = "prior"
 STAGE_POSTERIOR = "posterior"
@@ -172,7 +176,7 @@ def _enum_value(v: Enum | str) -> str:
 
 def _nan_to_null(arr: npt.NDArray[np.float64]) -> pa.Array:
     """Convert a float64 numpy array with NaN sentinels to a nullable
-    pyarrow array — quivr nullable columns expect arrow nulls, not NaN,
+    pyarrow array: quivr nullable columns expect arrow nulls, not NaN,
     for downstream consumers (pandas, polars, joins, …)."""
     mask = np.isnan(arr)
     return pa.array(arr, mask=mask)
@@ -181,12 +185,17 @@ def _nan_to_null(arr: npt.NDArray[np.float64]) -> pa.Array:
 # ── Inputs ───────────────────────────────────────────────────
 
 
+#: The star catalogue a planned optical observation states unless told
+#: otherwise: the engine's own default.
+DEFAULT_PLANNED_CATALOG = "Gaia3"
+
+
 @dataclass
 class PlannedObservation:
     """One candidate observation: when it would be taken and what it
     would measure.
 
-    Tagged-union shape — the active fields depend on :attr:`kind`, and
+    Tagged-union shape: the active fields depend on :attr:`kind`, and
     fields belonging to the *other* kind must be left at their defaults.
     Setting an inapplicable field raises ``ValueError`` at construction
     rather than being silently ignored. Prefer the
@@ -208,6 +217,17 @@ class PlannedObservation:
     """Registered MPC observatory code (e.g. ``"F51"``)."""
     optical_sigma_arcsec: tuple[float, float] = (1.0, 1.0)
     """Assumed 1σ (RA·cosδ, Dec) astrometric uncertainty in arcsec."""
+    optical_catalog: str | None = DEFAULT_PLANNED_CATALOG
+    """The star catalogue the observation will be reduced with, as its ADES
+    ``astCat`` code (``"Gaia3"``, ``"UCAC4"``). The station rules of the
+    weighting read it: a Gaia row at 568 is floored at 0.1 arcsec, a row of
+    another catalogue is not. ``None`` states no catalogue and the candidate is
+    weighted as a fit weights a row that states none. A code the MPC's list does
+    not name is refused by name."""
+    optical_program: str | None = None
+    """The MPC program code the observation is taken under, two characters
+    (``"02"``). ``None`` states none. A station rule confined to some program
+    codes covers the candidate only when it states one of them."""
 
     # ── Radar fields ───────────────────────────────────────────
     radar_transmit_station: RadarStation = RadarStation.GOLDSTONE_DSS14
@@ -217,15 +237,15 @@ class PlannedObservation:
     radar_mode: RadarMode = RadarMode.BOTH
     """Which observable(s) to measure."""
     radar_bandwidth_hz: float = 0.0
-    """Waveform bandwidth (Hz) — sets the delay (range) σ. Must be
+    """Waveform bandwidth (Hz): sets the delay (range) σ. Must be
     positive for :attr:`RadarMode.DELAY` or :attr:`RadarMode.BOTH`."""
     radar_freq_resolution_hz: float = 0.0
-    """Doppler frequency resolution (Hz) — sets the range-rate σ. Must be
+    """Doppler frequency resolution (Hz): sets the range-rate σ. Must be
     positive for :attr:`RadarMode.DOPPLER` or :attr:`RadarMode.BOTH`."""
     radar_snr: float | None = None
     """Effective SNR as a **linear power ratio, not dB**.
 
-    ``None`` — the default — means *derive it from the link budget* over
+    ``None``, the default, means *derive it from the link budget* over
     the ``radar_target_*`` properties and
     :attr:`radar_integration_s`. That is a different request, not a
     missing value: supply a number and the link budget is not consulted
@@ -258,7 +278,7 @@ class PlannedObservation:
         not read, or any value the engine would reject.
 
         Called from :meth:`__post_init__` and again from
-        :func:`evaluate_plan` on every candidate it was handed — this
+        :func:`evaluate_plan` on every candidate it was handed: this
         dataclass is mutable by design, so a field assigned after
         construction would otherwise skip the construction-time check and
         surface from a layer below as a different exception class (or,
@@ -319,6 +339,12 @@ class PlannedObservation:
                 raise ValueError(
                     "OPTICAL candidate: optical_code must be a non-empty MPC observatory code."
                 )
+            for name in ("optical_catalog", "optical_program"):
+                value = getattr(self, name)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(
+                        f"OPTICAL candidate: {name} must be a string or None, got {value!r}."
+                    )
             sigma = tuple(self.optical_sigma_arcsec)
             if len(sigma) != 2:
                 raise ValueError(
@@ -363,7 +389,7 @@ class PlannedObservation:
                     f"from the link budget."
                 )
             # Supplying an SNR selects a different request shape, and the
-            # link-budget inputs have nowhere to go in it — the engine's
+            # link-budget inputs have nowhere to go in it: the engine's
             # spec is a sum type whose supplied-SNR arm carries no target
             # and no integration time. Refuse rather than drop them.
             if self.radar_snr is not None:
@@ -413,6 +439,13 @@ class PlannedObservation:
                     f"got {self.radar_freq_resolution_hz!r}; it sets the "
                     f"range-rate σ."
                 )
+            if self.optical_catalog != DEFAULT_PLANNED_CATALOG or self.optical_program is not None:
+                raise ValueError(
+                    f"RADAR candidate reads no optical_catalog or optical_program, but "
+                    f"optical_catalog={self.optical_catalog!r}, "
+                    f"optical_program={self.optical_program!r} was set. A radar "
+                    f"candidate is weighted at its own Cramér-Rao σ."
+                )
             for name in (
                 "radar_target_h_mag",
                 "radar_target_visual_albedo",
@@ -433,6 +466,9 @@ class PlannedObservation:
         epoch: Epochs,
         optical_code: str,
         optical_sigma_arcsec: tuple[float, float] = (1.0, 1.0),
+        *,
+        optical_catalog: str | None = DEFAULT_PLANNED_CATALOG,
+        optical_program: str | None = None,
     ) -> PlannedObservation:
         """An optical candidate at a registered observatory.
 
@@ -444,6 +480,8 @@ class PlannedObservation:
             kind=PlannedObservationKind.OPTICAL,
             optical_code=optical_code,
             optical_sigma_arcsec=optical_sigma_arcsec,
+            optical_catalog=optical_catalog,
+            optical_program=optical_program,
         )
 
     @classmethod
@@ -491,7 +529,7 @@ class PlannedObservation:
     def _to_wire_dict(self) -> dict[str, WireValue]:
         """Serialize to the flat dict shape the binding consumes.
 
-        Internal — called by :func:`empyrean.evaluate_plan` to marshal
+        Internal, called by :func:`empyrean.evaluate_plan` to marshal
         the candidate across the FFI boundary. Absent optional values
         lower to the NaN sentinel the C ABI reads; the caller never sees
         a NaN. For user-facing serialization, use
@@ -505,6 +543,8 @@ class PlannedObservation:
             "optical_code": self.optical_code,
             "optical_sigma_ra_arcsec": float(self.optical_sigma_arcsec[0]),
             "optical_sigma_dec_arcsec": float(self.optical_sigma_arcsec[1]),
+            "optical_catalog": self.optical_catalog,
+            "optical_program": self.optical_program,
             "radar_transmit_station": _RADAR_STATION_TO_INT[self.radar_transmit_station],
             "radar_receive_station": _RADAR_STATION_TO_INT[self.radar_receive_station],
             "radar_mode": _RADAR_MODE_TO_INT[self.radar_mode],
@@ -540,10 +580,12 @@ class ObservatoryConfig:
     configuration, and becomes live if a surface that reads it is
     exposed.
 
-    Two of the four filters below stay inert even then.
+    Two of the four filters below are not read by plan evaluation.
     :attr:`min_elevation_deg` and :attr:`max_sun_altitude_deg` are
-    applied by the engine's **visibility survey**, which no channel of
-    this distribution exposes; plan evaluation gates each candidate on
+    applied by the engine's **visibility survey**
+    (:func:`empyrean.compute_visibility`, which takes an
+    :class:`ObservatoryConfig` and sets ``elevation_ok`` and the night
+    flags from them); plan evaluation gates each candidate on
     apparent magnitude and solar elongation alone. So
     :attr:`PlanCandidates.observable` means "not ruled out from Earth",
     never "schedulable from this site".
@@ -553,7 +595,7 @@ class ObservatoryConfig:
     side, so a config cannot be half-specified without saying so.
 
     The two visibility limits are optional here, and ``None`` on either
-    means "take the engine's own default" — a deliberate deferral, not a
+    means "take the engine's own default", a deliberate deferral, not a
     number invented on this side. That is a spelling difference from
     Rust, which states ``min_elevation_deg`` as a plain float (its
     default, ``0.0``, being the geometric horizon a zero already means)
@@ -573,8 +615,8 @@ class ObservatoryConfig:
     """Minimum geometric elevation of the target above the site's local
     horizon (degrees), ignoring atmospheric refraction.
 
-    ``None`` takes the engine's default of ``0.0``, the geometric horizon
-    — the least-opinionated statement the geometry can make, not an
+    ``None`` takes the engine's default of ``0.0``, the geometric horizon,
+    the least-opinionated statement the geometry can make, not an
     observing recommendation: airmass there is about 38, and real
     programs cut between 20° and 30°."""
     max_sun_altitude_deg: float | None = None
@@ -583,13 +625,13 @@ class ObservatoryConfig:
     twilight.
 
     Optional rather than a plain float because ``0.0`` is a legal solar
-    altitude — the Sun's centre on the geometric horizon — so a defaulted
+    altitude (the Sun's centre on the geometric horizon) so a defaulted
     zero would quietly plan a campaign in daylight. The other conventions
     are civil (−6°) and nautical (−12°); above +90° disables the gate."""
 
     sunset_sun_altitude_deg: float | None = None
     """Sunset/sunrise Sun altitude (degrees) for the :func:`~empyrean.compute_visibility`
-    night product. One of the four all-or-nothing twilight thresholds —
+    night product. One of the four all-or-nothing twilight thresholds,
     supply all four or none (``None`` takes the engine's default −0.833°).
     Only the night product reads these; plan evaluation does not."""
     civil_twilight_sun_altitude_deg: float | None = None
@@ -610,7 +652,7 @@ class ObservatoryConfig:
     def _to_wire_dict(self) -> dict[str, WireValue]:
         """Serialize to the dict shape the binding consumes.
 
-        Internal — called by :meth:`PlanningConfig._to_wire_dict`. For
+        Internal, called by :meth:`PlanningConfig._to_wire_dict`. For
         user-facing serialization, use :func:`dataclasses.asdict`.
 
         A ``None`` visibility limit is **omitted** rather than sent as
@@ -667,7 +709,7 @@ class PlanningConfig:
     """Force-model tier for the planning propagation. A bare wire string
     (``"approximate"`` / ``"basic"`` / ``"standard"``) is accepted and
     coerced."""
-    epsilon: float = 1e-9
+    epsilon: float = 1e-7
     """Adaptive integrator truncation-error tolerance."""
     observatories: list[ObservatoryConfig] = field(default_factory=list)
     """Per-site astrometric assumptions.
@@ -676,9 +718,9 @@ class PlanningConfig:
     optical candidate's σ from that candidate's own
     :class:`PlannedObservation` and applies engine-set observability
     filters that no field on this config reaches. Supplying a non-empty
-    list therefore raises ``ValueError`` — at construction, and again
+    list therefore raises ``ValueError``, at construction, and again
     inside :func:`empyrean.evaluate_plan` for a config mutated after
-    construction — rather than being accepted and ignored. The field
+    construction, rather than being accepted and ignored. The field
     exists because it is part of the shared planning configuration; it
     will become live if a surface that reads it is exposed."""
     num_threads: int = 0
@@ -686,9 +728,9 @@ class PlanningConfig:
 
     **Not consulted by** :func:`empyrean.evaluate_plan`, which evaluates
     one orbit and does not shard the work. Any other value raises
-    ``ValueError`` — at construction, and again inside
+    ``ValueError``, at construction, and again inside
     :func:`empyrean.evaluate_plan` for a config mutated after
-    construction — rather than being accepted and ignored."""
+    construction, rather than being accepted and ignored."""
     uncertainty_method: UncertaintyMethodLike = UncertaintyMethod.FIRST_ORDER
     """Uncertainty method for the covariance fold (same vocabulary as
     :func:`empyrean.propagate`). The default
@@ -697,8 +739,25 @@ class PlanningConfig:
     ``SIGMA_POINT`` / ``MONTE_CARLO`` / ``AUTO``, each reported on
     :attr:`PlanResult.resolved_method` in the covariance-kind vocabulary
     (``AUTO`` as the kind it ran, never as ``AUTO``).
-    ``GAUSSIAN_MIXTURE`` is refused by name. **This knob is consulted** —
+    ``GAUSSIAN_MIXTURE`` is refused by name. **This knob is consulted**,
     unlike :attr:`observatories` / :attr:`num_threads` above."""
+    assess_expansion_validity: bool = field(default=False, kw_only=True)
+    """Keyword-only. Form the expansion index of the sky rows a planning call
+    publishes (the visibility survey's and the plan's own ephemeris), under
+    every method. Default ``False``: only ``AUTO`` forms it, so a default call
+    does not pay for a second-order run. A method that propagates no curvature
+    cannot form the index from its own flight, so ``True`` costs one extra
+    second-order propagation of the orbit; with ``False`` such a row reads
+    ``no_curvature_propagated``. It never changes a delivered value."""
+
+    weighting: WeightingConfig = field(default_factory=lambda: _default_weighting(), kw_only=True)
+    """Keyword-only. How a planned optical observation is weighted: the fit's own
+    weight computation (:class:`~empyrean.WeightingConfig`), so the plan predicts a
+    fit run under the same configuration. Default: the empyrean weighting (the
+    VFCC2017 station floors and the nightly law). A candidate's
+    :attr:`PlannedObservation.optical_catalog` and
+    :attr:`PlannedObservation.optical_program` are what the station rules read.
+    A radar candidate is weighted at its own Cramér-Rao σ."""
 
     def __post_init__(self) -> None:
         # Normalize force_model at construction (always needed, both entry
@@ -728,8 +787,8 @@ class PlanningConfig:
         :meth:`WeightingLayer.__post_init__`). Neither field below
         reaches the plan-evaluation seam, so setting one is refused there
         rather than quietly dropped. **These fields ARE read by
-        :func:`compute_visibility`** — the observatories carry its gates and
-        twilight thresholds — so this refusal is scoped to evaluate_plan's
+        :func:`compute_visibility`** (the observatories carry its gates and
+        twilight thresholds), so this refusal is scoped to evaluate_plan's
         own call, not to construction.
         """
         self._normalize_force_model()
@@ -739,7 +798,7 @@ class PlanningConfig:
                 f"evaluate_plan (got {len(self.observatories)} entr"
                 f"{'y' if len(self.observatories) == 1 else 'ies'}). Each "
                 f"optical candidate's σ comes from its own "
-                f"PlannedObservation — pass optical_sigma_arcsec to "
+                f"PlannedObservation; pass optical_sigma_arcsec to "
                 f"PlannedObservation.optical(...) instead. Observability "
                 f"filters are engine-set on this entry point and are not "
                 f"caller-configurable."
@@ -754,7 +813,7 @@ class PlanningConfig:
     def _to_wire_dict(self) -> dict[str, WireValue]:
         """Serialize to the nested dict shape the binding consumes.
 
-        Internal — called by :func:`empyrean.evaluate_plan` to marshal
+        Internal, called by :func:`empyrean.evaluate_plan` to marshal
         the config across the FFI boundary. For user-facing
         serialization (saving config to JSON, displaying it in a
         notebook, etc.), use :func:`dataclasses.asdict`.
@@ -769,7 +828,21 @@ class PlanningConfig:
             # Flat tag + per-variant slots, lowered through the one shared
             # helper the propagate and OD paths use.
             "uncertainty_method": _uncertainty_method_to_wire(self.uncertainty_method),
+            "assess_expansion_validity": bool(self.assess_expansion_validity),
+            "weighting": _weighting_wire(self.weighting),
         }
+
+
+def _default_weighting() -> WeightingConfig:
+    from empyrean.od.result import WeightingConfig as _WeightingConfig
+
+    return _WeightingConfig()
+
+
+def _weighting_wire(w: WeightingConfig) -> dict[str, WireValue]:
+    from empyrean.od.result import _weighting_to_dict
+
+    return _weighting_to_dict(w)
 
 
 # ── Outputs ──────────────────────────────────────────────────
@@ -780,8 +853,15 @@ class PlanMetrics(qv.Table):
 
     Mirrors ``empyrean::CovarianceMetrics``, once for the state before
     any candidate is folded and once for the state after every candidate
-    the engine could fold — including any reported unobservable, since
+    the engine could fold, including any reported unobservable, since
     the fold does not consult :attr:`PlanCandidates.observable`.
+
+    Every metric, on both rows and on the candidates' ``cumulative_*``
+    columns, is the covariance propagated to the **last planned
+    observation**, not the covariance at the orbit's epoch. A prior row is
+    therefore larger than the input orbit's own covariance whenever the
+    plan reaches past the orbit's epoch.
+
     The :attr:`stage` column carries which is which, so the pair can be
     filtered, joined, or concatenated across plans without unpacking a
     scalar object; :meth:`prior` and :meth:`posterior` are the
@@ -803,30 +883,30 @@ class PlanMetrics(qv.Table):
     """
 
     stage = qv.LargeStringColumn()
-    """Which end of the campaign this row describes — ``"prior"``
+    """Which end of the campaign this row describes: ``"prior"``
     (before any candidate) or ``"posterior"`` (after all of them)."""
     position_sigma_km = qv.Float64Column()
-    """RSS position 1σ (km)."""
+    """RSS position 1σ (km) at the last planned observation."""
     velocity_sigma_m_s = qv.Float64Column()
-    """RSS velocity 1σ (m/s) at the orbit epoch."""
+    """RSS velocity 1σ (m/s) at the last planned observation."""
     semi_major_km = qv.Float64Column()
     """Semi-major axis of the 1σ position ellipsoid (km)."""
     semi_minor_km = qv.Float64Column()
     """Semi-minor axis of the 1σ position ellipsoid (km)."""
     log_det = qv.Float64Column()
-    """:math:`\\ln \\det \\Sigma` over the 6×6 state covariance — the
+    """:math:`\\ln \\det \\Sigma` over the 6×6 state covariance, the
     absolute D-optimality criterion.
 
     A real number when delivered (at the prior epoch and under the
     single-linearization transport, which is the only transport the
-    planner runs — so finite on every plan this package returns today).
+    planner runs, so finite on every plan this package returns today).
     **NaN only when** :attr:`log_det_withheld` names a nonlinear transport
-    that made the absolute determinant ill-posed — never a NaN without a
+    that made the absolute determinant ill-posed, never a NaN without a
     reason, which is why the companion :class:`LogDetWithheld` column rides
     beside it. The epoch-invariant :attr:`PlanResult.log_det_gain` stays
     available regardless.
 
-    **In AU and AU·day⁻¹** when present, unlike the four columns above,
+    **In au and au·day⁻¹** when present, unlike the four columns above,
     which are rescaled to km and m/s. A log-determinant is dimensional, so
     the absolute value depends on that choice: the same covariance
     expressed in km and m/s gives a value larger by
@@ -834,23 +914,23 @@ class PlanMetrics(qv.Table):
     199.13`. Differences between two ``log_det`` values on this surface are
     unit-invariant and can be compared directly."""
     log_det_withheld = qv.LargeStringColumn()
-    """Why :attr:`log_det` is NaN, when it is — a :class:`LogDetWithheld`
+    """Why :attr:`log_det` is NaN, when it is: a :class:`LogDetWithheld`
     value. ``"none"`` whenever ``log_det`` is delivered (finite); the two
     are complementary."""
     log_det_withheld_method = qv.LargeStringColumn(nullable=True)
     """The sampled transport kind (a
-    :class:`~empyrean.CovarianceKind` value — ``"sigma_point"`` or
+    :class:`~empyrean.CovarianceKind` value, ``"sigma_point"`` or
     ``"monte_carlo"``) when :attr:`log_det_withheld` is ``"sampled_moment"``.
     Null for every other case, where no sampled method applies."""
 
     # ── Selection helpers ─────────────────────────────────
 
     def prior(self) -> PlanMetrics:
-        """The ``"prior"`` row — the covariance before any candidate."""
+        """The ``"prior"`` row: the covariance before any candidate."""
         return self.select("stage", STAGE_PRIOR)
 
     def posterior(self) -> PlanMetrics:
-        """The ``"posterior"`` row — the covariance after every
+        """The ``"posterior"`` row: the covariance after every
         candidate has been folded."""
         return self.select("stage", STAGE_POSTERIOR)
 
@@ -884,7 +964,7 @@ class PlanCandidates(qv.Table):
     kind = qv.LargeStringColumn()
     """``"optical"`` or ``"radar"``."""
     observable = qv.BooleanColumn()
-    """Whether the candidate passes its observability filters — with a
+    """Whether the candidate passes its observability filters, with a
     different meaning per :attr:`kind`, so branch on it before using
     this as a gate.
 
@@ -892,12 +972,12 @@ class PlanCandidates(qv.Table):
     a solar-elongation test and nothing else: the limiting magnitude the
     engine would also apply cannot fire, because the target's absolute
     magnitude does not reach the planner. On a **radar** row it is
-    always ``True`` — no radar feasibility test runs on this entry
+    always ``True``: no radar feasibility test runs on this entry
     point, so ``True`` means "not assessed", not "checked and cleared".
     In particular no antenna-elevation or horizon test is applied, so a
     track below the horizon still reports ``True``.
 
-    The filters are engine-set and not caller-configurable — no field on
+    The filters are engine-set and not caller-configurable: no field on
     :class:`PlanningConfig` or :class:`PlannedObservation` reaches them.
     An unobservable candidate is reported rather than dropped, **and is
     still folded** into the ``cumulative_*`` columns and into
@@ -908,36 +988,36 @@ class PlanCandidates(qv.Table):
     """Per-dimension generalized-variance ratio from this one
     observation, :math:`(\\det \\Sigma_\\mathrm{post} / \\det
     \\Sigma_\\mathrm{prior})^{1/6}` over the 6×6 state covariance
-    (≤ 1) — a D-optimality score normalized to one dimension, so it
+    (≤ 1): a D-optimality score normalized to one dimension, so it
     reads as a linear scale factor and is comparable across plans.
 
     The 1σ ellipsoid *volume* ratio is this value **cubed**, and the raw
     determinant ratio is it to the **sixth** power. Conditional on the
-    candidates folded before this one — see
+    candidates folded before this one; see
     :meth:`best_by_information_gain`."""
     marginal_position_improvement = qv.Float64Column()
     """Fractional position-σ improvement from this one observation, in
     :math:`[0, 1]`. Conditional on the candidates folded before it, like
     :attr:`marginal_volume_reduction`."""
     active_width = qv.UInt64Column()
-    """Width of the solve-for set this candidate folded into. Always 6
-    (state-only) on this entry point — the non-gravitational solve is
-    not exposed; see the Notes on :func:`empyrean.evaluate_plan`."""
+    """Width of the solve-for set this candidate folded into. 6 for
+    an orbit that declares no parameter, and 6 plus its declared axes
+    otherwise; see the Notes on :func:`empyrean.evaluate_plan`."""
 
     # ── Cumulative covariance metrics ─────────────────────
     cumulative_position_sigma_km = qv.Float64Column()
     """RSS position 1σ (km) after this observation and every one folded
-    before it — including any reported unobservable, since the fold does
+    before it, including any reported unobservable, since the fold does
     not consult :attr:`observable`."""
     cumulative_velocity_sigma_m_s = qv.Float64Column()
-    """RSS velocity 1σ (m/s) at the orbit epoch, after this observation
-    and every one folded before it."""
+    """RSS velocity 1σ (m/s) at the last planned observation, after this
+    observation and every one folded before it."""
     cumulative_semi_major_km = qv.Float64Column()
     """Semi-major axis of the cumulative 1σ position ellipsoid (km)."""
     cumulative_semi_minor_km = qv.Float64Column()
     """Semi-minor axis of the cumulative 1σ position ellipsoid (km)."""
     cumulative_log_det = qv.Float64Column()
-    """Cumulative :math:`\\ln \\det \\Sigma`, in AU and AU·day⁻¹ like
+    """Cumulative :math:`\\ln \\det \\Sigma`, in au and au·day⁻¹ like
     :attr:`PlanMetrics.log_det`."""
 
     # ── Optical sky-plane geometry (null on radar rows) ───
@@ -947,7 +1027,7 @@ class PlanCandidates(qv.Table):
     line-of-sight range and range-rate, so there is no on-sky geometry to
     report.
 
-    "Prior" is literal — the campaign prior mapped to this candidate's
+    "Prior" is literal: the campaign prior mapped to this candidate's
     epoch with **no** candidate folded, not even this one. Its partner
     :attr:`post_along_track_sigma_arcsec` is cumulative, so the pair is
     not a single-observation bracket."""
@@ -964,7 +1044,7 @@ class PlanCandidates(qv.Table):
     """Prior Dec 1σ, no candidate folded. Null on a radar row."""
     position_angle_deg = qv.Float64Column(nullable=True)
     """Position angle of the predicted **sky motion** (degrees, east of
-    north) — the axis the along/cross-track σ above are projected onto.
+    north), the axis the along/cross-track σ above are projected onto.
     Null on a radar row.
 
     This is kinematic and does not depend on the covariance: it is not
@@ -976,7 +1056,7 @@ class PlanCandidates(qv.Table):
     """Along-track 1σ after folding this observation **and every one
     folded before it**. Null on a radar row.
 
-    Cumulative, on the same basis as the ``cumulative_*`` columns — not
+    Cumulative, on the same basis as the ``cumulative_*`` columns, not
     the far end of a single-observation bracket against
     :attr:`along_track_sigma_arcsec`, which folds nothing."""
     post_cross_track_sigma_arcsec = qv.Float64Column(nullable=True)
@@ -990,18 +1070,86 @@ class PlanCandidates(qv.Table):
     row."""
     radar_snr = qv.Float64Column(nullable=True)
     """Effective SNR the measurement σ was derived from (a linear power
-    ratio, not dB) — the supplied value, or the one the link budget
+    ratio, not dB): the supplied value, or the one the link budget
     produced. Null on an optical row."""
     radar_range_km = qv.Float64Column(nullable=True)
     """One-way topocentric range to the target at the receive epoch (km),
     from the predicted round-trip delay. Null on an optical row."""
     radar_provenance = qv.LargeListColumn(qv.LargeStringColumn())
-    """Assumptions the link budget had to make to reach the SNR — for
+    """Assumptions the link budget had to make to reach the SNR, for
     example a diameter derived from :math:`H` and :math:`p_V`, or
     coherent integration left uncapped because the spin period is
     unknown. Empty for an optical candidate, a caller-supplied SNR, or a
     fully specified link budget. Never summarized to a code: a note the
     engine adds later would be lost."""
+
+    # ── Destruction probability (null on a candidate past no possible destruction) ──
+    destruction_probability = qv.Float64Column(nullable=True)
+    """The best estimate of the destruction probability before this
+    candidate's epoch, :math:`P = 1 - \\prod_k (1 - p_k)` over the
+    encounters whose onset precedes it, each capture counted once by its
+    largest perigee. On a Monte Carlo plan the census: members destroyed
+    over members drawn. Null on a candidate past no encounter that may have
+    destroyed the object with a probability too large for a Gaussian, never
+    zero."""
+    destruction_probability_upper = qv.Float64Column(nullable=True)
+    """The bound over every perigee of a capture, which every decision reads; equal to
+    :attr:`destruction_probability` unless the object is captured, or an encounter's
+    target-plane covariance is stretched so far that its determinant is rounding error
+    and the bound also covers the minor axis the rounding hides. Null where
+    :attr:`destruction_probability` is."""
+    destruction_probability_rung = qv.LargeStringColumn(nullable=True)
+    """The covariance kind the probability was read on. Null where
+    :attr:`destruction_probability` is."""
+    destruction_probability_conditioned = qv.BooleanColumn(nullable=True)
+    """``True`` when the candidate's covariance is conditioned on survival
+    (the destroyed members removed); ``False`` when it is the pure rung
+    beside the statement. Null where :attr:`destruction_probability`
+    is."""
+
+    # ── What the prediction does to the sky (null where not measured) ──
+    sky_mean_shift_arcsec = qv.LargeListColumn(qv.Float64Column(), nullable=True)
+    """The sky mean shift of this candidate's predicted position under the prior
+    support, per observed axis (longitude times cosine of latitude, latitude): two
+    numbers in arcseconds, or null. Under :attr:`UncertaintyMethod.SECOND_ORDER` it is
+    the second-order :math:`\\tfrac12 \\operatorname{tr}(H \\Sigma_0)`; under the sampled
+    methods it is the weighted mean of the flown members' sky displacement minus the
+    nominal prediction. Null under :attr:`UncertaintyMethod.FIRST_ORDER` and on a radar
+    candidate (not measured, never zero). A diagnostic only: it never enters the
+    posterior."""
+    curvature_index = qv.LargeListColumn(qv.Float64Column(), nullable=True)
+    """The curvature index of this candidate's predicted observable under the prior
+    covariance, per observed axis (optical: longitude times cosine of latitude, latitude;
+    radar: delay, Doppler): two dimensionless numbers, the ratio of the curvature 1 sigma
+    to the linear 1 sigma, or null. A prior-support validity number, not an error ranking.
+    Null unless the plan ran :attr:`UncertaintyMethod.SECOND_ORDER` (not measured, never
+    zero)."""
+
+    # ── How the candidate was weighted (null on radar rows) ─────
+    sigma_ra_stated_arcsec = qv.Float64Column(nullable=True)
+    """The RA·cosδ 1σ the candidate states (arcsec). Null on a radar row, which is
+    weighted at its own Cramér-Rao σ."""
+    sigma_dec_stated_arcsec = qv.Float64Column(nullable=True)
+    """The Dec 1σ the candidate states (arcsec). Null on a radar row."""
+    sigma_ra_used_arcsec = qv.Float64Column(nullable=True)
+    """The RA·cosδ 1σ the fold weighted the candidate with (arcsec), every
+    weighting layer folded in. Null on a radar row."""
+    sigma_dec_used_arcsec = qv.Float64Column(nullable=True)
+    """The Dec 1σ the fold weighted the candidate with (arcsec). Null on a radar
+    row."""
+    sigma_scale_applied = qv.Float64Column(nullable=True)
+    """The factor the base σ was inflated by to reach the σ used (the observatory
+    rule's scale times the nightly factor); 1 when no layer scaled it. Null on a
+    radar row."""
+    sigma_source = qv.LargeStringColumn(nullable=True)
+    """Which branch of the weighting supplied the base σ: ``"reported"``,
+    ``"preset"``, ``"layer"`` or ``"default"``. Null on a radar row."""
+    weighting_catalog = qv.LargeStringColumn(nullable=True)
+    """The catalogue the row stated to the weighting; null when it states none and
+    on a radar row."""
+    weighting_program = qv.LargeStringColumn(nullable=True)
+    """The program code the row stated to the weighting; null when it states none
+    and on a radar row."""
 
     # ── Selection helpers ─────────────────────────────────
 
@@ -1028,7 +1176,7 @@ class PlanCandidates(qv.Table):
 
     def best_by_information_gain(self, n: int = 10) -> PlanCandidates:
         """Top-``n`` rows by :attr:`marginal_volume_reduction`, **in rank
-        order** — the best candidate first, not table order.
+        order**, the best candidate first, not table order.
 
         The metric is a *reduction factor*, so smaller is better: a
         candidate that halves the generalized variance ranks above one
@@ -1079,6 +1227,213 @@ class PlanEphemeris(qv.Table):
     """Predicted topocentric declination (degrees, ICRF)."""
 
 
+# ── The destruction probability, and what the plan qualifies
+# ───────────
+#
+# ``destruction_probability`` is the best estimate; ``destruction_probability_upper`` is the
+# bound decisions read, equal to it unless the object is captured, or an encounter's
+# target-plane covariance is stretched so far that its determinant is rounding error and the
+# bound also covers the minor axis the rounding hides. Rows are affected from an encounter's
+# ``onset_epoch``, which inside a capture can come before or after the encounter named. "Not
+# measured" never reads as zero.
+
+
+@dataclass(frozen=True)
+class SurvivalCensus:
+    """The count of a Monte Carlo census: members drawn, destroyed at a
+    body's loss surface (the body's surface plus its modelled atmosphere)
+    and surviving."""
+
+    drawn: int
+    destroyed: int
+    survived: int
+
+
+@dataclass(frozen=True)
+class PlanPossibleDestruction:
+    """The destruction probability at one encounter, as a plan counts
+    it.
+
+    The products the encounter qualifies begin at ``onset_epoch_mjd_tdb``,
+    which can come before ``epoch_mjd_tdb``. A member destroyed on both legs
+    counts at each leg's encounter, so the encounters' probabilities do not
+    add up to the plan's across legs. ``leg`` is ``"forward"`` or
+    ``"backward"`` of the prior's epoch."""
+
+    body: str
+    epoch_mjd_tdb: float
+    onset_epoch_mjd_tdb: float
+    leg: str
+    destruction_probability: float
+    destruction_probability_upper: float
+    rung: CovarianceKind
+
+
+@dataclass(frozen=True)
+class PlanSurvival:
+    """What a plan's encounters may have destroyed of the object, in
+    its scope.
+
+    ``destruction_probability`` is the best estimate of the destruction probability before
+    any date the plan reads, a member destroyed on both legs counted once;
+    ``destruction_probability_upper`` is the bound the decisions read. ``conditioned`` is
+    ``True`` when the plan's covariances are conditioned on survival; ``census`` is a
+    Monte Carlo plan's count (``None`` on a moment rung)."""
+
+    encounters: tuple[PlanPossibleDestruction, ...]
+    destruction_probability: float
+    destruction_probability_upper: float
+    conditioned: bool
+    census: SurvivalCensus | None = None
+
+
+@dataclass(frozen=True)
+class SurvivalWindow:
+    """The epochs (MJD TDB) a survival-conditioned set was conditioned
+    through, one per leg of the prior's epoch; ``None`` for a leg the plan
+    reads nothing on."""
+
+    forward_mjd_tdb: float | None
+    backward_mjd_tdb: float | None
+
+
+@dataclass(frozen=True)
+class EscalationTrigger:
+    """One certifier that condemned a cheaper rung for an ``Auto`` plan.
+
+    ``kind`` is ``"measurement_curvature"`` (``kappa_probe``), ``"transport_curvature"``
+    (``kappa_2``, ``kappa_3``; ``None`` where not measured), ``"destruction_probability"``
+    (``epoch_mjd_tdb``, ``body``, ``destruction_probability``,
+    ``destruction_probability_upper``), ``"sigma_node_struck"`` (``node``, ``epoch_mjd_tdb``,
+    ``body``) or ``"engine_certification"``: the engine's own certification climbed a row, and
+    ``climb`` (``"row_verdict"``, ``"component_verdict"``, ``"rows_past_possible_destruction"``
+    or ``"destruction_probability_not_measured"``) says why, with the fields that climb carries.
+    A field the kind lacks is ``None``."""
+
+    kind: str
+    kappa_probe: float | None = None
+    kappa_2: float | None = None
+    kappa_3: float | None = None
+    epoch_mjd_tdb: float | None = None
+    body: str | None = None
+    destruction_probability: float | None = None
+    destruction_probability_upper: float | None = None
+    node: int | None = None
+    climb: str | None = None
+    climb_component: int | None = None
+    climb_index: ExpansionIndex | None = None
+
+    @classmethod
+    def _from_wire(cls, d: dict[str, Any]) -> EscalationTrigger:
+        kind = str(d["kind"])
+        if kind == "engine_certification":
+            index = None
+            if d.get("climb_index_verdict") is not None:
+                index = ExpansionIndex(
+                    verdict=str(d["climb_index_verdict"]),
+                    kind=d.get("climb_index_kind"),
+                    first=d.get("climb_index_first"),
+                    second=d.get("climb_index_second"),
+                )
+            return cls(
+                kind=kind,
+                climb=d.get("climb"),
+                climb_component=d.get("climb_component"),
+                climb_index=index,
+                epoch_mjd_tdb=d.get("climb_encounter_epoch_mjd_tdb"),
+                body=d.get("climb_body"),
+                destruction_probability=d.get("climb_destruction_probability"),
+                destruction_probability_upper=d.get("climb_destruction_probability_upper"),
+            )
+        return cls(
+            kind=kind,
+            kappa_probe=d.get("kappa_probe"),
+            kappa_2=d.get("kappa_2"),
+            kappa_3=d.get("kappa_3"),
+            epoch_mjd_tdb=d.get("epoch_mjd_tdb"),
+            body=d.get("body"),
+            destruction_probability=d.get("destruction_probability"),
+            destruction_probability_upper=d.get("destruction_probability_upper"),
+            node=d.get("node"),
+        )
+
+
+@dataclass(frozen=True)
+class PlanBranchGain:
+    """One outcome of a plan's expected gain. ``through`` is the
+    chronological index of the last candidate the branch observes, ``None``
+    when its members are destroyed before the first; ``weight`` is the
+    branch's probability (the weights sum to 1); ``gain_nats`` its gain
+    (negative is information). :attr:`PlanResult.log_det_gain` is the
+    expectation over the branches."""
+
+    through: int | None
+    weight: float
+    gain_nats: float
+
+
+@dataclass(frozen=True)
+class DetectionInformation:
+    """The information in whether the object is seen at all, beyond the
+    branch gains: not modelled without a detection model, so not counted in
+    :attr:`PlanResult.log_det_gain`. ``bound_nats`` is its upper bound, the
+    entropy of the branch weights (zero with one branch)."""
+
+    bound_nats: float
+
+    @property
+    def modelled(self) -> bool:
+        """Always ``False``: the planner has no detection model."""
+        return False
+
+
+@dataclass(frozen=True)
+class PlanProduct:
+    """A product of a plan a warning qualifies: ``kind`` is ``"candidate"``
+    (with its ``candidate_index``), ``"report_pair"`` or
+    ``"encounter_block"``."""
+
+    kind: str
+    candidate_index: int | None = None
+
+
+@dataclass(frozen=True)
+class PlanningWarning:
+    """A qualifier the plan raised on a posterior it published itself.
+
+    ``kind`` is ``"monte_carlo_conditioned_on_survival"`` (``stage``, ``candidate_index``,
+    ``epoch_mjd_tdb`` and the three sample counts),
+    ``"monte_carlo_conditioned_on_physical_history"`` (``members_conditioned``,
+    ``members_total``, ``egress_epoch_mjd_tdb``, ``body``),
+    ``"products_past_possible_destruction"`` or
+    ``"products_destruction_probability_not_measured"``. The last two name an encounter
+    (``encounter_epoch_mjd_tdb``, ``body``, ``rung``) and the ``products`` they qualify; the
+    first also states the best estimate ``destruction_probability`` and the bound
+    ``destruction_probability_upper`` and the ``onset_epoch_mjd_tdb`` the products begin at,
+    which inside a capture can come before or after the encounter. A perigee that was not
+    measured states no destruction probability: not measured is never zero. ``message`` is the
+    plan's words. A field the kind lacks is ``None``."""
+
+    kind: str
+    message: str
+    stage: str | None = None
+    candidate_index: int | None = None
+    epoch_mjd_tdb: float | None = None
+    samples_survived: int | None = None
+    samples_impacted: int | None = None
+    samples_expected: int | None = None
+    members_conditioned: int | None = None
+    members_total: int | None = None
+    egress_epoch_mjd_tdb: float | None = None
+    encounter_epoch_mjd_tdb: float | None = None
+    onset_epoch_mjd_tdb: float | None = None
+    body: str | None = None
+    destruction_probability: float | None = None
+    destruction_probability_upper: float | None = None
+    rung: CovarianceKind | None = None
+    products: tuple[PlanProduct, ...] = ()
+
+
 @dataclass
 class PlanResult:
     """The result of evaluating an observation plan.
@@ -1095,7 +1450,7 @@ class PlanResult:
     orbit_id: str
     """Orbit identifier the plan was evaluated for."""
     metrics: PlanMetrics
-    """Two rows — the covariance before any of the candidates and after
+    """Two rows: the covariance before any of the candidates and after
     **every** candidate submitted, observable or not."""
     candidates: PlanCandidates
     """Per-candidate information gain, in ascending epoch order rather
@@ -1103,16 +1458,41 @@ class PlanResult:
     ephemeris: PlanEphemeris
     """Predicted sky position for each optical candidate."""
     active_width: int
-    """Width of the solve-for set. Always 6 (state-only) on this entry
-    point; see the Notes on :func:`empyrean.evaluate_plan`."""
+    """Width of the solve-for set. 6 for an orbit that declares no
+    parameter, and 6 plus its declared axes otherwise; see the Notes on
+    :func:`empyrean.evaluate_plan`."""
     log_det_gain: float
     """Epoch-invariant prior→posterior change in the absolute 6×6
     state-block :math:`\\ln \\det \\Sigma` (nats), formed once at the
     prior epoch: negative when the planned observations shrink the
     covariance volume, and :math:`\\exp(\\mathrm{gain}/6)` is the
-    whole-plan 1σ-volume ratio. Always finite — reached before any
+    whole-plan 1σ-volume ratio. Always finite, reached before any
     transport, so it stays available even when :attr:`PlanMetrics.log_det`
-    is withheld (NaN) past a nonlinear transport."""
+    is withheld (NaN) past a nonlinear transport.
+
+    The score is the expectation over the outcomes: the sum, over
+    :attr:`branch_gains`, of each branch's weight times its gain. A plan with
+    no encounter that may destroy the object has one branch of weight 1 and
+    the score is that branch's gain; past an encounter that may have destroyed
+    it the object may be destroyed before a candidate, and the score weighs
+    what each outcome would have taught. The information in whether the object
+    is seen at all is not counted (:attr:`detection_information` bounds it).
+
+    For an object the Earth captures, the score under
+    :attr:`UncertaintyMethod.FIRST_ORDER` is an approximation, because each
+    branch's own gain is first order's; plan such an object with
+    :attr:`UncertaintyMethod.AUTO` or Monte Carlo. On the captured orbit of the
+    plan tests (a geocentric ellipse of 120 km perigee altitude and 100,000 km
+    apogee, one optical observation a day after the epoch) first order scores
+    -19.86 nats, ``AUTO`` scores -19.28 (it resolves to Monte Carlo) and Monte
+    Carlo with 2000 samples scores -19.28; the branch that survives gains
+    -22.05 nats at first order and -21.45 under Monte Carlo."""
+    report_epoch: Epochs
+    """The epoch (TDB, one row) the covariance-bearing fields (the prior, the posterior
+    and every candidate's cumulative metrics) are reported at."""
+    prior_epoch: Epochs
+    """The prior's own epoch (TDB, one row), so a transport is visible from the result
+    alone; equal to :attr:`report_epoch` when no transport ran."""
     resolved_method: CovarianceKind = CovarianceKind.LINEAR
     """The covariance kind the fold resolved to and reported the metrics
     under. :attr:`UncertaintyMethod.FIRST_ORDER` resolves to
@@ -1121,6 +1501,56 @@ class PlanResult:
     reported as the kind it ran, never as ``AUTO``. It is the box the
     search is sized to, so a sampled transport's withheld
     :attr:`PlanMetrics.log_det` reads under this same kind."""
+    resolved_report_method: CovarianceKind = CovarianceKind.LINEAR
+    """The kind the report-epoch products were read under, which can sit
+    above :attr:`resolved_method` (the fold's own kind): an ``Auto`` plan that
+    landed on Monte Carlo for a destruction probability reports it here."""
+    survival: PlanSurvival | None = None
+    """What the plan's encounters may have destroyed of the object:
+    ``destruction_probability`` is the best estimate and ``destruction_probability_upper``
+    is the bound decisions read, equal to it unless the object is captured, or an
+    encounter's target-plane covariance is stretched so far that its determinant is
+    rounding error, when the bound also covers the minor axis the rounding hides. ``None``
+    for a plan with no encounter that may have destroyed the object with a probability too
+    large for a Gaussian (a clean plan), never a zero probability."""
+    escalation_triggers: tuple[EscalationTrigger, ...] = ()
+    """Every certifier that condemned a cheaper rung for an ``Auto`` plan,
+    never only the first. Empty under an explicit method."""
+    conditioned_through: SurvivalWindow | None = None
+    """The epochs a survival-conditioned set was conditioned through; ``None``
+    when no set was conditioned."""
+    posterior_support_census: SurvivalCensus | None = None
+    """The census of the set the posterior was folded over, when one was
+    taken."""
+    branch_gains: tuple[PlanBranchGain, ...] = ()
+    """The outcomes :attr:`log_det_gain` is the expectation over: the
+    survivors' branch and one per encounter that may have destroyed the
+    object (one branch of weight 1 on a plan with no such encounter)."""
+    prior_sigma_a2: float | None = None
+    """The prior 1 sigma on the transverse Yarkovsky coefficient A2 (au/day^2). ``None``
+    for a state-only plan, where A2 is not in the solve-for set
+    (:attr:`active_width` ``== 6``), never zero."""
+    posterior_sigma_a2: float | None = None
+    """The posterior 1 sigma on A2 after every planned observation (au/day^2). ``None``
+    for a state-only plan."""
+    detection_information: DetectionInformation = field(
+        default_factory=lambda: DetectionInformation(bound_nats=0.0)
+    )
+    """What observing whether the object survived would add: not modelled
+    without a detection model, published as its bound."""
+    planning_warnings: tuple[PlanningWarning, ...] = ()
+    """What the plan qualified on the posterior it published, each with its
+    words."""
+    warnings: PropagationWarnings = field(default_factory=PropagationWarnings.empty)
+    """The engine's propagation warnings that qualify the plan's input or a
+    sampled product it published, one row per warning in the engine's order,
+    typed as :attr:`PropagationResult.warnings` is: a member set drawn through
+    the clamped eigen square root of a covariance with no Cholesky factor
+    (``monte_carlo_members_from_eigen_factor``,
+    ``sigma_point_nodes_from_eigen_factor``), or an input that carried a first
+    moment (``input_recentred_on_first_moment``). Empty when the engine raised
+    none. The plan's own destruction-probability statements are not here: they are
+    :attr:`survival` and :attr:`planning_warnings`."""
 
 
 # ── Visibility night product (compute_visibility) ────────────────────
@@ -1132,7 +1562,7 @@ class VisibilityPoints(qv.Table):
 
     :attr:`observable` is the conjunction of **all four** gates
     (:attr:`elongation_ok`, :attr:`magnitude_ok`, :attr:`elevation_ok`,
-    :attr:`darkness_ok`), not elongation alone — this is the site-aware
+    :attr:`darkness_ok`), not elongation alone; this is the site-aware
     verdict the plan-evaluation :attr:`PlanCandidates.observable` cannot
     give (that seam reads no elevation or darkness). A not-applicable
     magnitude (:attr:`mag` null) sets :attr:`magnitude_ok` ``False``, never
@@ -1155,6 +1585,23 @@ class VisibilityPoints(qv.Table):
     moon_azimuth_deg = qv.Float64Column(nullable=True)
     moon_illuminated_fraction = qv.Float64Column(nullable=True)
     lunar_elongation_deg = qv.Float64Column()
+    covariance_kind = qv.LargeStringColumn(nullable=True)
+    """The kind of the sky covariance this row was delivered with; null when
+    the row carries none. Under ``Auto`` each row is certified on its own, so
+    the kinds of one survey can differ by row."""
+    destruction_probability = qv.Float64Column(nullable=True)
+    """The best estimate of the destruction probability before this row's
+    emission epoch; null on a row past no encounter that may have destroyed
+    the object with a probability too large for a Gaussian, never zero."""
+    destruction_probability_upper = qv.Float64Column(nullable=True)
+    """The bound the decisions read; equal to :attr:`destruction_probability` unless the
+    object is captured, or an encounter's target-plane covariance is stretched so far
+    that its determinant is rounding error and the bound also covers the minor axis the
+    rounding hides."""
+    destruction_probability_rung = qv.LargeStringColumn(nullable=True)
+    """The covariance kind the probability was read on."""
+    destruction_probability_conditioned = qv.BooleanColumn(nullable=True)
+    """``True`` when the row's covariance is conditioned on survival."""
 
 
 class VisibilityWindows(qv.Table):

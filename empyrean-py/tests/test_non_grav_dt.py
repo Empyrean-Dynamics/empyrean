@@ -7,7 +7,7 @@ trajectory for objects where SBDB fits a non-zero DT (e.g. 67P at
 +45.7 days).
 
 Without this plumbing the non-grav force is evaluated at r(t) instead
-of r(t − DT), which causes ~10²–10⁶× error blow-up on long-arc
+of r(t − DT), which causes ~10²-10⁶× error blow-up on long-arc
 propagation of Jupiter-family comets and 2I/Borisov.
 """
 
@@ -75,7 +75,7 @@ def test_non_grav_dt_changes_propagated_state() -> None:
     pos_with = np.array([cs_with.x[0].as_py(), cs_with.y[0].as_py(), cs_with.z[0].as_py()])
 
     # Δ position over 1 year with A1=1e-9 AU/d² and a 46-day DT shift
-    # is ≳ 100 km — comfortably above any numerical noise floor. If
+    # is ≳ 100 km, comfortably above any numerical noise floor. If
     # both states match to <1e-12 AU (~150 m), DT was silently dropped.
     delta_au = float(np.linalg.norm(pos_with - pos_no))
     assert delta_au > 1e-9, (
@@ -86,7 +86,7 @@ def test_non_grav_dt_changes_propagated_state() -> None:
 
 
 def test_non_grav_dt_zero_delay_matches_no_dt() -> None:
-    """DT=0 must equal no-DT — the time-delay code path with a zero
+    """DT=0 must equal no-DT: the time-delay code path with a zero
     delay reduces to evaluating g(r) at the present epoch, the same
     thing the no-DT path does. Catches accidentally-active code paths
     that diverge on an edge case."""

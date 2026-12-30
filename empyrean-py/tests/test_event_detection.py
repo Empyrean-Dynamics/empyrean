@@ -8,7 +8,7 @@ had no way to say otherwise.
 
 Pinned here: the switch reaches the engine (no events come back), it
 moves no propagated number, and the two enum fields that were dropped
-alongside it reach the engine too — including refusing a value they do
+alongside it reach the engine too, including refusing a value they do
 not recognise instead of falling back to the default.
 """
 
@@ -42,7 +42,7 @@ N_ORBITS = 8
 
 
 def _orbits() -> CartesianOrbits:
-    """A covariance-free batch — the shape a caller uses when it wants
+    """A covariance-free batch, the shape a caller uses when it wants
     states and nothing else."""
     xs = [APOPHIS[0] + i * 1.0e-7 for i in range(N_ORBITS)]
     coords = CartesianCoordinates.from_kwargs(
@@ -87,7 +87,7 @@ def test_detection_off_yields_no_events_and_on_yields_some() -> None:
 
 
 def test_detection_off_changes_no_propagated_number() -> None:
-    """Detection is observation, not dynamics — switching it off is a
+    """Detection is observation, not dynamics; switching it off is a
     free performance knob, not a fidelity trade."""
     on = propagate(_orbits(), _epochs(), config=_config(True))
     off = propagate(_orbits(), _epochs(), config=_config(False))

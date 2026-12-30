@@ -18,7 +18,7 @@ def query_observations(
     designations.
 
     Returns the full ADES schema parsed into a quivr
-    :class:`~empyrean.od.ades_observations.ADESObservations` table —
+    :class:`~empyrean.od.ades_observations.ADESObservations` table,
     every column the MPC API populates round-trips losslessly.
 
     Parameters
@@ -71,6 +71,8 @@ def query_observations(
         rms_ra=_nullable_float(np.asarray(result["rms_ra"])),
         rms_dec=_nullable_float(np.asarray(result["rms_dec"])),
         rms_corr=_nullable_float(np.asarray(result["rms_corr"])),
+        rms_time=_nullable_float(np.asarray(result["rms_time"])),
+        prec_time=_nullable_float(np.asarray(result["prec_time"])),
         # ── Catalog ──
         ast_cat=_str_list("ast_cat"),
         # ── Photometry ──
@@ -87,6 +89,15 @@ def query_observations(
         n_stars=n_stars_list,
         notes=_str_list("notes"),
         remarks=_str_list("remarks"),
+        trk_mpc=_str_list("trk_mpc"),
+        prec_ra=_nullable_float(np.asarray(result["prec_ra"])),
+        prec_dec=_nullable_float(np.asarray(result["prec_dec"])),
+        unc_time=_nullable_float(np.asarray(result["unc_time"])),
+        reference=_str_list("reference"),
+        disc=_str_list("disc"),
+        sub_frm=_str_list("sub_frm"),
+        sub_fmt=_str_list("sub_fmt"),
+        deprecated=_str_list("deprecated"),
     )
 
 
@@ -98,7 +109,7 @@ def query_radar(
     designations.
 
     Asteroid radar astrometry is a JPL SSD product served by the
-    ``sb_radar`` API — it is **not** carried by the MPC observations API,
+    ``sb_radar`` API; it is **not** carried by the MPC observations API,
     so it ships as its own query parallel to :func:`query_observations`.
     Returns the records parsed into a quivr
     :class:`~empyrean.od.radar_observations.ADESRadarObservations` table in

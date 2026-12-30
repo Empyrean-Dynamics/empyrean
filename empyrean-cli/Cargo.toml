@@ -4,7 +4,7 @@ version = "0.12.0-rc.0"
 edition = "2024"
 rust-version = "1.90.0"
 authors = ["Joachim Moeyens <joachim@empyrean-dynamics.com>", "Empyrean Dynamics"]
-description = "Command-line interface for empyrean — orbit propagation, ephemeris generation, orbit determination, and event detection"
+description = "Command-line interface for empyrean: orbit propagation, ephemeris generation, orbit determination, and event detection"
 homepage = "https://www.empyrean-dynamics.com"
 repository = "https://github.com/Empyrean-Dynamics/empyrean"
 readme = "README.md"
@@ -29,7 +29,7 @@ name = "empyrean"
 path = "src/main.rs"
 
 [dependencies]
-# CLI is a distribution channel — same closed-source posture as the
+# CLI is a distribution channel: same closed-source posture as the
 # Python wheel and C SDK. Compute and I/O both go through the empyrean
 # wrapper (which sits over the public C ABI exposed by empyrean-c).
 empyrean = { path = "../empyrean", version = "0.12.0-rc.0" }
@@ -41,14 +41,14 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # `empyrean show` reads the artifacts the pipeline commands write. It is a
-# pure client-side reader — it never calls into libempyrean — so the Parquet
+# pure client-side reader (it never calls into libempyrean), so the Parquet
 # path needs its own reader rather than a round-trip through the C ABI.
 # Version 58 matches the writers exactly (files are stamped
 # `parquet-rs version 58.4.0`), so reader and writer move together.
 arrow = "58"
 parquet = "58"
 
-# The pager. crossterm only — raw mode, key events, and cursor/clear
+# The pager. crossterm only: raw mode, key events, and cursor/clear
 # sequences are the entire surface used; no TUI framework, no alternate
 # screen, no widget tree. `show` must feel like `more`.
 crossterm = "0.29"
@@ -59,3 +59,4 @@ crossterm = "0.29"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # `show` integration tests write fixtures into a scratch directory.
 tempfile = "3"
+csv = "1"

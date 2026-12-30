@@ -23,6 +23,9 @@ typedef struct Session Session;
 [export]
 item_types = ["structs", "enums", "unions", "typedefs", "opaque", "functions", "constants"]
 prefix = ""
+# Public enums no exported signature mentions (the time-scale tags are passed
+# as plain i32) still belong in the header.
+include = ["EmpyreanTimeScale"]
 
 [export.rename]
 

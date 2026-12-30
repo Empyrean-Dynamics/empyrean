@@ -1,15 +1,15 @@
 //! C ABI exports for external small-body queries.
 //!
-//! - [`empyrean_query_sbdb`] — JPL Small-Body Database orbit lookup,
+//! - [`empyrean_query_sbdb`]: JPL Small-Body Database orbit lookup,
 //!   returning a flat [`EmpyreanOrbitBatch`].
-//! - [`empyrean_query_horizons`] — JPL Horizons ephemeris lookup,
+//! - [`empyrean_query_horizons`]: JPL Horizons ephemeris lookup,
 //!   returning an [`EmpyreanEphemerisResult`].
-//! - [`empyrean_query_horizons_vectors`] — JPL Horizons Cartesian state
+//! - [`empyrean_query_horizons_vectors`]: JPL Horizons Cartesian state
 //!   vector lookup (SSB-centered, ICRF), written to caller-provided
 //!   out-pointers.
-//! - [`empyrean_query_observations`] — MPC observation records lookup,
+//! - [`empyrean_query_observations`]: MPC observation records lookup,
 //!   parsed into an [`EmpyreanObservation`] array.
-//! - [`empyrean_query_radar`] — JPL `sb_radar` delay/Doppler radar
+//! - [`empyrean_query_radar`]: JPL `sb_radar` delay/Doppler radar
 //!   astrometry lookup, parsed into an [`EmpyreanRadarObservation`] array.
 //!
 //! Caller-allocated results are released with
@@ -92,7 +92,8 @@ pub unsafe extern "C" fn empyrean_query_sbdb(
         };
 
         match orbits_to_batch(&orbits) {
-            Ok(batch) => {
+            Ok(mut batch) => {
+                clear_unformed_expansion_indices(&mut batch);
                 unsafe { *out = batch };
                 0
             }
@@ -115,6 +116,21 @@ pub unsafe extern "C" fn empyrean_query_sbdb(
 // ────────────────────────────────────────────────────────────────────
 // query_horizons
 // ────────────────────────────────────────────────────────────────────
+
+/// A catalog's published covariance was never transported by the engine, so
+/// no expansion index was formed for it. The batch marshaling stamps the
+/// engine's untransported "formed, zero" reading on every joint, which for a
+/// catalog row would claim an assessment that never ran: it is withdrawn here,
+/// leaving the verdict not applicable.
+pub(crate) fn clear_unformed_expansion_indices(batch: &mut EmpyreanOrbitBatch) {
+    if batch.orbits.is_null() {
+        return;
+    }
+    let orbits = unsafe { std::slice::from_raw_parts_mut(batch.orbits, batch.num_orbits) };
+    for o in orbits {
+        o.covariance.expansion_index = crate::joint::EmpyreanExpansionIndex::NOT_APPLICABLE;
+    }
+}
 
 /// Query JPL Horizons for predicted ephemeris records.
 ///
@@ -192,7 +208,11 @@ pub unsafe extern "C" fn empyrean_query_horizons(
                 }
             }
         };
-        let times = unsafe { std::slice::from_raw_parts(times_mjd_tdb, num_times) }.to_vec();
+        let times: Vec<empyrean_core::time::Epoch> =
+            unsafe { std::slice::from_raw_parts(times_mjd_tdb, num_times) }
+                .iter()
+                .map(|&t| empyrean_core::time::Epoch::from_mjd(t))
+                .collect();
 
         let id_refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
         let mut cache_owner = cache_path.map(empyrean_core::data::DiskCache::new);
@@ -267,7 +287,7 @@ pub unsafe extern "C" fn empyrean_query_horizons(
                 sky_rate_deg_day: f64::NAN,
                 obs_code: obs_code_bytes,
                 // The Horizons observer-table record carries no sky
-                // covariance or aberrated state — honestly absent here.
+                // covariance or aberrated state, honestly absent here.
                 has_covariance: 0,
                 covariance: [[f64::NAN; 6]; 6],
                 aberrated_state: [f64::NAN; 6],
@@ -275,7 +295,7 @@ pub unsafe extern "C" fn empyrean_query_horizons(
                 aberrated_covariance: [[f64::NAN; 6]; 6],
                 // No sky covariance on a Horizons observer-table record, so
                 // the kind is LINEAR and the joint is the absent width-0
-                // joint — the same shape a native row carries when it has no
+                // joint, the same shape a native row carries when it has no
                 // covariance.
                 cov_kind: crate::propagate::EMPYREAN_COVARIANCE_KIND_LINEAR,
                 joint: crate::joint::empty_packed_joint(),
@@ -283,6 +303,8 @@ pub unsafe extern "C" fn empyrean_query_horizons(
                 // so there is no derivation and no mixture accounting.
                 has_mixture_tally: 0,
                 mixture_tally: crate::joint::absent_mixture_tally(),
+                // The Horizons record names an object by its orbit id alone.
+                object_id: std::ptr::null_mut(),
             };
             unsafe { ptr.add(i).write(entry) };
         }
@@ -290,7 +312,7 @@ pub unsafe extern "C" fn empyrean_query_horizons(
             (*out).entries = ptr;
             (*out).num_entries = n;
             // Horizons observer-table records carry no generation
-            // warnings — honestly absent, empty list.
+            // warnings, honestly absent, empty list.
             (*out).warnings = std::ptr::null_mut();
             (*out).num_warnings = 0;
         }
@@ -316,8 +338,8 @@ pub unsafe extern "C" fn empyrean_query_horizons(
 /// the epoch in MJD TDB. `cache_dir` may be null to skip caching, or
 /// a directory path where Horizons JSON responses are cached on disk.
 ///
-/// On success writes the position (AU) to `out_pos` (length 3) and the
-/// velocity (AU/day) to `out_vel` (length 3) — both solar-system
+/// On success writes the position (au) to `out_pos` (length 3) and the
+/// velocity (au/day) to `out_vel` (length 3), both solar-system
 /// barycenter (SSB) centered, ICRF.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_query_horizons_vectors(
@@ -356,7 +378,7 @@ pub unsafe extern "C" fn empyrean_query_horizons_vectors(
 
         let (pos, vel) = match empyrean_core::query::query_horizons_vectors(
             &command_str,
-            epoch_mjd_tdb,
+            empyrean_core::time::Epoch::from_mjd(epoch_mjd_tdb),
             cache_ref,
         ) {
             Ok(v) => v,
@@ -392,7 +414,8 @@ pub unsafe extern "C" fn empyrean_query_horizons_vectors(
 /// MPC API returns ADES_DF JSON; this function parses each row into
 /// the C-ABI [`EmpyreanObservation`] struct, filling the full ADES
 /// schema (perm_id / prov_id / trk_sub / mode / sys / ctr / pos1-3 /
-/// rms_corr / mag / rms_mag / band / ast_cat / phot_cat / phot_ap /
+/// rms_corr / rms_time_s / prec_time_microday / mag / rms_mag / band /
+/// ast_cat / phot_cat / phot_ap /
 /// log_snr / seeing / exp / rms_fit / n_stars / notes / remarks) when
 /// present in the JSON.
 ///
@@ -571,6 +594,8 @@ fn mpc_record_to_empyrean_observation(rec: &serde_json::Value) -> EmpyreanObserv
         rms_ra_arcsec: opt_f64(rec, "rmsra"),
         rms_dec_arcsec: opt_f64(rec, "rmsdec"),
         rms_corr: opt_f64(rec, "rmscorr"),
+        rms_time_s: opt_f64(rec, "rmstime"),
+        prec_time_microday: opt_f64(rec, "prectime"),
 
         // Astrometric catalog
         ast_cat: opt_str(rec, "astcat"),
@@ -590,6 +615,17 @@ fn mpc_record_to_empyrean_observation(rec: &serde_json::Value) -> EmpyreanObserv
         n_stars: opt_i32(rec, "nstars"),
         notes: opt_str(rec, "notes"),
         remarks: opt_str(rec, "remarks"),
+
+        // Archive and submission (the MPC's lower-case ADES keys)
+        trk_mpc: opt_str(rec, "trkmpc"),
+        prec_ra: opt_f64(rec, "precra"),
+        prec_dec: opt_f64(rec, "precdec"),
+        unc_time: opt_f64(rec, "unctime"),
+        reference: opt_str(rec, "ref"),
+        disc: opt_str(rec, "disc"),
+        sub_frm: opt_str(rec, "subfrm"),
+        sub_fmt: opt_str(rec, "subfmt"),
+        deprecated: opt_str(rec, "deprecated"),
     }
 }
 
@@ -602,7 +638,7 @@ fn mpc_record_to_empyrean_observation(rec: &serde_json::Value) -> EmpyreanObserv
 ///
 /// `designations` is an array of `num_designations` null-terminated UTF-8
 /// designations (e.g. `"99942"`, `"2024 YR4"`). Asteroid radar astrometry
-/// is a JPL SSD product — it is **not** served by the MPC observations API
+/// is a JPL SSD product; it is **not** served by the MPC observations API
 /// (`empyrean_query_observations` returns only optical / occultation
 /// records), so radar ships as its own live-query entry point. JPL
 /// `sb_radar` JSON records are converted to ADES-native scott
@@ -617,7 +653,7 @@ fn mpc_record_to_empyrean_observation(rec: &serde_json::Value) -> EmpyreanObserv
 /// An object with no radar astrometry contributes no records (it is not an
 /// error). A JPL record that fails to parse (missing required field, or an
 /// unrecognised DSN station code) is rejected loudly rather than silently
-/// dropped — the whole call fails so no radar quietly goes missing.
+/// dropped: the whole call fails so no radar quietly goes missing.
 ///
 /// On success `*out_ptr` carries a heap-allocated array of length
 /// `*out_num`. Free with
@@ -684,7 +720,7 @@ pub unsafe extern "C" fn empyrean_query_radar(
 
         // Convert each JPL `sb_radar` JSON record to a scott
         // `RadarObservation`. A record that fails to parse is a loud
-        // error — no observation is silently dropped.
+        // error: no observation is silently dropped.
         let mut radar: Vec<RadarObservation> = Vec::with_capacity(records.len());
         for (i, rec) in records.iter().enumerate() {
             match RadarObservation::from_jpl_radar(rec) {
@@ -731,7 +767,7 @@ pub unsafe extern "C" fn empyrean_query_radar(
 mod tests {
     use super::*;
 
-    // Marshaling-level error paths only — no network. The C entry
+    // Marshaling-level error paths only; no network. The C entry
     // point must reject bad pointers / encodings before any HTTP
     // request is attempted.
 

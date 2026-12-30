@@ -5,7 +5,7 @@ The live JPL ``sb_radar`` fetch is network-bound (and so, like the other
 the marshaling contract on the Python side of the binding: the flat dict the
 ``_query_radar`` pyo3 function returns must decode into an
 :class:`~empyrean.od.radar_observations.ADESRadarObservations` table with the
-no-silent-fallback semantics the C ABI promises —
+no-silent-fallback semantics the C ABI promises:
 
 * the ``observable`` discriminator selects the live measurement pair and the
   *other* pair is null (NaN -> null), never a silent 0;
@@ -71,7 +71,7 @@ def test_query_radar_decode_contract(monkeypatch) -> None:
     doppler = r.doppler.to_pylist()
     rms_doppler = r.rms_doppler.to_pylist()
 
-    # Delay row: live delay/rms_delay (ADES units), NULL Doppler pair — never 0.
+    # Delay row: live delay/rms_delay (ADES units), NULL Doppler pair, never 0.
     assert delay[0] == 120.5 and rms_delay[0] == 0.25
     assert doppler[0] is None and rms_doppler[0] is None
     # Doppler row: live Doppler pair (signed Hz), NULL delay pair.

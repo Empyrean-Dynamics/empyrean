@@ -135,7 +135,7 @@ jobs:
 
       # empyrean-py links libempyrean from target/release. empyrean-c is a
       # workspace member, not a cargo dependency of empyrean-py, so the
-      # editable install below (maturin) won't build it — build the cdylib
+      # editable install below (maturin) won't build it; build the cdylib
       # first, exactly as ci.yml does, or the wheel link fails with
       # "unable to find library -lempyrean".
       - name: Build libempyrean (release)
@@ -154,7 +154,7 @@ jobs:
           # the maturin wheel and links the libempyrean we built above.
           pip install -e .
           # Docs dependencies live in a PEP 735 [dependency-groups] table,
-          # not a [project.optional-dependencies] extra — `.[docs]` is empty
+          # not a [project.optional-dependencies] extra: `.[docs]` is empty
           # and silently installs nothing. Install the group explicitly.
           pip install --group docs
 

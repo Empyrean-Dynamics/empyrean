@@ -70,12 +70,12 @@ class CartesianCoordinates(qv.Table):
     and hand this straight back to empyrean as a time input. The scale
     travels with it, so there is nothing to restate.
     """
-    x = qv.Float64Column()  # AU
-    y = qv.Float64Column()  # AU
-    z = qv.Float64Column()  # AU
-    vx = qv.Float64Column()  # AU/day
-    vy = qv.Float64Column()  # AU/day
-    vz = qv.Float64Column()  # AU/day
+    x = qv.Float64Column()  # au
+    y = qv.Float64Column()  # au
+    z = qv.Float64Column()  # au
+    vx = qv.Float64Column()  # au/day
+    vy = qv.Float64Column()  # au/day
+    vz = qv.Float64Column()  # au/day
     covariance = CartesianCovariance.as_column(nullable=True)
     frame = qv.StringAttribute()
     origin = qv.LargeStringColumn()
@@ -84,12 +84,12 @@ class CartesianCoordinates(qv.Table):
     # All vectors are returned in the table's `frame` attribute,
     # relative to each row's `origin` column. Mixed-origin tables
     # (e.g., a propagation that crossed Earth's SOI) will return
-    # vectors in different reference points per row — interpret
+    # vectors in different reference points per row; interpret
     # `r_mag` etc. accordingly.
 
     @property
     def r(self) -> FloatArray:
-        """``(N, 3)`` position vectors in AU."""
+        """``(N, 3)`` position vectors in au."""
         return _stack(
             self.x.to_numpy(zero_copy_only=False),
             self.y.to_numpy(zero_copy_only=False),
@@ -98,13 +98,13 @@ class CartesianCoordinates(qv.Table):
 
     @property
     def r_mag(self) -> FloatArray:
-        """``(N,)`` heliocentric / origin-relative distance in AU."""
+        """``(N,)`` heliocentric / origin-relative distance in au."""
         mag: FloatArray = np.linalg.norm(self.r, axis=1)
         return mag
 
     @property
     def v(self) -> FloatArray:
-        """``(N, 3)`` velocity vectors in AU/day."""
+        """``(N, 3)`` velocity vectors in au/day."""
         return _stack(
             self.vx.to_numpy(zero_copy_only=False),
             self.vy.to_numpy(zero_copy_only=False),
@@ -113,14 +113,14 @@ class CartesianCoordinates(qv.Table):
 
     @property
     def v_mag(self) -> FloatArray:
-        """``(N,)`` speed in AU/day."""
+        """``(N,)`` speed in au/day."""
         mag: FloatArray = np.linalg.norm(self.v, axis=1)
         return mag
 
     # ── Two-body invariants ──────────────────────────────────────
 
     def specific_energy(self, mu: float = MU_SUN_AU3_PER_DAY2) -> FloatArray:
-        """``(N,)`` specific orbital energy ε = v²/2 − μ/r [AU²/day²].
+        """``(N,)`` specific orbital energy ε = v²/2 − μ/r [au²/day²].
 
         Negative for bound orbits, zero for parabolic, positive for
         hyperbolic. Heliocentric μ by default; override for orbits
@@ -131,7 +131,7 @@ class CartesianCoordinates(qv.Table):
 
     def specific_angular_momentum(self) -> FloatArray:
         """``(N, 3)`` specific orbital angular momentum L = r × v
-        [AU²/day]. Frame-independent magnitude: ``np.linalg.norm(L, axis=1)``.
+        [au²/day]. Frame-independent magnitude: ``np.linalg.norm(L, axis=1)``.
         """
         cross: FloatArray = np.cross(self.r, self.v)
         return cross
@@ -151,7 +151,7 @@ class KeplerianCoordinates(qv.Table):
     and hand this straight back to empyrean as a time input. The scale
     travels with it, so there is nothing to restate.
     """
-    a = qv.Float64Column()  # semi-major axis (AU)
+    a = qv.Float64Column()  # semi-major axis (au)
     e = qv.Float64Column()  # eccentricity
     i = qv.Float64Column()  # inclination (deg)
     raan = qv.Float64Column()  # longitude of ascending node (deg)
@@ -163,7 +163,7 @@ class KeplerianCoordinates(qv.Table):
 
     @property
     def perihelion_au(self) -> FloatArray:
-        """``(N,)`` perihelion distance q = a(1 − e) [AU]. Negative
+        """``(N,)`` perihelion distance q = a(1 − e) [au]. Negative
         when ``a < 0`` (hyperbolic), so ``q = a(1 − e)`` stays positive."""
         a = self.a.to_numpy(zero_copy_only=False)
         e = self.e.to_numpy(zero_copy_only=False)
@@ -172,7 +172,7 @@ class KeplerianCoordinates(qv.Table):
 
     @property
     def aphelion_au(self) -> FloatArray:
-        """``(N,)`` aphelion distance Q = a(1 + e) [AU]. Returns NaN
+        """``(N,)`` aphelion distance Q = a(1 + e) [au]. Returns NaN
         for hyperbolic / parabolic orbits (e ≥ 1) where aphelion is
         not defined.
         """
@@ -206,7 +206,7 @@ class CometaryCoordinates(qv.Table):
     and hand this straight back to empyrean as a time input. The scale
     travels with it, so there is nothing to restate.
     """
-    q = qv.Float64Column()  # perihelion distance (AU)
+    q = qv.Float64Column()  # perihelion distance (au)
     e = qv.Float64Column()  # eccentricity
     i = qv.Float64Column()  # inclination (deg)
     raan = qv.Float64Column()  # longitude of ascending node (deg)
@@ -248,7 +248,7 @@ class CometaryCoordinates(qv.Table):
 
     @property
     def is_hyperbolic(self) -> np.ndarray[Any, np.dtype[np.bool_]]:
-        """``(N,)`` bool — true when e ≥ 1 (unbound orbit). Useful
+        """``(N,)`` bool, true when e ≥ 1 (unbound orbit). Useful
         for masking before calling :meth:`aphelion_au` / :meth:`period_days`.
         """
         mask: np.ndarray[Any, np.dtype[np.bool_]] = self.e.to_numpy(zero_copy_only=False) >= 1.0
@@ -256,7 +256,7 @@ class CometaryCoordinates(qv.Table):
 
     @property
     def aphelion_au(self) -> FloatArray:
-        """``(N,)`` aphelion distance Q = q(1 + e)/(1 − e) [AU].
+        """``(N,)`` aphelion distance Q = q(1 + e)/(1 − e) [au].
         Returns NaN for hyperbolic / parabolic orbits (e ≥ 1).
         """
         q = self.q.to_numpy(zero_copy_only=False)
@@ -292,10 +292,10 @@ class SphericalCoordinates(qv.Table):
     and hand this straight back to empyrean as a time input. The scale
     travels with it, so there is nothing to restate.
     """
-    rho = qv.Float64Column()  # radial distance (AU)
+    rho = qv.Float64Column()  # radial distance (au)
     lon = qv.Float64Column()  # longitude / RA (deg)
     lat = qv.Float64Column()  # latitude / Dec (deg)
-    vrho = qv.Float64Column()  # radial velocity (AU/day)
+    vrho = qv.Float64Column()  # radial velocity (au/day)
     vlon = qv.Float64Column()  # angular velocity in lon (deg/day)
     vlat = qv.Float64Column()  # angular velocity in lat (deg/day)
     covariance = SphericalCovariance.as_column(nullable=True)

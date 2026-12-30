@@ -2,7 +2,7 @@
 POPULATED WITH FINITE VALUES, never silently all-NaN.
 
 This guards a whole class of bug where the machinery runs (partials, STM,
-propagation all compute) but a final covariance/field ships as NaN — the
+propagation all compute) but a final covariance/field ships as NaN; the
 caller then silently gets garbage error bars. It is the generalization of
 "no hidden fallbacks": an output that claims to be a covariance must be a
 covariance, not a NaN placeholder.
@@ -10,7 +10,7 @@ covariance, not a NaN placeholder.
 v0.9.0-rc.0 shipped an all-NaN sky covariance from
 ``generate_ephemeris(..., uncertainty_method=...)`` even though the input
 covariance and the observation jacobian were both finite. No test asserted
-the output covariance was finite — so it slipped through. This module
+the output covariance was finite, so it slipped through. This module
 closes that gap.
 """
 
@@ -55,7 +55,7 @@ def _state_joint(cov6: np.ndarray) -> PackedJoint:
 
 
 # A self-contained, network-free heliocentric orbit with a finite state
-# covariance — enough to exercise the covariance-propagation path without
+# covariance, enough to exercise the covariance-propagation path without
 # querying SBDB/MPC.
 _EPOCH_MJD_TDB = 61000.0
 
@@ -90,7 +90,7 @@ def orbit() -> CartesianOrbits:
 
 def test_ephemeris_uncertainty_covariance_is_finite(orbit: CartesianOrbits) -> None:
     """A covariance-bearing orbit must yield a FINITE sky covariance on
-    every ephemeris row — never all-NaN. This is the exact regression
+    every ephemeris row, never all-NaN. This is the exact regression
     v0.9.0-rc.0 shipped."""
     t0 = float(orbit.coordinates.epochs.mjd_tdb()[0])
     observers = empyrean.get_observer_states(
@@ -113,7 +113,7 @@ def test_ephemeris_uncertainty_covariance_is_finite(orbit: CartesianOrbits) -> N
 def test_propagate_covariance_is_finite(orbit: CartesianOrbits) -> None:
     """Sibling contract (currently GREEN): the propagated state covariance
     stays finite. Kept alongside the ephemeris check so the two analytic
-    covariance surfaces are guarded together — if a future change breaks
+    covariance surfaces are guarded together; if a future change breaks
     the shared machinery, both fail, localizing the regression."""
     t0 = float(orbit.coordinates.epochs.mjd_tdb()[0])
     result = empyrean.propagate(
@@ -129,7 +129,7 @@ def test_propagate_covariance_is_finite(orbit: CartesianOrbits) -> None:
 def _barycentric_orbit() -> CartesianOrbits:
     """The same covariance-bearing orbit, in the barycentric basis the
     planner evaluates in. The origin shift is a pure translation, so the
-    covariance — and every metric derived from it — is unchanged.
+    covariance, and every metric derived from it, is unchanged.
 
     The covariance rides the orbit's packed joint and is transported by
     :func:`transform_orbits` (the covariance-bearing transform); the
@@ -153,7 +153,7 @@ def _barycentric_orbit() -> CartesianOrbits:
         coordinates=coords,
         covariance=PackedJoints.from_joints([_state_joint(cov6)]),
     )
-    return transform_orbits(helio, CartesianOrbits, origin=Origin.SSB)
+    return transform_orbits(helio, CartesianOrbits, origin=Origin.SSB).orbits
 
 
 def test_plan_prior_and_posterior_metrics_are_finite() -> None:
@@ -163,7 +163,7 @@ def test_plan_prior_and_posterior_metrics_are_finite() -> None:
     (propagation, sensitivity chains, the information fold), but a
     summary metric ships as NaN and the caller silently reads a garbage
     σ. σ and the ellipsoid axes must also be non-negative, and folding
-    observations can only add information — so the posterior can never be
+    observations can only add information, so the posterior can never be
     looser than the prior.
     """
     plan = empyrean.evaluate_plan(
@@ -238,7 +238,7 @@ def test_plan_prior_and_posterior_metrics_are_finite() -> None:
 
 def test_plan_candidate_metrics_are_finite() -> None:
     """Every per-candidate metric the plan reports on every row must be a
-    real number — a NaN there would silently rank a candidate."""
+    real number; a NaN there would silently rank a candidate."""
     plan = empyrean.evaluate_plan(
         _barycentric_orbit(),
         [

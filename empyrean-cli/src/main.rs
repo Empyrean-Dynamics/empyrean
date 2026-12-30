@@ -55,7 +55,21 @@ enum Command {
     /// Determine orbits from ADES observations.
     Determine(commands::determine::DetermineArgs),
 
-    /// Browse output tables — page through a file, or list a directory.
+    /// Refine the orbits of a fit or orbit file with new observations.
+    ///
+    /// Takes the fit or orbit file, then the ADES file of new observations,
+    /// then every fit option `determine` takes, and writes the files
+    /// `determine` writes. This command always runs in this process.
+    Refine(commands::refine::RefineArgs),
+
+    /// Impact probabilities of the close approaches of an orbit file.
+    Impacts(commands::impacts::ImpactsArgs),
+
+    /// B-planes of the close approaches of an orbit file.
+    #[command(name = "b-planes")]
+    BPlanes(commands::impacts::BPlanesArgs),
+
+    /// Browse output tables: page through a file, or list a directory.
     ///
     /// Reads the Parquet / CSV / JSON the pipeline commands write,
     /// streaming a page at a time so a multi-million-row residuals table
@@ -120,7 +134,7 @@ impl ForceModel {
 /// Time scale for an MJD time argument. Required wherever an MJD time is
 /// given, so an old invocation that omits it fails loudly rather than being
 /// silently read as TDB (an MJD carries no scale on its own).
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TimeScaleArg {
     Utc,
     Tdb,
@@ -147,16 +161,25 @@ impl TimeScaleArg {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum UncertaintyMethodArg {
     FirstOrder,
     #[value(alias = "second")]
     SecondOrder,
     SigmaPoint,
     MonteCarlo,
-    /// Adaptive — may use Jet1, Second, or AGM, adapting the
-    /// uncertainty method automatically through close approaches. Cost amortizes on
-    /// heterogeneous batches.
+    /// Adaptive Gaussian mixture: the input Gaussian is split where the
+    /// dynamics are nonlinear and the pieces are recombined. Its product is
+    /// the mixture-corrected impact probability. `determine` refuses it by
+    /// name, as it refuses every method but first-order.
+    GaussianMixture,
+    /// Adaptive, with no settings: first order where the linear covariance
+    /// holds, second order or the Gaussian mixture inside a close-approach
+    /// window, and Monte Carlo (1,000 members, at least doubling to at most
+    /// 16,000) for a row whose expansion cannot be trusted. Such a row can
+    /// take hundreds or thousands of times longer than first order; any
+    /// other method keeps the cost fixed. `propagate` prints the decision
+    /// and writes `auto.json`.
     Auto,
 }
 
@@ -166,7 +189,10 @@ impl UncertaintyMethodArg {
             Self::FirstOrder => empyrean::UncertaintyMethod::FirstOrder,
             Self::SecondOrder => empyrean::UncertaintyMethod::SecondOrder,
             Self::SigmaPoint => empyrean::UncertaintyMethod::sigma_point(),
-            Self::MonteCarlo => empyrean::UncertaintyMethod::monte_carlo(1000),
+            Self::MonteCarlo => {
+                empyrean::UncertaintyMethod::monte_carlo(commands::engine_args::DEFAULT_SAMPLES)
+            }
+            Self::GaussianMixture => empyrean::UncertaintyMethod::gaussian_mixture(),
             Self::Auto => empyrean::UncertaintyMethod::auto(),
         }
     }
@@ -177,6 +203,7 @@ impl UncertaintyMethodArg {
             Self::SecondOrder => "second-order",
             Self::SigmaPoint => "sigma-point",
             Self::MonteCarlo => "monte-carlo",
+            Self::GaussianMixture => "gaussian-mixture",
             Self::Auto => "auto",
         }
     }
@@ -194,6 +221,9 @@ fn main() -> Result<()> {
         Command::Propagate(args) => commands::propagate::run(&data, args),
         Command::Ephemeris(args) => commands::ephemeris::run(&data, args),
         Command::Determine(args) => commands::determine::run(&data, args),
+        Command::Refine(args) => commands::refine::run(&data, args),
+        Command::Impacts(args) => commands::impacts::run_impacts(&data, args),
+        Command::BPlanes(args) => commands::impacts::run_b_planes(&data, args),
         // `show` reads files the pipeline already wrote. It needs no
         // kernels and never loads the engine, so it takes no DataOptions.
         Command::Show(args) => commands::show::run(args),
@@ -298,6 +328,8 @@ mod cli_tests {
         let parsed = Cli::try_parse_from([
             "empyrean",
             "ephemeris",
+            "--observers",
+            "500",
             "--epoch",
             "60000.0",
             "--scale",

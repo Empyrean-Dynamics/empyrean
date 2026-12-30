@@ -1,8 +1,6 @@
 use std::ffi::CStr;
 use std::panic::AssertUnwindSafe;
 
-use empyrean_core::time::Epoch;
-
 use crate::{EmpyreanContext, set_last_error};
 
 // ── C-compatible types ──────────────────────────────────────
@@ -21,11 +19,11 @@ pub struct EmpyreanObserver {
     pub obs_code: [u8; 4],
     /// Epoch as MJD TDB.
     pub epoch_mjd_tdb: f64,
-    /// Position in the `(frame, origin)` basis below (AU).
+    /// Position in the `(frame, origin)` basis below (au).
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    /// Velocity in the `(frame, origin)` basis below (AU/day).
+    /// Velocity in the `(frame, origin)` basis below (au/day).
     pub vx: f64,
     pub vy: f64,
     pub vz: f64,
@@ -54,7 +52,34 @@ pub struct EmpyreanObserver {
     /// barycenter, 399 = Earth, …), same encoding as
     /// `EmpyreanPropagatedState::origin`.
     pub origin: i32,
+    /// The scale the observation time was stated in, when the observer was
+    /// built from a stamp: `EMPYREAN_OBSERVER_STAMP_NONE` (0, built from a
+    /// TDB epoch: no stamp), `EMPYREAN_OBSERVER_STAMP_UTC` (1) or
+    /// `EMPYREAN_OBSERVER_STAMP_UT` (2). Zero is "no stamp", so a zeroed
+    /// record is a TDB-built observer.
+    ///
+    /// Appended at the tail like `frame` and `origin`, so no earlier offset
+    /// moved.
+    pub stamp_scale: i32,
+    /// The stamp as stated, an MJD in `stamp_scale` (UTC or UT); 0.0 when
+    /// `stamp_scale` is `EMPYREAN_OBSERVER_STAMP_NONE`. `epoch_mjd_tdb` is
+    /// the TDB instant the stamp's conversion defines.
+    pub stamp_mjd: f64,
 }
+
+/// The observer-stamp coding: NONE (a TDB epoch) = 0, UTC = 1, UT = 2.
+///
+/// **Not the `EmpyreanTimeScale` coding**, which is UTC = 0, TDB = 1,
+/// UT = 2. The two integer codings describe the same scales with different
+/// values, and passing an `EmpyreanTimeScale` code as a stamp scale converts
+/// the epoch with the wrong scale and raises no error.
+///
+/// No stamp: the observer was built from a TDB epoch.
+pub const EMPYREAN_OBSERVER_STAMP_NONE: i32 = 0;
+/// The observation time was stated in UTC (at or after 1960-01-01).
+pub const EMPYREAN_OBSERVER_STAMP_UTC: i32 = 1;
+/// The observation time was stated in UT (before 1960-01-01).
+pub const EMPYREAN_OBSERVER_STAMP_UT: i32 = 2;
 
 /// Result containing an array of observer states.
 #[repr(C)]
@@ -75,7 +100,7 @@ pub struct EmpyreanObserverResult {
 /// # Choosing a basis
 ///
 /// `frame = 0` (ICRF) with `origin = 0` (solar-system barycenter) is the
-/// **construction basis** — the one every consumer of an observer state
+/// **construction basis**, the one every consumer of an observer state
 /// requires, and the one to pass when the observers are headed for
 /// `empyrean_generate_ephemeris`,
 /// `empyrean_builtsystem_generate_ephemeris`, or orbit determination.
@@ -94,21 +119,21 @@ pub struct EmpyreanObserverResult {
 /// `0` on success; `result_out` is populated and the caller must free it
 /// with `empyrean_observer_result_free()`.
 ///
-/// Every rejection aborts the whole call — there is no partial output and
+/// Every rejection aborts the whole call; there is no partial output and
 /// no silently untransformed entry. The failure codes are split by
 /// **remedy**, not flattened, because a channel that collapses them tells
 /// an operator to fix their input when the fix is on disk:
 ///
-/// - `-1` — retry with different arguments: an observatory code is not in
+/// - `-1`: retry with different arguments: an observatory code is not in
 ///   the registry; `frame` is one an observer cannot be rotated into
 ///   (anything outside ICRF ↔ EclipticJ2000); `origin` names an MPC site
 ///   rather than an SPK body; a null pointer or non-UTF-8 code.
-/// - `-2` — load or fetch data, the arguments are fine: the code names a
+/// - `-2`: load or fetch data, the arguments are fine: the code names a
 ///   space telescope whose SPK is not loaded; `origin` has no SPK
 ///   coverage at a requested epoch; an epoch falls outside the loaded
 ///   BPC's window, or this context carries no BPC / no observatory
 ///   registry at all.
-/// - `-5` — allocation failure. `-99` — a panic was caught at the boundary.
+/// - `-5`: allocation failure. `-99`: a panic was caught at the boundary.
 ///
 /// Call `empyrean_last_error()` for the message in every failing case.
 #[unsafe(no_mangle)]
@@ -122,6 +147,104 @@ pub unsafe extern "C" fn empyrean_get_observers(
     origin: i32,
     result_out: *mut EmpyreanObserverResult,
 ) -> i32 {
+    unsafe {
+        get_observers_common(
+            ctx,
+            obs_codes,
+            num_codes,
+            epochs_mjd_tdb,
+            std::ptr::null(),
+            num_epochs,
+            frame,
+            origin,
+            result_out,
+            "empyrean_get_observers",
+        )
+    }
+}
+
+/// Compute observer states at epochs stated in a named time scale, in a
+/// caller-chosen `(frame, origin)` basis.
+///
+/// As `empyrean_get_observers`, except that each epoch carries its scale:
+/// `epoch_scales[j]` is an observer-stamp code, NOT an `EmpyreanTimeScale`
+/// value (that coding is UTC = 0, TDB = 1, UT = 2; a TDB epoch passed as `1`
+/// would be read here as UTC, with no error). It is one of
+/// `EMPYREAN_OBSERVER_STAMP_NONE` (0, the
+/// epoch is an MJD TDB, no stamp is kept), `EMPYREAN_OBSERVER_STAMP_UTC`
+/// (1, an MJD UTC at or after 1960-01-01) or `EMPYREAN_OBSERVER_STAMP_UT`
+/// (2, an MJD UT before 1960-01-01). A null `epoch_scales` means every
+/// epoch is TDB, which makes this call the same as `empyrean_get_observers`.
+///
+/// A stamp is converted to TDB once by the engine; the row keeps the stamp
+/// as stated (`stamp_scale`, `stamp_mjd`) beside the TDB instant
+/// (`epoch_mjd_tdb`), and the Earth's rotation reads a UT stamp as UT1. A
+/// scale code outside 0..=2, a non-finite stamp, a UTC stamp before 1960 and
+/// a UT stamp at or after it are refused by name (`-1`); every other code is
+/// as `empyrean_get_observers`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn empyrean_get_observers_at(
+    ctx: *const EmpyreanContext,
+    obs_codes: *const *const std::ffi::c_char,
+    num_codes: usize,
+    epochs_mjd: *const f64,
+    epoch_scales: *const i32,
+    num_epochs: usize,
+    frame: i32,
+    origin: i32,
+    result_out: *mut EmpyreanObserverResult,
+) -> i32 {
+    unsafe {
+        get_observers_common(
+            ctx,
+            obs_codes,
+            num_codes,
+            epochs_mjd,
+            epoch_scales,
+            num_epochs,
+            frame,
+            origin,
+            result_out,
+            "empyrean_get_observers_at",
+        )
+    }
+}
+
+/// One epoch of the request as the engine takes it: a TDB instant, or a UTC
+/// or UT stamp as stated.
+pub(crate) fn observer_epoch_from_c(
+    mjd: f64,
+    scale: i32,
+) -> Result<empyrean_core::observers::ObserverEpoch, String> {
+    use empyrean_core::time::{Epoch, UT, UTC};
+    match scale {
+        EMPYREAN_OBSERVER_STAMP_NONE => Ok(Epoch::from_mjd(mjd).into()),
+        EMPYREAN_OBSERVER_STAMP_UTC => Epoch::<UTC>::try_from_mjd(mjd)
+            .map(Into::into)
+            .map_err(|e| format!("UTC stamp {mjd}: {e}")),
+        EMPYREAN_OBSERVER_STAMP_UT => Epoch::<UT>::try_from_mjd(mjd)
+            .map(Into::into)
+            .map_err(|e| format!("UT stamp {mjd}: {e}")),
+        other => Err(format!(
+            "unknown observer epoch scale {other}: expected 0 (TDB), 1 (UTC) or 2 (UT)"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn get_observers_common(
+    ctx: *const EmpyreanContext,
+    obs_codes: *const *const std::ffi::c_char,
+    num_codes: usize,
+    epochs_mjd: *const f64,
+    epoch_scales: *const i32,
+    num_epochs: usize,
+    frame: i32,
+    origin: i32,
+    result_out: *mut EmpyreanObserverResult,
+    entry: &str,
+) -> i32 {
+    let epochs_mjd_tdb = epochs_mjd;
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         // Null-pointer checks
         if ctx.is_null() {
@@ -162,7 +285,22 @@ pub unsafe extern "C" fn empyrean_get_observers(
             }
         }
 
-        let epochs: Vec<Epoch> = epochs_raw.iter().map(|&t| Epoch::from_mjd_tdb(t)).collect();
+        let mut epochs: Vec<empyrean_core::observers::ObserverEpoch> =
+            Vec::with_capacity(num_epochs);
+        for (j, &t) in epochs_raw.iter().enumerate() {
+            let scale = if epoch_scales.is_null() {
+                EMPYREAN_OBSERVER_STAMP_NONE
+            } else {
+                unsafe { *epoch_scales.add(j) }
+            };
+            match observer_epoch_from_c(t, scale) {
+                Ok(e) => epochs.push(e),
+                Err(msg) => {
+                    set_last_error(&format!("epoch {j}: {msg}"));
+                    return -1;
+                }
+            }
+        }
 
         let frame_enum = match empyrean_core::convert::int_to_frame(frame) {
             Ok(f) => f,
@@ -184,7 +322,7 @@ pub unsafe extern "C" fn empyrean_get_observers(
             // The engine splits its rejections across two axes by remedy
             // (bad argument vs absent data) and carries the split in the
             // error's own category code. Forward that code instead of
-            // flattening every failure onto -1 — the two have different
+            // flattening every failure onto -1; the two have different
             // fixes, and a caller told "invalid argument" for an
             // unfetched spacecraft kernel goes looking in the wrong place.
             Err(e) => {
@@ -215,11 +353,20 @@ pub unsafe extern "C" fn empyrean_get_observers(
             let obs_code = obs.code.to_padded_bytes();
 
             let observing_night = obs.observing_night.map(|n| n as i32).unwrap_or(-1);
+            let (stamp_scale, stamp_mjd) = match obs.observation_epoch() {
+                None => (EMPYREAN_OBSERVER_STAMP_NONE, 0.0),
+                Some(empyrean_core::time::ObservationEpoch::UTC(e)) => {
+                    (EMPYREAN_OBSERVER_STAMP_UTC, e.mjd_utc())
+                }
+                Some(empyrean_core::time::ObservationEpoch::UT(e)) => {
+                    (EMPYREAN_OBSERVER_STAMP_UT, e.mjd_ut())
+                }
+            };
 
             // Read the components straight off the state, NOT through
             // `Observer::position` / `Observer::velocity`. Those two
             // accessors are documented to *panic* on anything that is not
-            // ICRF / SSB — they exist for the ephemeris pipeline, which
+            // ICRF / SSB; they exist for the ephemeris pipeline, which
             // requires the construction basis. This entry point is
             // basis-taking by definition, so any non-default request
             // would abort inside the accessor and surface as a -99 panic.
@@ -242,6 +389,8 @@ pub unsafe extern "C" fn empyrean_get_observers(
                 vz: obs.state.vz,
                 observing_night,
                 frame: empyrean_core::convert::frame_to_int(obs.state.frame),
+                stamp_scale,
+                stamp_mjd,
                 origin: match obs.state.origin.try_naif_id() {
                     Some(id) => id,
                     None => {
@@ -279,7 +428,7 @@ pub unsafe extern "C" fn empyrean_get_observers(
     match result {
         Ok(code) => code,
         Err(_) => {
-            set_last_error("panic in empyrean_get_observers");
+            set_last_error(&format!("panic in {entry}"));
             -99
         }
     }
@@ -393,8 +542,7 @@ mod observer_basis_tests {
     #[test]
     fn a_non_default_basis_returns_states_not_a_panic() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping a_non_default_basis_returns_states_not_a_panic: no data dir");
-            return;
+            panic!("cannot run a_non_default_basis_returns_states_not_a_panic: no data dir");
         };
         // EclipticJ2000 (frame 1) about the Sun (NAIF 10): both axes move.
         let (code, rows) = call(&ctx, &["500"], &[60000.0], 1, 10);
@@ -409,12 +557,11 @@ mod observer_basis_tests {
     }
 
     /// The construction basis is returned untouched, and any other basis
-    /// genuinely moves the state — the request is honoured, not ignored.
+    /// genuinely moves the state; the request is honoured, not ignored.
     #[test]
     fn the_requested_basis_is_honoured_and_tagged() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping the_requested_basis_is_honoured_and_tagged: no data dir");
-            return;
+            panic!("cannot run the_requested_basis_is_honoured_and_tagged: no data dir");
         };
         let icrf_ssb = rows(&ctx, &["500", "W84"], &[60000.0, 60001.0], 0, 0);
         let ecl_sun = rows(&ctx, &["500", "W84"], &[60000.0, 60001.0], 1, 10);
@@ -442,5 +589,192 @@ mod observer_basis_tests {
                  barycentric-ICRF numbers means the basis was ignored"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod observer_stamp_tests {
+    use super::*;
+    use empyrean_core::observers::{ObserverEpoch, from_code};
+    use empyrean_core::time::{Epoch, ObservationEpoch, UT, UTC};
+    use std::ffi::CString;
+
+    const CODES: [&str; 2] = ["500", "W84"];
+
+    fn call_at(
+        ctx: &EmpyreanContext,
+        epochs: &[f64],
+        scales: Option<&[i32]>,
+        frame: i32,
+        origin: i32,
+    ) -> (i32, Vec<EmpyreanObserver>, String) {
+        let cstrings: Vec<CString> = CODES.iter().map(|c| CString::new(*c).unwrap()).collect();
+        let ptrs: Vec<*const std::ffi::c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        let mut result = EmpyreanObserverResult {
+            observers: std::ptr::null_mut(),
+            num_observers: 0,
+        };
+        let code = unsafe {
+            empyrean_get_observers_at(
+                ctx,
+                ptrs.as_ptr(),
+                ptrs.len(),
+                epochs.as_ptr(),
+                scales.map_or(std::ptr::null(), |s| s.as_ptr()),
+                epochs.len(),
+                frame,
+                origin,
+                &mut result,
+            )
+        };
+        let rows = if code == 0 && !result.observers.is_null() {
+            unsafe { std::slice::from_raw_parts(result.observers, result.num_observers) }
+                .iter()
+                .map(|o| EmpyreanObserver {
+                    obs_code: o.obs_code,
+                    epoch_mjd_tdb: o.epoch_mjd_tdb,
+                    x: o.x,
+                    y: o.y,
+                    z: o.z,
+                    vx: o.vx,
+                    vy: o.vy,
+                    vz: o.vz,
+                    observing_night: o.observing_night,
+                    frame: o.frame,
+                    origin: o.origin,
+                    stamp_scale: o.stamp_scale,
+                    stamp_mjd: o.stamp_mjd,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let message = unsafe { std::ffi::CStr::from_ptr(crate::empyrean_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { empyrean_observer_result_free(&mut result) };
+        (code, rows, message)
+    }
+
+    /// A UTC and a UT stamp reach the engine as stated: each row equals the
+    /// core observer built from the same stamp bit for bit, keeps the stamp,
+    /// and a TDB epoch in the same call keeps none.
+    #[test]
+    fn a_stamped_epoch_is_the_observer_core_builds_from_the_stamp() {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let epochs = [60000.5, 35000.25, 60001.0];
+        let scales = [
+            EMPYREAN_OBSERVER_STAMP_UTC,
+            EMPYREAN_OBSERVER_STAMP_UT,
+            EMPYREAN_OBSERVER_STAMP_NONE,
+        ];
+        let (code, rows, msg) = call_at(&ctx, &epochs, Some(&scales), 0, 0);
+        assert_eq!(code, 0, "{msg}");
+        assert_eq!(rows.len(), CODES.len() * epochs.len());
+        let inputs: [ObserverEpoch; 3] = [
+            Epoch::<UTC>::try_from_mjd(60000.5).unwrap().into(),
+            Epoch::<UT>::try_from_mjd(35000.25).unwrap().into(),
+            Epoch::from_mjd(60001.0).into(),
+        ];
+        for (i, code_str) in CODES.iter().enumerate() {
+            for (j, input) in inputs.iter().enumerate() {
+                let row = &rows[i * inputs.len() + j];
+                let want = from_code(code_str, *input, &ctx).expect("core observer");
+                assert_eq!(
+                    row.epoch_mjd_tdb.to_bits(),
+                    want.epoch().mjd_tdb().to_bits()
+                );
+                assert_eq!(row.x.to_bits(), want.state.x.to_bits(), "{code_str} {j}");
+                assert_eq!(row.vz.to_bits(), want.state.vz.to_bits(), "{code_str} {j}");
+                assert_eq!(
+                    row.observing_night,
+                    want.observing_night.map_or(-1, |n| n as i32)
+                );
+                let (scale, mjd) = match want.observation_epoch() {
+                    None => (EMPYREAN_OBSERVER_STAMP_NONE, 0.0),
+                    Some(ObservationEpoch::UTC(e)) => (EMPYREAN_OBSERVER_STAMP_UTC, e.mjd_utc()),
+                    Some(ObservationEpoch::UT(e)) => (EMPYREAN_OBSERVER_STAMP_UT, e.mjd_ut()),
+                };
+                assert_eq!(
+                    (row.stamp_scale, row.stamp_mjd.to_bits()),
+                    (scale, mjd.to_bits())
+                );
+            }
+        }
+        // The digest the other channels pin: every field of every row, as bits.
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |v: u64| {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        for r in &rows {
+            for v in [
+                r.epoch_mjd_tdb,
+                r.x,
+                r.y,
+                r.z,
+                r.vx,
+                r.vy,
+                r.vz,
+                r.stamp_mjd,
+            ] {
+                eat(v.to_bits());
+            }
+            eat(r.observing_night as i64 as u64);
+            eat(r.stamp_scale as i64 as u64);
+        }
+        if std::env::var("EMPYREAN_PRINT_DIGESTS").is_ok() {
+            println!("OBSERVER_STAMP_DIGEST {h:#018x}");
+        }
+        // A null scales array is a TDB request: the same rows `empyrean_get_observers` returns.
+        let (code, tdb_rows, _) = call_at(&ctx, &[60001.0], None, 0, 0);
+        assert_eq!(code, 0);
+        assert!(
+            tdb_rows
+                .iter()
+                .all(|r| r.stamp_scale == EMPYREAN_OBSERVER_STAMP_NONE)
+        );
+        assert_eq!(tdb_rows[0].x.to_bits(), rows[2].x.to_bits());
+    }
+
+    /// Every refusal is named, and the state of the call is `-1`.
+    #[test]
+    fn an_unfit_stamp_is_refused_by_name() {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        for (mjd, scale, needle) in [
+            (35000.0, EMPYREAN_OBSERVER_STAMP_UTC, "UTC stamp"),
+            (60000.0, EMPYREAN_OBSERVER_STAMP_UT, "UT stamp"),
+            (f64::NAN, EMPYREAN_OBSERVER_STAMP_UTC, "UTC stamp"),
+            (60000.0, 7, "unknown observer epoch scale 7"),
+        ] {
+            let (code, rows, msg) = call_at(&ctx, &[mjd], Some(&[scale]), 0, 0);
+            assert_eq!(code, -1, "{mjd} {scale}");
+            assert!(rows.is_empty());
+            assert!(msg.contains(needle), "{msg:?} should contain {needle:?}");
+        }
+    }
+
+    /// A stamp that is not the stamp of the row's TDB instant is refused when
+    /// the row is handed back to the ephemeris path; the stamp that is its own
+    /// is kept on the observer built from it.
+    #[test]
+    fn a_row_with_a_stamp_that_disagrees_with_its_epoch_is_refused() {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let (code, mut rows, msg) =
+            call_at(&ctx, &[60000.5], Some(&[EMPYREAN_OBSERVER_STAMP_UTC]), 0, 0);
+        assert_eq!(code, 0, "{msg}");
+        let built = crate::ephemeris::build_observers_from_c(&rows).expect("the stamp is its own");
+        assert!(matches!(
+            built[0].observation_epoch(),
+            Some(ObservationEpoch::UTC(e)) if e.mjd_utc() == 60000.5
+        ));
+        rows[0].stamp_mjd += 1.0;
+        let err = crate::ephemeris::build_observers_from_c(&rows).unwrap_err();
+        assert!(err.contains("converts to TDB mjd"), "{err}");
     }
 }

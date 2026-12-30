@@ -51,7 +51,7 @@ def read_orbits_csv(path: str) -> OrbitsTable:
 
 def write_orbits_parquet(path: str, orbits: OrbitsTable) -> None:
     """Write an orbits quivr table to parquet (the full packed joint is
-    preserved)."""
+    preserved, whatever its kind)."""
     from empyrean._empyrean_rs import _write_orbits_parquet
 
     _write_orbits_parquet(path, orbits_to_orbit_batch_dict(orbits))
@@ -67,9 +67,12 @@ def write_orbits_json(path: str, orbits: OrbitsTable) -> None:
 
 
 def write_orbits_csv(path: str, orbits: OrbitsTable) -> None:
-    """Write an orbits quivr table to CSV. Only the state 6x6 is written (the
-    joint's leading block); a joint carrying solved-parameter axes is
-    refused by name -- write parquet for the full joint."""
+    """Write an orbits quivr table to CSV. A linear joint is written as its
+    state 6x6 (the leading block); a linear joint carrying solved-parameter
+    axes is refused by name -- write parquet for the full joint. A joint of
+    any other kind (second-order, sigma-point, Monte Carlo, mixture) is
+    written whole, with its kind, width and axes, and read back with the same
+    bits."""
     from empyrean._empyrean_rs import _write_orbits_csv
 
     _write_orbits_csv(path, orbits_to_orbit_batch_dict(orbits))

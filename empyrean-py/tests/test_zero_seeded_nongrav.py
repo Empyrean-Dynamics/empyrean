@@ -5,11 +5,13 @@ exactly 0.0 (A1 = A3 = 0 too) used to come back ``converged`` with ``A2 = NaN``,
 a posterior sigma equal to the prior, and no warning. The distribution's orbit
 converter inferred "no non-grav model" from the all-zero coefficient vector, so
 the engine received a gravity-only orbit while the supplied packed joint still
-declared the Marsden prior block — a declared-but-unforced axis the observations
+declared the Marsden prior block, a declared-but-unforced axis the observations
 could not constrain.
 
 A declared Marsden model with zero coefficients is a model with zero
-coefficients, never absent. These end-to-end refines (through the public Python
+coefficients, never absent: the orbit states it (``model="inverse_square"`` at zero), and
+an orbit that declares the axis and states no model is refused by name
+(``test_declared_axes_need_a_model.py``). These end-to-end refines (through the public Python
 API, on the 101955 Bennu arc) assert the fit now delivers a finite A2 with a
 posterior sigma below the prior, and that the zero seed agrees with a nonzero
 seed within tolerance (they minimize to the same point).
@@ -74,7 +76,7 @@ def _refine_with_seed(anchor_orbit, state6, obs, seed: float):
     )
     a2 = float(result.orbit.non_grav.a2.to_numpy(zero_copy_only=False)[0])
     sc = result.solved_covariance
-    row = int(sc.marsden_slot) + 1  # marsden_slot is A1; +1 -> A2
+    row = int(sc.marsden_slots[0]) + 1  # marsden_slots[0] is A1; +1 -> A2
     sigma_a2 = float(sc.matrix[row, row]) ** 0.5
     return result, a2, sigma_a2
 
@@ -102,7 +104,7 @@ def test_zero_seeded_marsden_axis_is_estimated_not_dropped() -> None:
     assert np.isfinite(a2_zero), f"A2 from a zero seed must be finite, got {a2_zero}"
     assert sigma_zero < _SIGMA_A2, (
         f"posterior sigma(A2) {sigma_zero:.3e} must be below the prior {_SIGMA_A2:.1e} "
-        "— equality means the observations carried no information on the axis"
+        "(equality means the observations carried no information on the axis)"
     )
 
     # The zero seed and a nonzero seed minimize to the same point.

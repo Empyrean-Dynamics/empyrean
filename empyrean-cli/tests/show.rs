@@ -1,7 +1,7 @@
 //! End-to-end tests for `empyrean show`.
 //!
 //! Fixtures are written by the **same writers the pipeline commands
-//! use** — `crate::io::output` is a thin wrapper over these `empyrean::`
+//! use**; `crate::io::output` is a thin wrapper over these `empyrean::`
 //! functions, so the bytes here are the bytes `propagate` / `determine`
 //! produce, schemas and all. That matters: the orbits Parquet schema is
 //! ~70 columns wide (the covariance rides the atomic `cov_tri` list plus
@@ -59,17 +59,16 @@ fn engine_available() -> bool {
 macro_rules! require_engine {
     () => {
         if !engine_available() {
-            eprintln!(
-                "SKIP: libempyrean is not loadable, so the CLI's own writers cannot \
+            panic!(
+                "cannot run: libempyrean is not loadable, so the CLI's own writers cannot \
                  produce a fixture. Set EMPYREAN_LIB to a matching build to run this test."
             );
-            return;
         }
     };
 }
 
 // ---------------------------------------------------------------------
-// Fixture builders — the CLI's own writers
+// Fixture builders: the CLI's own writers
 // ---------------------------------------------------------------------
 
 fn orbit_batch(n: usize) -> OrbitBatch {
@@ -104,7 +103,7 @@ fn orbit_batch(n: usize) -> OrbitBatch {
     OrbitBatch::new(orbits, orbit_ids, object_ids).expect("batch")
 }
 
-/// A residual with every optional quantity absent — the shape a fit
+/// A residual with every optional quantity absent, the shape a fit
 /// produces before any influence or sky-motion pass has run. NaN
 /// throughout, which is what those columns genuinely hold.
 fn base_residual() -> ObservationResidual {
@@ -147,6 +146,15 @@ fn base_residual() -> ObservationResidual {
         sigma_eff_dec_arcsec: f64::NAN,
         sigma_source: empyrean::SigmaSource::NotWeighted,
         sigma_scale_applied: 1.0,
+        radar_minimal_detectable_bias: None,
+        radar_set_statistic: None,
+        not_debiased: None,
+        type_reading: None,
+        rms_time_s: None,
+        stamp_resolution_s: None,
+        sigma_ra_pre_timing_arcsec: f64::NAN,
+        sigma_dec_pre_timing_arcsec: f64::NAN,
+        sigma_radar_pre_timing: None,
     }
 }
 
@@ -172,12 +180,12 @@ fn residuals() -> Vec<ObservationResidual> {
     let rejected = ObservationResidual {
         obs_id: "obs2".into(),
         obs_code: "F51".into(),
-        // No star catalogue recorded — a null, not a NaN.
+        // No star catalogue recorded: a null, not a NaN.
         ast_cat: None,
         epoch: Epoch::from_mjd_tdb(60001.5),
         ra_residual_arcsec: 12.0,
         dec_residual_arcsec: 0.0,
-        // Combined covariance unavailable, so chi2 stays NaN — an
+        // Combined covariance unavailable, so chi2 stays NaN: an
         // uncomputable number, not an absent one.
         selected: false,
         rejection_reason: RejectionReason::ChiSquared,
@@ -258,7 +266,7 @@ fn piped_json_streams_the_whole_table_aligned() {
 /// 0.11.0: the JSON orbit format carries the packed joint, so `show` prints
 /// its atomic `cov_tri` column from a JSON file just as it does from parquet.
 /// The batch here carries a state 6×6, which the writer carries as the
-/// width-6 state joint — `cov_tri` with 21 entries.
+/// width-6 state joint, `cov_tri` with 21 entries.
 #[test]
 fn piped_json_shows_the_packed_joint() {
     require_engine!();
@@ -389,10 +397,10 @@ fn small_covariance_entries_stay_legible() {
 }
 
 // ---------------------------------------------------------------------
-// Wide tables — the column window, driven non-interactively
+// Wide tables: the column window, driven non-interactively
 // ---------------------------------------------------------------------
 
-/// The orbits Parquet is still wide — ~70 columns — now that the
+/// The orbits Parquet is still wide, ~70 columns, now that the
 /// covariance rides the atomic `cov_tri` list plus its layout / kind /
 /// mixture metadata rather than 21 scalar entries. That width is the
 /// reason the pager has a horizontal column window at all; here the same
@@ -493,7 +501,7 @@ fn nulls_and_nans_survive_csv_and_json_too() {
     );
 
     // JSON has no NaN literal, so the writer emits `null` for one. Reading
-    // it back, an unevaluated χ² is indistinguishable from an absent one —
+    // it back, an unevaluated χ² is indistinguishable from an absent one,
     // a property of the JSON *channel*, not of the reader, which shows
     // exactly what the file holds. Pinned here so the day the writer gains
     // a NaN encoding, this test says so.
@@ -545,7 +553,7 @@ fn an_empty_table_prints_a_header_and_zero_rows() {
     assert!(ok, "an empty csv must not fail: {stderr}");
     assert_eq!(lines(&stdout), vec!["chi2  selected", "0 rows"]);
 
-    // A genuinely schemaless file (zero bytes — no writer produces one
+    // A genuinely schemaless file (zero bytes, no writer produces one
     // any more, so make it by hand) still says why a column selection
     // cannot work, rather than printing "Available: " and nothing.
     let bare = dir.path().join("bare.csv");
@@ -671,7 +679,7 @@ fn a_directory_lists_its_artifacts_with_descriptions() {
     assert_eq!(rows.len(), 5, "notes.txt must be skipped, not listed");
 }
 
-/// Piped, the listing is plain output with no picker numbers — there is
+/// Piped, the listing is plain output with no picker numbers; there is
 /// nothing to type a number into.
 #[test]
 fn a_piped_listing_has_no_picker() {
@@ -699,7 +707,7 @@ fn out_dir_and_the_positional_directory_agree() {
 }
 
 // ---------------------------------------------------------------------
-// Errors — every one names the file and what was tried
+// Errors: every one names the file and what was tried
 // ---------------------------------------------------------------------
 
 #[test]

@@ -3,12 +3,12 @@ use std::panic::AssertUnwindSafe;
 
 use empyrean_core::Origin;
 use empyrean_core::convert::{coordinate_state_to_coordinates, frame_to_int};
-use empyrean_core::coordinates::{AU, CartesianCoordinates, Frame};
+use empyrean_core::coordinates::{AU, Frame};
 use empyrean_core::ephemeris::{
     EphemerisConfig, EphemerisGenerationError, EphemerisPropagationConfig, EphemerisResult,
     generate_ephemeris,
 };
-use empyrean_core::observers::{ObservatoryCode, Observer};
+use empyrean_core::observers::{ObservatoryCode, Observer, ObserverEpoch};
 use empyrean_core::orbits::Orbits;
 use empyrean_core::propagation::OrbitOutcome;
 use empyrean_core::time::Epoch;
@@ -33,9 +33,9 @@ use crate::{EmpyreanContext, set_last_error};
 // [`EmpyreanObservationSensitivity`]. Both carry the same six output
 // rows in the same order.
 //
-// The angles arrive in degrees and the range in AU, so a wrong row is
-// wrong in unit as well as in observable — reading row 0 as RA yields a
-// range partial in AU, which is finite, plausible, and silently wrong.
+// The angles arrive in degrees and the range in au, so a wrong row is
+// wrong in unit as well as in observable; reading row 0 as RA yields a
+// range partial in au, which is finite, plausible, and silently wrong.
 // These constants exist so no caller has to remember that.
 //
 // They are a caller-side contract: this crate marshals the Jacobian as
@@ -43,7 +43,7 @@ use crate::{EmpyreanContext, set_last_error};
 // `dead_code` on the Rust side while being exactly what the generated C
 // header is for.
 
-/// Row of the range (topocentric distance) partials, in AU per input unit.
+/// Row of the range (topocentric distance) partials, in au per input unit.
 #[allow(dead_code)]
 pub const EMPYREAN_SENSITIVITY_ROW_RANGE: usize = 0;
 /// Row of the right-ascension partials, in degrees per input unit.
@@ -52,7 +52,7 @@ pub const EMPYREAN_SENSITIVITY_ROW_RA: usize = 1;
 /// Row of the declination partials, in degrees per input unit.
 #[allow(dead_code)]
 pub const EMPYREAN_SENSITIVITY_ROW_DEC: usize = 2;
-/// Row of the range-rate partials, in AU/day per input unit.
+/// Row of the range-rate partials, in au/day per input unit.
 #[allow(dead_code)]
 pub const EMPYREAN_SENSITIVITY_ROW_VRANGE: usize = 3;
 /// Row of the RA-rate partials, in deg/day per input unit. The rate is
@@ -76,9 +76,9 @@ pub struct EmpyreanEphemerisEntry {
     pub ra_deg: f64,
     /// Declination (degrees).
     pub dec_deg: f64,
-    /// Topocentric distance (AU).
+    /// Topocentric distance (au).
     pub rho_au: f64,
-    /// Radial velocity (AU/day).
+    /// Radial velocity (au/day).
     pub vrho_au_day: f64,
     /// RA rate (deg/day).
     pub vra_deg_day: f64,
@@ -90,7 +90,7 @@ pub struct EmpyreanEphemerisEntry {
     pub phase_angle_deg: f64,
     /// Solar elongation (degrees). NaN if unavailable.
     pub elongation_deg: f64,
-    /// Heliocentric distance (AU). NaN if unavailable.
+    /// Heliocentric distance (au). NaN if unavailable.
     pub heliocentric_distance_au: f64,
     /// Predicted apparent magnitude. NaN if unavailable.
     pub mag: f64,
@@ -110,17 +110,17 @@ pub struct EmpyreanEphemerisEntry {
     ///
     /// V = H + 5·log10(r·Δ) + φ(α) gives ∂V/∂H ≡ 1, so an orbit with NO
     /// state covariance and a photometric covariance of the H-only shape
-    /// diag(σ_H², 0, 0) — what an H-only fit emits — reports σ_V = σ_H
+    /// diag(σ_H², 0, 0), what an H-only fit emits, reports σ_V = σ_H
     /// exactly. The slope terms do not drop out of any other shape:
-    /// slope variances and H–slope covariances contract against
+    /// slope variances and H-slope covariances contract against
     /// ∂V/∂slope, which vanishes only at zero phase angle, so any
     /// covariance carrying them reports σ_V > σ_H. An SBDB-queried orbit
-    /// is the common case — its published diag(σ_H², σ_G², 0) makes σ_V
+    /// is the common case; its published diag(σ_H², σ_G², 0) makes σ_V
     /// strictly larger than σ_H.
     ///
     /// The two terms are combined as independent. They are not strictly
-    /// independent — a fitted σ_H is conditional on the fitted state,
-    /// because the photometric fit holds the geometry (r, Δ, α) exact —
+    /// independent: a fitted σ_H is conditional on the fitted state,
+    /// because the photometric fit holds the geometry (r, Δ, α) exact,
     /// and no joint state↔photometry covariance is computed anywhere in
     /// the stack, so there is no cross term to add. The resulting σ_V is
     /// therefore mildly conservative, which is the safe direction.
@@ -144,14 +144,14 @@ pub struct EmpyreanEphemerisEntry {
     /// shorter code is NUL-padded. Read up to the first NUL.
     pub obs_code: [u8; 4],
     /// 1 when `covariance` / `aberrated_state` / `aberrated_covariance`
-    /// below are populated — i.e. the input orbit carried a state
+    /// below are populated, i.e. the input orbit carried a state
     /// covariance and the STM/uncertainty path ran; 0 otherwise.
     pub has_covariance: u8,
     /// 6×6 sky-plane covariance over (rho, RA, Dec, vrho, vRA, vDec) in
-    /// (AU, deg) units, row-major. All-NaN when `has_covariance == 0`.
+    /// (au, deg) units, row-major. All-NaN when `has_covariance == 0`.
     pub covariance: [[f64; 6]; 6],
     /// Aberrated (light-time corrected) barycentric ICRF Cartesian state
-    /// `[x, y, z, vx, vy, vz]` (AU, AU/day) at the photon-emission epoch
+    /// `[x, y, z, vx, vy, vz]` (au, au/day) at the photon-emission epoch
     /// (`epoch_mjd_tdb - light_time_days`). Populated independently of
     /// covariance; NaN-filled in the (never-observed-today) case where
     /// the engine produced no aberrated state for the row.
@@ -161,18 +161,18 @@ pub struct EmpyreanEphemerisEntry {
     /// 6×6 Cartesian covariance of the aberrated state, row-major.
     /// All-NaN when `has_aberrated_covariance == 0`.
     pub aberrated_covariance: [[f64; 6]; 6],
-    /// Derivation tag of the row's sky covariance — an
+    /// Derivation tag of the row's sky covariance, an
     /// `EMPYREAN_COVARIANCE_KIND_*` value. The bare `covariance` 6×6 above is
     /// the moment this kind names: `EMPYREAN_COVARIANCE_KIND_LINEAR` (0) under
     /// a first-order method, `EMPYREAN_COVARIANCE_KIND_SECOND_ORDER` (1) under
     /// a second-order one, and so on. `EMPYREAN_COVARIANCE_KIND_LINEAR` (0)
-    /// when `has_covariance == 0` (no uncertainty path ran) — read delivery
+    /// when `has_covariance == 0` (no uncertainty path ran), read delivery
     /// from `has_covariance`, not from this tag.
     pub cov_kind: u8,
-    /// The row's sky covariance as ONE self-describing packed joint — the same
+    /// The row's sky covariance as ONE self-describing packed joint, the same
     /// `EmpyreanPackedJoint` struct and tri packing the propagation rows carry,
     /// with `functional == EMPYREAN_JOINT_FUNCTIONAL_SKY`. Its leading 6×6
-    /// state block is the bare `covariance` field above (same (AU, deg) units,
+    /// state block is the bare `covariance` field above (same (au, deg) units,
     /// over (rho, RA, Dec, vrho, vRA, vDec)), and `kind` matches `cov_kind`.
     /// The absent joint (`width == 0`, null `tri`) when `has_covariance == 0`.
     /// Library-owned; freed by `empyrean_ephemeris_result_free`.
@@ -187,9 +187,16 @@ pub struct EmpyreanEphemerisEntry {
     /// sentinel otherwise. See
     /// [`EmpyreanMixtureTally`](crate::joint::EmpyreanMixtureTally).
     pub mixture_tally: crate::joint::EmpyreanMixtureTally,
+    /// The input orbit's object identifier, or null when it carried none
+    /// (heap-allocated, freed by `empyrean_ephemeris_result_free`). On a row
+    /// the library delivers it is the object id of the orbit the row belongs
+    /// to, so the rows of a batch stay attributable to their objects. Appended
+    /// last, so a program that fills the struct field by field keeps working
+    /// with it null.
+    pub object_id: *mut std::ffi::c_char,
 }
 
-/// One observation-sensitivity row — the partial derivatives of the
+/// One observation-sensitivity row, the partial derivatives of the
 /// sky-plane observable w.r.t. the input state, for a single
 /// `(orbit, observer, epoch)`. One row per observation epoch within each
 /// `(orbit_id, obs_code)` chain; the array of these rows is delivered in
@@ -201,12 +208,12 @@ pub struct EmpyreanEphemerisEntry {
 /// omits the light-time terms (the -v * dtau/dx partial; the STM is
 /// sampled at t_obs rather than emission t_obs - tau): both are O(tau),
 /// landing in the velocity columns of the angle rows with fractional
-/// error ~ tau/dt (tau ~ 0.006-0.017 d) — negligible for multi-night
+/// error ~ tau/dt (tau ~ 0.006-0.017 d), negligible for multi-night
 /// arcs, growing as the arc shrinks toward intra-night.
 ///
 /// The six output rows are the topocentric spherical observable, in the
 /// order given by the `EMPYREAN_SENSITIVITY_ROW_*` constants. Index with
-/// those rather than by hand — the row order is part of this ABI and the
+/// those rather than by hand; the row order is part of this ABI and the
 /// range row sits ahead of the angles, so a hand-written `0` reads range
 /// where RA was meant.
 #[repr(C)]
@@ -231,12 +238,12 @@ pub struct EmpyreanObservationSensitivity {
     /// `frame` / `origin` fields tag; any further columns are the extra
     /// solved-for parameters `n_params` counts.
     ///
-    /// The six rows, in order — see `EMPYREAN_SENSITIVITY_ROW_*`:
+    /// The six rows, in order; see `EMPYREAN_SENSITIVITY_ROW_*`:
     ///
-    /// - `0` range, AU per input unit
+    /// - `0` range, au per input unit
     /// - `1` RA, deg per input unit
     /// - `2` Dec, deg per input unit
-    /// - `3` range rate, AU/day per input unit
+    /// - `3` range rate, au/day per input unit
     /// - `4` RA rate, deg/day per input unit (dRA/dt, NOT scaled by cos Dec)
     /// - `5` Dec rate, deg/day per input unit
     pub jacobian: *mut f64,
@@ -246,8 +253,8 @@ pub struct EmpyreanObservationSensitivity {
     /// flattened (length `6 * n_params * n_params`). Null unless a
     /// second-order method (Jet2) ran.
     ///
-    /// The tensor is COMPOSED to the same input axis as `jacobian` — the
-    /// orbit-epoch state in `frame`/`origin` — so the pair is one
+    /// The tensor is COMPOSED to the same input axis as `jacobian`, the
+    /// orbit-epoch state in `frame`/`origin`, so the pair is one
     /// second-order expansion (villeneuve 1.25.0; earlier engines
     /// published the LOCAL topocentric second derivative here, a
     /// different input domain from the Jacobian beside it, and any
@@ -257,7 +264,7 @@ pub struct EmpyreanObservationSensitivity {
     /// `n_params == 6`; null on every other row.
     ///
     /// Leading index is the observable, in the same order and the same
-    /// units-per-input-unit as `jacobian` — index it with the same
+    /// units-per-input-unit as `jacobian`; index it with the same
     /// `EMPYREAN_SENSITIVITY_ROW_*` constants. Element `(row, i, j)` is
     /// `hessian[(row * n_params + i) * n_params + j]`.
     ///
@@ -269,7 +276,7 @@ pub struct EmpyreanObservationSensitivity {
     /// `δμ_a · δμ_b`, with `δμ_a = ½ tr(H_a Σ)` built from THIS tensor.
     /// A consumer building its own bias-corrected update must not ALSO
     /// subtract that shift from the innovation while using the delivered
-    /// matrix as its noise term — that double-counts the correction.
+    /// matrix as its noise term; that double-counts the correction.
     /// Either subtract the shift and build your own noise term from this
     /// tensor, or take the delivered matrix as-is and leave the
     /// innovation alone.
@@ -287,7 +294,7 @@ pub struct EmpyreanObservationSensitivity {
 // Ephemeris generation is batch, orbit-major, and carries the same per-orbit
 // delivery verdict as propagate: one orbit's generation failure no longer ends
 // the whole call. The outcome entries reuse the ONE `EmpyreanOrbitOutcome`
-// struct (`crate::propagate`); only the `error_code` namespace differs — an
+// struct (`crate::propagate`); only the `error_code` namespace differs: an
 // ephemeris result's failed orbits carry `EMPYREAN_EPHEMERIS_FAILURE_*`
 // (classifying `EphemerisGenerationError`), not `EMPYREAN_PROPAGATE_FAILURE_*`.
 // `status`, `first_row`/`num_rows` (into the `entries` array) and the message
@@ -322,6 +329,11 @@ pub const EMPYREAN_EPHEMERIS_FAILURE_COVARIANCE_UNAVAILABLE: i32 = 8;
 /// The requested uncertainty method / solved set has no sky delivery
 /// (`UnsupportedUncertaintyMethod`, `SampledSkySolvedSetUnsupported`).
 pub const EMPYREAN_EPHEMERIS_FAILURE_UNSUPPORTED_METHOD: i32 = 9;
+/// No finite backward light-time pad exists for the orbit's state: refused
+/// before any propagation or light-time solve runs. The message names the
+/// reason. A distinct code, so a channel can tell it from the other
+/// aberration failures without reading text.
+pub const EMPYREAN_EPHEMERIS_FAILURE_NO_FINITE_LIGHT_TIME_PAD: i32 = 10;
 /// Any other carried per-orbit failure, including a variant added by a newer
 /// engine (`EphemerisGenerationError` is `#[non_exhaustive]`). The full cause
 /// is on the message; nothing is hidden.
@@ -336,12 +348,13 @@ fn ephemeris_error_code(e: &EphemerisGenerationError) -> i32 {
     match e {
         E::Propagation(_) => EMPYREAN_EPHEMERIS_FAILURE_PROPAGATION,
         E::SPK(_) => EMPYREAN_EPHEMERIS_FAILURE_SPK,
+        E::Aberration(empyrean_core::ephemeris::AberrationError::NoFiniteLightTimePad(_)) => {
+            EMPYREAN_EPHEMERIS_FAILURE_NO_FINITE_LIGHT_TIME_PAD
+        }
         E::Aberration(_) => EMPYREAN_EPHEMERIS_FAILURE_ABERRATION,
         E::ObservationMoment(_) => EMPYREAN_EPHEMERIS_FAILURE_OBSERVATION_MOMENT,
         E::ObservationLightTime { .. } => EMPYREAN_EPHEMERIS_FAILURE_LIGHT_TIME,
-        E::SampledSkyMemberNonFinite { .. } | E::SampledRadarMemberNonFinite { .. } => {
-            EMPYREAN_EPHEMERIS_FAILURE_SAMPLED_MEMBER
-        }
+        E::SampledSkyMemberNonFinite { .. } => EMPYREAN_EPHEMERIS_FAILURE_SAMPLED_MEMBER,
         E::EnsembleMemberFailed { .. } => EMPYREAN_EPHEMERIS_FAILURE_ENSEMBLE_MEMBER,
         E::CovarianceLayoutOutOfTable { .. }
         | E::SampledCovarianceRejected { .. }
@@ -351,9 +364,7 @@ fn ephemeris_error_code(e: &EphemerisGenerationError) -> i32 {
         | E::SecondOrderAberratedStateUnavailable { .. } => {
             EMPYREAN_EPHEMERIS_FAILURE_COVARIANCE_UNAVAILABLE
         }
-        E::UnsupportedUncertaintyMethod { .. } | E::SampledSkySolvedSetUnsupported { .. } => {
-            EMPYREAN_EPHEMERIS_FAILURE_UNSUPPORTED_METHOD
-        }
+        E::UnsupportedUncertaintyMethod { .. } => EMPYREAN_EPHEMERIS_FAILURE_UNSUPPORTED_METHOD,
         _ => EMPYREAN_EPHEMERIS_FAILURE_OTHER,
     }
 }
@@ -381,21 +392,22 @@ pub struct EmpyreanEphemerisResult {
     /// when no STM was traced (e.g. an f64-only path).
     pub sensitivity: *mut EmpyreanObservationSensitivity,
     pub num_sensitivity: usize,
-    /// Non-fatal generation warnings: conditions the generator handled
-    /// but the caller should be aware of — e.g. Earth-orientation kernel
+    /// Non-fatal generation warnings, typed: conditions the generator handled
+    /// but the caller should be aware of, e.g. Earth-orientation kernel
     /// coverage gaps at one or more requested epochs (the analytic
-    /// IAU 2006 fallback was used), or ephemeris rows whose
-    /// observation-sensitivity chain could not be built (the row's
-    /// astrometry is still present; only its partials are missing).
-    /// Heap array of `num_warnings` NUL-terminated UTF-8 strings; null
-    /// when `num_warnings == 0` (a clean run). One list per call, not
-    /// per row; each message names the affected orbit id, observatory
-    /// code, and epoch (MJD TDB) where applicable. Freed by
+    /// IAU 2006 fallback was used), a covariance withheld from a row, or
+    /// ephemeris rows whose observation-sensitivity chain could not be built
+    /// (the row's astrometry is still present; only its partials are
+    /// missing). One
+    /// [`EmpyreanPropagationWarning`](crate::warnings::EmpyreanPropagationWarning)
+    /// per warning, in the engine's order: its kind, the orbit it names, its
+    /// typed fields and the engine's own message. One list per call, not per
+    /// row. Null when `num_warnings == 0` (a clean run). Freed by
     /// `empyrean_ephemeris_result_free`.
-    pub warnings: *mut *mut std::ffi::c_char,
-    /// Number of warning strings. 0 when the run had nothing to report.
+    pub warnings: *mut crate::warnings::EmpyreanPropagationWarning,
+    /// Number of warning records. 0 when the run had nothing to report.
     pub num_warnings: usize,
-    /// The INPUT orbit count — the length of `outcomes`.
+    /// The INPUT orbit count, the length of `outcomes`.
     pub num_orbits: usize,
     /// One [`EmpyreanOrbitOutcome`] per input orbit, in input order
     /// (`num_orbits` entries). The per-orbit delivery channel: read delivery
@@ -428,11 +440,11 @@ pub struct EmpyreanEphemerisResult {
 /// `ephemeris_overlap_policy` decides WHICH trajectory the rows come
 /// from when a target coincides with one of its own perturbers. Both
 /// settings produce rows, and the result's warnings channel says which
-/// answer you got — read it, because the two are not interchangeable.
+/// answer you got; read it, because the two are not interchangeable.
 ///
 /// Under the default `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_SUBSTITUTE_SPK`
 /// the engine skips integration and serves the rows off the body's own
-/// SPK — the authoritative solution for that body, but **not** a
+/// SPK, the authoritative solution for that body, but **not** a
 /// propagation of the initial condition you supplied. Those rows carry
 /// **no sky covariance**, and if the input orbit declared one, the
 /// warning says it was dropped.
@@ -440,7 +452,7 @@ pub struct EmpyreanEphemerisResult {
 /// Under `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_EXCLUDE_AND_INTEGRATE` the
 /// body is removed from its own force model and your initial condition
 /// is integrated, so the covariance is transported and the rows are
-/// differentiable — at the cost of a force model one perturber short,
+/// differentiable, at the cost of a force model one perturber short,
 /// which its warning states. Naming the body in
 /// `excluded_perturbers_naif` is the other route to the same place.
 ///
@@ -451,15 +463,9 @@ pub struct EmpyreanEphemerisResult {
 pub struct EmpyreanEphemerisConfig {
     /// Inner propagation configuration applied to the trajectory that
     /// brings each orbit to its observation epoch. The `events` and
-    /// `diagnostics` sub-blocks must be left zeroed — see the struct
+    /// `diagnostics` sub-blocks must be left zeroed; see the struct
     /// docs.
     pub propagation: EmpyreanPropagationConfig,
-    /// Maximum iterations for light-time convergence. 0 → use the
-    /// upstream default (3).
-    pub max_light_time_iterations: usize,
-    /// Tolerance (days) for light-time convergence. 0.0 → upstream
-    /// default (1e-10).
-    pub light_time_tolerance_days: f64,
     /// 1 = compute phase angle / elongation / heliocentric distance /
     /// apparent magnitude. 0 = skip (faster; appropriate for OD inner
     /// loops that only need RA/Dec).
@@ -533,7 +539,12 @@ pub unsafe extern "C" fn empyrean_generate_ephemeris(
             }
         };
 
-        marshal_ephemeris_result(&eph_result, result_out)
+        marshal_ephemeris_result(
+            &eph_result,
+            &caller_orbit_ids(orbit_slice),
+            &caller_object_ids(orbit_slice),
+            result_out,
+        )
     }));
 
     match result {
@@ -551,9 +562,45 @@ pub unsafe extern "C" fn empyrean_generate_ephemeris(
 /// optical forward model expects. Shared by the one-shot
 /// [`empyrean_generate_ephemeris`] and the handle-based
 /// [`empyrean_builtsystem_generate_ephemeris`](crate::built_system::empyrean_builtsystem_generate_ephemeris).
+/// The ids the caller's batch carries, positional where it left one unset.
+pub(crate) fn caller_orbit_ids(orbit_slice: &[EmpyreanOrbit]) -> Vec<String> {
+    orbit_slice
+        .iter()
+        .enumerate()
+        .map(|(i, o)| crate::propagate::batch_orbit_id(o, i))
+        .collect()
+}
+
+/// The object ids the caller's batch carries, `None` where it left one unset
+/// or empty.
+pub(crate) fn caller_object_ids(orbit_slice: &[EmpyreanOrbit]) -> Vec<Option<String>> {
+    orbit_slice
+        .iter()
+        .map(|o| crate::propagate::c_str_to_string(o.object_id).filter(|s| !s.is_empty()))
+        .collect()
+}
+
 pub(crate) fn build_orbits_for_ephemeris(
     orbit_slice: &[EmpyreanOrbit],
 ) -> Result<Orbits<AU>, crate::joint::AbiError> {
+    // Two orbits that share an id cannot be told apart in the rows that come
+    // back, so the batch is refused, as `propagate` refuses it. Only an id the
+    // caller set is compared: an unset one is named by position.
+    let mut first_seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, orbit) in orbit_slice.iter().enumerate() {
+        if let Some(id) =
+            crate::propagate::c_str_to_string(orbit.orbit_id).filter(|s| !s.is_empty())
+        {
+            if let Some(&first) = first_seen.get(&id) {
+                return Err(format!(
+                    "input orbits {first} and {i} share orbit_id '{id}': their ephemeris rows \
+                     could not be told apart"
+                )
+                .into());
+            }
+            first_seen.insert(id, i);
+        }
+    }
     let mut orbits: Orbits<AU> = Orbits::empty();
     for (i, orbit) in orbit_slice.iter().enumerate() {
         let state = orbit.state.to_empyrean();
@@ -565,9 +612,11 @@ pub(crate) fn build_orbits_for_ephemeris(
         // Routed through the shared helper rather than the inline copy
         // this path used to carry: that copy hardcoded `covariance:
         // None`, dropping the Marsden 3×3 the ABI has carried since
-        // v0.9.0 — and with the border now supplied, a dropped 3×3 is
+        // v0.9.0, and with the border now supplied, a dropped 3×3 is
         // also a border with no parameter block to sit against.
-        if let Some(params) = crate::propagate::empyrean_orbit_non_grav_params(orbit) {
+        if let Some(params) = crate::propagate::empyrean_orbit_non_grav_params(orbit)
+            .map_err(|e| format!("orbit {i}: {e}"))?
+        {
             orbits.set_non_grav_params(i, Some(params));
         }
         if let Some(ph) =
@@ -575,6 +624,8 @@ pub(crate) fn build_orbits_for_ephemeris(
         {
             orbits.set_photometric_params(i, Some(ph));
         }
+        crate::propagate::refuse_thrust_axes_without_record(orbit)
+            .map_err(|e| format!("orbit {i}: {e}"))?;
         match empyrean_orbit_thrust_params(orbit) {
             Ok(Some(tp)) => orbits.set_thrust_params(i, Some(tp)),
             Ok(None) => {}
@@ -594,8 +645,8 @@ pub(crate) fn build_orbits_for_ephemeris(
 ///
 /// # Basis
 ///
-/// Ephemeris generation requires observers in the **construction basis**
-/// — ICRF, solar-system barycenter — which is what
+/// Ephemeris generation requires observers in the **construction basis**,
+/// ICRF, solar-system barycenter, which is what
 /// `empyrean_get_observers` returns for `frame = 0, origin = 0`. A row
 /// tagged with any other basis is refused by name rather than read as if
 /// it were ICRF/SSB: the numbers would be a rotated and/or translated
@@ -608,6 +659,14 @@ pub(crate) fn build_observers_from_c(
 ) -> Result<Vec<Observer>, String> {
     let mut observers: Vec<Observer> = Vec::with_capacity(observer_slice.len());
     for (i, obs) in observer_slice.iter().enumerate() {
+        // Refused here, by name, before the engine runs: a NaN epoch otherwise
+        // reaches the kernels and comes back as "no segment covers epoch NaN".
+        if !obs.epoch_mjd_tdb.is_finite() {
+            return Err(format!(
+                "observer {i}: epoch is {}: expected a finite MJD TDB",
+                obs.epoch_mjd_tdb
+            ));
+        }
         let obs_frame = empyrean_core::convert::int_to_frame(obs.frame)
             .map_err(|e| format!("observer {i}: {e}"))?;
         if obs_frame != Frame::ICRF || obs.origin != Origin::SolarSystemBarycenter.naif_id() {
@@ -615,7 +674,7 @@ pub(crate) fn build_observers_from_c(
                 "observer {i}: ephemeris generation requires observers in the \
                  construction basis (frame = 0 / ICRF, origin = 0 / solar-system \
                  barycenter); got frame = {}, origin = {}. Re-request the observers \
-                 from empyrean_get_observers with that basis — reading a rotated or \
+                 from empyrean_get_observers with that basis, reading a rotated or \
                  translated station state as if it were ICRF/SSB would produce wrong \
                  astrometry with no diagnostic.",
                 obs.frame, obs.origin
@@ -635,28 +694,50 @@ pub(crate) fn build_observers_from_c(
             )
         })?;
         let code: ObservatoryCode = code_str.parse().map_err(|e| format!("observer {i}: {e}"))?;
-        let epoch = Epoch::from_mjd_tdb(obs.epoch_mjd_tdb);
-        let state = CartesianCoordinates::new(
-            epoch,
-            obs.x,
-            obs.y,
-            obs.z,
-            obs.vx,
-            obs.vy,
-            obs.vz,
-            Frame::ICRF,
-            Origin::SolarSystemBarycenter,
+        // A stamp the row carries (as `empyrean_get_observers_at` returns it) is
+        // kept on the observer, provided it is the stamp of the TDB instant the
+        // row states: a stamp that converts to another instant is refused by
+        // name, never trusted over `epoch_mjd_tdb` or silently dropped.
+        let epoch = Epoch::from_mjd(obs.epoch_mjd_tdb);
+        let observer_epoch = if obs.stamp_scale == crate::observers::EMPYREAN_OBSERVER_STAMP_NONE {
+            ObserverEpoch::from(epoch)
+        } else {
+            let stamped = crate::observers::observer_epoch_from_c(obs.stamp_mjd, obs.stamp_scale)
+                .map_err(|e| format!("observer {i}: {e}"))?;
+            let ObserverEpoch::Observation(stamp) = stamped else {
+                return Err(format!(
+                    "observer {i}: stamp scale {} is not a stamp",
+                    obs.stamp_scale
+                ));
+            };
+            let tdb = stamp
+                .to_tdb()
+                .map_err(|e| format!("observer {i}: stamp {e}"))?;
+            if tdb.mjd_tdb().to_bits() != obs.epoch_mjd_tdb.to_bits() {
+                return Err(format!(
+                    "observer {i}: the stamp (scale {}, mjd {}) converts to TDB mjd {}, \
+                     not the row's epoch_mjd_tdb {}; re-request the observers from \
+                     empyrean_get_observers_at, or zero stamp_scale to build from the TDB epoch",
+                    obs.stamp_scale,
+                    obs.stamp_mjd,
+                    tdb.mjd_tdb(),
+                    obs.epoch_mjd_tdb
+                ));
+            }
+            stamped
+        };
+        let mut observer = Observer::from_state(
+            code,
+            [obs.x, obs.y, obs.z],
+            [obs.vx, obs.vy, obs.vz],
+            observer_epoch,
         );
-        let observing_night = if obs.observing_night >= 0 {
+        observer.observing_night = if obs.observing_night >= 0 {
             Some(obs.observing_night as u32)
         } else {
             None
         };
-        observers.push(Observer {
-            code,
-            state,
-            observing_night,
-        });
+        observers.push(observer);
     }
     Ok(observers)
 }
@@ -742,8 +823,8 @@ fn ephemeris_unsupported_propagation_fields(c: &EmpyreanPropagationConfig) -> Ve
 /// serves this config identically to the one-shot path.
 ///
 /// The propagation block is converted by
-/// [`build_propagation_config_from_c`](crate::propagate::build_propagation_config_from_c) —
-/// the same converter every other C-ABI entry point uses — and then
+/// [`build_propagation_config_from_c`](crate::propagate::build_propagation_config_from_c),
+/// the same converter every other C-ABI entry point uses, and then
 /// narrowed to the ephemeris subset field by field. Both halves of that
 /// are load-bearing: hand-rolling the narrow struct here is what silently
 /// discarded `excluded_perturbers_naif`, `compute_stm`, `num_threads`,
@@ -777,6 +858,8 @@ pub(crate) fn build_ephemeris_config_from_c(
         ephemeris_overlap_policy: full.ephemeris_overlap_policy,
         uncertainty_method: full.uncertainty_method,
         derivatives: full.derivatives,
+        physical_history_conditioning: full.physical_history_conditioning,
+        assess_expansion_validity: full.assess_expansion_validity,
         frame: full.frame,
         num_threads: full.num_threads,
         advanced: full.advanced,
@@ -785,12 +868,6 @@ pub(crate) fn build_ephemeris_config_from_c(
         propagation: prop,
         ..EphemerisConfig::default()
     };
-    if cfg_ref.max_light_time_iterations > 0 {
-        config.max_light_time_iterations = cfg_ref.max_light_time_iterations;
-    }
-    if cfg_ref.light_time_tolerance_days > 0.0 {
-        config.light_time_tolerance_days = cfg_ref.light_time_tolerance_days;
-    }
     config.compute_diagnostics = cfg_ref.compute_diagnostics != 0;
     Ok(config)
 }
@@ -803,6 +880,8 @@ pub(crate) fn build_ephemeris_config_from_c(
 /// negative allocation-failure code. Runs inside the caller's `catch_unwind`.
 pub(crate) fn marshal_ephemeris_result(
     eph_result: &EphemerisResult<AU, empyrean_core::coordinates::Degrees>,
+    caller_orbit_ids: &[String],
+    caller_object_ids: &[Option<String>],
     result_out: *mut EmpyreanEphemerisResult,
 ) -> i32 {
     let ephemeris = &eph_result.ephemeris;
@@ -813,8 +892,8 @@ pub(crate) fn marshal_ephemeris_result(
     // propagate outcome struct (one struct, not a sibling). A failed orbit's
     // code is drawn from EMPYREAN_EPHEMERIS_FAILURE_*. Built FIRST so an
     // allocation failure here leaks nothing. Entry attribution uses the
-    // engine's per-orbit entry blocks (orbit_row_range) — the same index space
-    // as the `entries` array below — not a uniform grid guess.
+    // engine's per-orbit entry blocks (orbit_row_range), the same index space
+    // as the `entries` array below, not a uniform grid guess.
     let num_orbits = eph_result.outcomes().len();
     let outcomes_ptr = if num_orbits > 0 {
         let layout = std::alloc::Layout::array::<EmpyreanOrbitOutcome>(num_orbits)
@@ -867,28 +946,13 @@ pub(crate) fn marshal_ephemeris_result(
     };
 
     // ── Generation warnings ──
-    // Run-level (one list per call, not per row); Display-serialized so
-    // the C ABI stays stable while the engine's warning taxonomy grows.
-    // Marshaled FIRST so its allocation-failure return leaks nothing.
-    let warn_src = &eph_result.diagnostics.warnings;
-    let (warn_ptr, num_warnings) = if warn_src.is_empty() {
-        (std::ptr::null_mut(), 0)
-    } else {
-        let nw = warn_src.len();
-        let layout = std::alloc::Layout::array::<*mut std::ffi::c_char>(nw).unwrap();
-        let ptr = unsafe { std::alloc::alloc(layout) } as *mut *mut std::ffi::c_char;
-        if ptr.is_null() {
-            set_last_error("allocation failed for warnings array");
-            return -5;
-        }
-        for (k, w) in warn_src.iter().enumerate() {
-            let s = CString::new(w.to_string()).unwrap_or_else(|_| CString::new("?").unwrap());
-            unsafe {
-                ptr.add(k).write(s.into_raw());
-            }
-        }
-        (ptr, nw)
-    };
+    // Run-level (one list per call, not per row): one typed record per
+    // engine warning, carrying the engine's own message beside its fields.
+    let (warn_ptr, num_warnings) =
+        crate::warnings::ephemeris_warnings_to_c(&eph_result.diagnostics.warnings);
+    // The engine saw the batch under positional ids; the caller's own ids go
+    // back on the records here, as a propagation's warnings carry them.
+    crate::warnings::remap_positional_orbit_ids(warn_ptr, num_warnings, caller_orbit_ids);
 
     let out_ptr = if n > 0 {
         let layout = std::alloc::Layout::array::<EmpyreanEphemerisEntry>(n)
@@ -903,21 +967,49 @@ pub(crate) fn marshal_ephemeris_result(
         std::ptr::null_mut()
     };
 
+    // Which input orbit each delivered row belongs to, through the engine's
+    // per-orbit row blocks. The engine saw the batch under positional ids; a
+    // row carries the caller's own id and object id, as a propagated state
+    // does, never the positional `orbit_{k}` the engine was handed.
+    let mut row_orbit: Vec<Option<usize>> = vec![None; n];
+    for k in 0..num_orbits {
+        if let Some(rows) = eph_result.orbit_row_range(k) {
+            for r in rows {
+                if let Some(slot) = row_orbit.get_mut(r) {
+                    *slot = Some(k);
+                }
+            }
+        }
+    }
     for (i, (orbit_id, coord, cov, obs_opt, light_time, aberrated)) in ephemeris.iter().enumerate()
     {
+        let input = row_orbit[i];
+        let orbit_id = input
+            .and_then(|k| caller_orbit_ids.get(k))
+            .map(String::as_str)
+            .unwrap_or(orbit_id);
+        let object_id = input
+            .and_then(|k| caller_object_ids.get(k))
+            .and_then(|o| o.as_deref())
+            .map(|s| {
+                CString::new(s)
+                    .unwrap_or_else(|_| CString::new("?").unwrap())
+                    .into_raw()
+            })
+            .unwrap_or(std::ptr::null_mut());
         // Uncertainty outputs the engine computes but the C ABI previously
         // dropped: the sky covariance, the aberrated
         // Cartesian state, and its covariance. Populate them; NaN-fill the
         // covariances when the input orbit carried none.
         // The sky covariance drives three row fields at once: the delivery
-        // flag, the bare 6×6 (its state block, byte-identical to before), and
-        // — new — the kind tag plus the self-describing packed joint beside
+        // flag, the bare 6×6 (its state block, byte-identical to before), and,
+        // new, the kind tag plus the self-describing packed joint beside
         // it. When the row carries no covariance the kind is LINEAR (0) and
         // the joint is the absent width-0 joint; read delivery from
         // `has_covariance`, never from the kind.
         // The engine's pre-retention mixture accounting rides WITH the sky
         // covariance it describes, read off its derivation the same way the
-        // propagation seam reads the Cartesian one — a mixture row carries the
+        // propagation seam reads the Cartesian one; a mixture row carries the
         // six tallies, every other derivation leaves them absent by name.
         let (has_covariance, covariance, cov_kind, joint, has_mixture_tally, mixture_tally) =
             match cov {
@@ -953,8 +1045,8 @@ pub(crate) fn marshal_ephemeris_result(
         // SphericalCoordinates: r, lon (= RA), lat (= Dec), vr, vlon, vlat.
         // The ephemeris is generated with `Degrees` angular unit at the
         // facade layer (`Ephemeris::to_degrees()`), which converts EVERY
-        // angular field — coordinates AND phase/elongation/zenith/azimuth/
-        // hour_angle/lunar_elongation/position_angle/sky_rate — from
+        // angular field, coordinates AND phase/elongation/zenith/azimuth/
+        // hour_angle/lunar_elongation/position_angle/sky_rate, from
         // radians to degrees. So all of these are read straight through;
         // applying `.to_degrees()` here would double-convert (the
         // long-standing phase_angle/elongation degree bug, fixed below).
@@ -996,6 +1088,7 @@ pub(crate) fn marshal_ephemeris_result(
             joint,
             has_mixture_tally,
             mixture_tally,
+            object_id,
         };
         unsafe {
             out_ptr.add(i).write(entry);
@@ -1008,7 +1101,7 @@ pub(crate) fn marshal_ephemeris_result(
     //
     // The engine groups rows into one chain per (orbit_id, obs_code)
     // through a BTreeMap, so iterating the chains yields rows in code
-    // order — not the observer-input order the flat `entries` array uses.
+    // order, not the observer-input order the flat `entries` array uses.
     // Each row carries its `input_index` (its position in that flat
     // array), so we tag every row with it, concatenate across chains, then
     // stable-sort by `input_index` to re-interleave the rows into
@@ -1016,7 +1109,7 @@ pub(crate) fn marshal_ephemeris_result(
     // bit-identical to the unsorted concatenation. A row the engine skipped
     // (num_sensitivity < num_entries) never joins the vector, so the
     // delivered rows stay in input order with the gaps closed up.
-    // `input_index` is not published on the ABI — positional order is the
+    // `input_index` is not published on the ABI; positional order is the
     // contract, and a caller realigning the skipped case keys on
     // (obs_code, epoch).
     let mut sens_rows: Vec<(usize, EmpyreanObservationSensitivity)> = Vec::new();
@@ -1024,7 +1117,7 @@ pub(crate) fn marshal_ephemeris_result(
         // The obs code rides into the fixed 4-byte field, left-aligned and
         // NUL-padded. Engine codes are 3 bytes today, but a code longer than
         // the field is surfaced by name rather than clipped to a prefix that
-        // names a different observatory — the same contract the other
+        // names a different observatory, the same contract the other
         // marshal sites enforce.
         if chain.obs_code().len() > 4 {
             set_last_error(&format!(
@@ -1045,8 +1138,8 @@ pub(crate) fn marshal_ephemeris_result(
         for (i, &epoch_mjd_tdb) in epochs.iter().enumerate() {
             let (jac, n_params) = match chain.jacobian_row(i) {
                 // villeneuve 1.26.0: one width-carrying row per epoch. A
-                // parameter-bearing row hands back its wide Jacobian — the
-                // active solved width, stored at the MAX_WIDE stride — through
+                // parameter-bearing row hands back its wide Jacobian, the
+                // active solved width, stored at the MAX_WIDE stride, through
                 // `wide()`; a state-only row has no wide tensor and its leading
                 // 6×6 is read through `state_block()`. Emit exactly the active
                 // columns so the buffer length stays 6 * n_params.
@@ -1164,6 +1257,9 @@ pub unsafe extern "C" fn empyrean_ephemeris_result_free(result: *mut EmpyreanEph
                 if !entry.orbit_id.is_null() {
                     drop(unsafe { CString::from_raw(entry.orbit_id) });
                 }
+                if !entry.object_id.is_null() {
+                    drop(unsafe { CString::from_raw(entry.object_id) });
+                }
                 // Release the library-owned sky-covariance joint triangle.
                 // Idempotent on the absent (width-0, null-tri) joint.
                 unsafe { free_packed_joint(&mut entry.joint) };
@@ -1194,19 +1290,7 @@ pub unsafe extern "C" fn empyrean_ephemeris_result_free(result: *mut EmpyreanEph
             }
         }
 
-        if !res.warnings.is_null() && res.num_warnings > 0 {
-            for i in 0..res.num_warnings {
-                let p = unsafe { *res.warnings.add(i) };
-                if !p.is_null() {
-                    drop(unsafe { CString::from_raw(p) });
-                }
-            }
-            let layout =
-                std::alloc::Layout::array::<*mut std::ffi::c_char>(res.num_warnings).unwrap();
-            unsafe {
-                std::alloc::dealloc(res.warnings as *mut u8, layout);
-            }
-        }
+        unsafe { crate::warnings::free_warning_records(res.warnings, res.num_warnings) };
 
         // Per-orbit outcome array: each failed orbit owns its message string,
         // freed before the array holding the entries.
@@ -1317,6 +1401,8 @@ mod tests {
             observing_night: -1,
             frame: 0,  // ICRF
             origin: 0, // solar-system barycenter
+            stamp_scale: 0,
+            stamp_mjd: 0.0,
         }
     }
 
@@ -1325,6 +1411,27 @@ mod tests {
     /// them the ICRF/SSB assumption was implicit, and a rotated station
     /// state fed to the optical forward model produced wrong astrometry
     /// with no diagnostic.
+    /// A light-time pad refusal is its own failure code, named apart from the
+    /// other aberration failures; a different aberration failure keeps the
+    /// aberration code.
+    #[test]
+    fn a_light_time_pad_refusal_has_its_own_failure_code() {
+        use empyrean_core::ephemeris::{AberrationError, LightTimePadRefusal};
+        let pad = EphemerisGenerationError::Aberration(AberrationError::NoFiniteLightTimePad(
+            LightTimePadRefusal::NonFinite,
+        ));
+        assert_eq!(
+            ephemeris_error_code(&pad),
+            EMPYREAN_EPHEMERIS_FAILURE_NO_FINITE_LIGHT_TIME_PAD
+        );
+        let other =
+            EphemerisGenerationError::Aberration(AberrationError::PropagationFailed("x".into()));
+        assert_eq!(
+            ephemeris_error_code(&other),
+            EMPYREAN_EPHEMERIS_FAILURE_ABERRATION
+        );
+    }
+
     #[test]
     fn a_non_construction_basis_observer_is_rejected() {
         let mut obs = observer_with_code(*b"W68\0");
@@ -1342,6 +1449,25 @@ mod tests {
         );
     }
 
+    /// A NaN or infinite observer epoch is refused by name, with the observer's
+    /// index, before the engine runs (it otherwise surfaces from the kernels as
+    /// "no segment covers epoch NaN"). `build_observers_from_c` is the one
+    /// builder the one-shot and the prebuilt-system ephemeris share.
+    #[test]
+    fn a_non_finite_observer_epoch_is_refused_by_name() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut ok = observer_with_code(*b"W68\0");
+            ok.epoch_mjd_tdb = 60000.0;
+            let mut obs = observer_with_code(*b"W68\0");
+            obs.epoch_mjd_tdb = bad;
+            let err = build_observers_from_c(&[ok, obs])
+                .expect_err("a non-finite observer epoch must be refused");
+            assert!(err.contains("observer 1"), "names the observer: {err}");
+            assert!(err.contains(&format!("{bad}")), "names the value: {err}");
+            assert!(err.contains("finite MJD"), "{err}");
+        }
+    }
+
     /// A `memset(0)` observer is ICRF/SSB, so a caller who never touched
     /// the two new tail fields is unaffected by the ABI-3 widening.
     #[test]
@@ -1356,7 +1482,7 @@ mod tests {
     /// full field converts and the engine observer carries all four characters
     /// rather than the code being refused or clipped to a three-character
     /// prefix for a different observatory. (Restoring the old `[..3]` decode or
-    /// the over-three refusal reddens this — the code would alias `W68` or be
+    /// the over-three refusal reddens this: the code would alias `W68` or be
     /// rejected.)
     #[test]
     fn four_byte_obs_code_converts() {
@@ -1404,8 +1530,8 @@ mod sensitivity_row_tests {
 
     /// The checked-in header is what C consumers actually compile
     /// against. cbindgen regenerates it from this file on build, so a
-    /// stale committed header — the case where the Rust side moved and
-    /// the shipped contract did not — shows up here.
+    /// stale committed header, the case where the Rust side moved and
+    /// the shipped contract did not, shows up here.
     #[test]
     fn the_shipped_header_agrees_with_the_rust_constants() {
         for (name, want) in [
@@ -1435,7 +1561,7 @@ mod sensitivity_row_tests {
     }
 }
 
-/// Contract tests for [`build_ephemeris_config_from_c`] — the seam that
+/// Contract tests for [`build_ephemeris_config_from_c`], the seam that
 /// used to hand-roll a three-field subset and silently drop the rest.
 /// Every field the C struct advertises either arrives in the
 /// [`EphemerisConfig`] the engine is handed, or is refused by name;
@@ -1451,7 +1577,7 @@ mod ephemeris_config_conversion_tests {
 
     /// The state a C caller gets from `memset(&cfg, 0, sizeof cfg)`. All
     /// fields are plain data or raw pointers, so the zero pattern is a
-    /// valid value of the type — and it is the documented way to build a
+    /// valid value of the type, and it is the documented way to build a
     /// config, so it must convert.
     fn zeroed_config() -> EmpyreanEphemerisConfig {
         unsafe { std::mem::zeroed::<EmpyreanEphemerisConfig>() }
@@ -1462,7 +1588,7 @@ mod ephemeris_config_conversion_tests {
     }
 
     /// `EphemerisConfig` carries no `Debug`, so `expect_err` cannot name
-    /// the unexpected success — take the message the long way.
+    /// the unexpected success; take the message the long way.
     fn expect_refusal(cfg: &EmpyreanEphemerisConfig, what: &str) -> String {
         match build_ephemeris_config_from_c(cfg) {
             Ok(_) => panic!("{what} must not convert"),
@@ -1483,7 +1609,7 @@ mod ephemeris_config_conversion_tests {
     /// it because this converter never read the field.
     #[test]
     fn excluded_perturbers_reach_the_engine_config() {
-        // 2000007 = Origin::Asteroid(7), Iris — an N16 self-perturber.
+        // 2000007 = Origin::Asteroid(7), Iris, an N16 self-perturber.
         let naif = [2_000_007i32, 2_000_004];
         let mut cfg = zeroed_config();
         prop_of(&mut cfg).num_excluded_perturbers = naif.len();
@@ -1497,7 +1623,7 @@ mod ephemeris_config_conversion_tests {
         );
     }
 
-    /// An unknown NAIF id is an error, not a skipped entry — a dropped
+    /// An unknown NAIF id is an error, not a skipped entry: a dropped
     /// exclusion would leave the body self-perturbing with no diagnostic.
     #[test]
     fn an_unknown_excluded_perturber_is_rejected() {
@@ -1562,7 +1688,7 @@ mod ephemeris_config_conversion_tests {
     /// `ephemeris_overlap_policy` is the ABI-3 tail field, and the ephemeris path
     /// is where it matters most: the default policy skips integration,
     /// and ephemeris generation reads the dense trajectory integration
-    /// would have produced. It must reach the narrowed config — the
+    /// would have produced. It must reach the narrowed config: the
     /// narrowing has no `..Default::default()` tail precisely so this
     /// cannot be forgotten.
     #[test]
@@ -1586,7 +1712,7 @@ mod ephemeris_config_conversion_tests {
     }
 
     /// An unknown policy value is refused rather than resolved to the
-    /// default — and the refusal reaches the ephemeris path because its
+    /// default, and the refusal reaches the ephemeris path because its
     /// converter routes through the shared one.
     #[test]
     fn an_unknown_overlap_policy_is_refused_on_the_ephemeris_path() {
@@ -1660,23 +1786,19 @@ mod ephemeris_config_conversion_tests {
         build_ephemeris_config_from_c(&cfg).expect("NaN thresholds must convert");
     }
 
-    /// The ephemeris-specific knobs keep their own sentinel behaviour.
+    /// The ephemeris-specific knob keeps its own behaviour.
     #[test]
-    fn light_time_sentinels_still_resolve() {
+    fn compute_diagnostics_flag_resolves() {
         let mut cfg = zeroed_config();
-        cfg.max_light_time_iterations = 7;
-        cfg.light_time_tolerance_days = 1e-12;
         cfg.compute_diagnostics = 1;
 
         let built = build_ephemeris_config_from_c(&cfg).expect("config converts");
-        assert_eq!(built.max_light_time_iterations, 7);
-        assert_eq!(built.light_time_tolerance_days, 1e-12);
         assert!(built.compute_diagnostics);
     }
 }
 
 /// End-to-end proof that the propagation-level knobs set on a C ephemeris
-/// config reach the force model and change the answer — the behaviour the
+/// config reach the force model and change the answer, the behaviour the
 /// hand-rolled converter made unreachable from every distribution layer.
 ///
 /// These live in empyrean-c rather than in the Rust wrapper on purpose:
@@ -1729,6 +1851,8 @@ mod ephemeris_config_end_to_end_tests {
             observing_night: -1,
             frame: 0,
             origin: 0,
+            stamp_scale: 0,
+            stamp_mjd: 0.0,
         }
     }
 
@@ -1767,13 +1891,12 @@ mod ephemeris_config_end_to_end_tests {
 
     /// Dropping Jupiter from the perturber set must move the answer. Two
     /// bit-identical results mean the exclusion never reached the force
-    /// model — which is what every distribution layer produced before the
+    /// model, which is what every distribution layer produced before the
     /// fix, and what this test exists to catch if it regresses.
     #[test]
     fn excluding_jupiter_changes_the_predicted_sky_position() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping excluding_jupiter_changes_the_predicted_sky_position: no data dir");
-            return;
+            panic!("cannot run excluding_jupiter_changes_the_predicted_sky_position: no data dir");
         };
         let (ra_full, dec_full) = ra_dec(&ctx, &config(&[]));
         let excluded = [JUPITER_BARYCENTER];
@@ -1784,7 +1907,7 @@ mod ephemeris_config_end_to_end_tests {
         assert!(
             d_ra > 1e-9 || d_dec > 1e-9,
             "excluding Jupiter left the prediction unchanged \
-             (dRA = {d_ra:e}, dDec = {d_dec:e}) — excluded_perturbers_naif did not \
+             (dRA = {d_ra:e}, dDec = {d_dec:e}), excluded_perturbers_naif did not \
              reach the ephemeris force model"
         );
     }
@@ -1796,8 +1919,7 @@ mod ephemeris_config_end_to_end_tests {
     #[test]
     fn an_empty_exclusion_list_is_the_shipped_default() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping an_empty_exclusion_list_is_the_shipped_default: no data dir");
-            return;
+            panic!("cannot run an_empty_exclusion_list_is_the_shipped_default: no data dir");
         };
         let (ra_a, dec_a) = ra_dec(&ctx, &config(&[]));
         let (ra_b, dec_b) = ra_dec(&ctx, &config(&[]));
@@ -1811,7 +1933,7 @@ mod ephemeris_config_end_to_end_tests {
     /// carries a Jacobian at every epoch; without it (and without an
     /// input covariance) there is no STM to compose, and the chain comes
     /// back present-but-empty. The converter routing is the only thing
-    /// between the C field and this behaviour — sabotage it and this test
+    /// between the C field and this behaviour; sabotage it and this test
     /// goes red.
     ///
     /// Counting *Jacobian-bearing epochs*, not chains: a placeholder
@@ -1820,8 +1942,7 @@ mod ephemeris_config_end_to_end_tests {
     #[test]
     fn compute_stm_reaches_the_engine() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping compute_stm_reaches_the_engine: no data dir");
-            return;
+            panic!("cannot run compute_stm_reaches_the_engine: no data dir");
         };
         let partials = |compute_stm: u8| {
             let mut cfg = config(&[]);
@@ -1850,7 +1971,7 @@ mod ephemeris_config_end_to_end_tests {
         assert!(
             partials(1) > 0,
             "compute_stm = 1 must reach the engine and force Jet1<6> integration, which \
-             fills the observation-sensitivity Jacobians — zero partials means the C \
+             fills the observation-sensitivity Jacobians, zero partials means the C \
              field was dropped between build_ephemeris_config_from_c and \
              EphemerisPropagationConfig"
         );
@@ -1861,13 +1982,13 @@ mod ephemeris_config_end_to_end_tests {
     // The tests above call the internal converter and
     // `empyrean_core::generate_ephemeris` directly, so nothing yet
     // exercises the exported symbol plus `marshal_ephemeris_result` for
-    // the no-input-covariance case — which is exactly the path a C
+    // the no-input-covariance case, which is exactly the path a C
     // consumer sees, and exactly the claim ("sensitivity without an input
     // covariance") that has to be provable from outside.
 
     // A context, or `None` when the host genuinely has no kernels. The
     // crate-wide helper panics instead of skipping when the environment
-    // says the kernels are supposed to be here — a data-gated test that
+    // says the kernels are supposed to be here: a data-gated test that
     // turns itself off on the one runner configured to run it is a green
     // no-op, not a test.
     use crate::testing::context_or_skip;
@@ -1938,7 +2059,7 @@ mod ephemeris_config_end_to_end_tests {
             .collect()
     }
 
-    /// An orbit carrying a small diagonal covariance — the seeded-prior
+    /// An orbit carrying a small diagonal covariance, the seeded-prior
     /// shim shape this API is meant to make unnecessary.
     fn orbit_with_dummy_covariance() -> EmpyreanOrbit {
         let mut o = orbit();
@@ -1952,7 +2073,7 @@ mod ephemeris_config_end_to_end_tests {
     /// The whole A6 claim, asserted at the surface a C consumer touches:
     /// `compute_stm = 1` with **no** input covariance produces the six
     /// observation-sensitivity rows, populated, finite, and physically
-    /// sized — and the free path nulls them.
+    /// sized, and the free path nulls them.
     #[test]
     fn sensitivity_survives_the_abi_with_no_input_covariance() {
         let Some(ctx) = context_or_skip("sensitivity_survives_the_abi_with_no_input_covariance")
@@ -1979,7 +2100,7 @@ mod ephemeris_config_end_to_end_tests {
             );
             // Position partials of the two angles: a defaulted or
             // zero-filled buffer fails here, and so does a wrong-units or
-            // wrong-row read — ∂RA/∂x₀ at ~1 AU is O(10) deg/AU, so the
+            // wrong-row read: ∂RA/∂x₀ at ~1 au is O(10) deg/au, so the
             // true value sits comfortably inside these decades.
             for (name, row) in [
                 ("RA", EMPYREAN_SENSITIVITY_ROW_RA),
@@ -1990,7 +2111,7 @@ mod ephemeris_config_end_to_end_tests {
                     .fold(0.0f64, f64::max);
                 assert!(
                     peak > 1e-2 && peak < 1e4,
-                    "row {i}: |∂{name}/∂r₀| peaked at {peak:e} deg/AU, outside 1e-2..1e4"
+                    "row {i}: |∂{name}/∂r₀| peaked at {peak:e} deg/au, outside 1e-2..1e4"
                 );
             }
         }
@@ -2011,7 +2132,7 @@ mod ephemeris_config_end_to_end_tests {
     ///
     /// Strict `f64` equality is deliberate and must stay strict. Both runs
     /// take the same `Jet1<6>` arm and Σ₀ feeds only the covariance
-    /// composition, never the integration — so a red here does not mean
+    /// composition, never the integration, so a red here does not mean
     /// "the tolerance is too tight", it means the seeded Σ₀ has started
     /// influencing step selection, and the two paths no longer produce the
     /// same dynamics. Do not "fix" this with a tolerance.
@@ -2044,7 +2165,7 @@ mod ephemeris_config_end_to_end_tests {
                 assert_eq!(
                     x.to_bits(),
                     y.to_bits(),
-                    "row {i}, element {k}: {x:e} vs {y:e} — the no-covariance partials \
+                    "row {i}, element {k}: {x:e} vs {y:e}, the no-covariance partials \
                      must be bit-identical to the dummy-covariance shim's"
                 );
             }
@@ -2058,7 +2179,7 @@ mod ephemeris_config_end_to_end_tests {
 
     /// The negative control: with the flag off and no covariance there is
     /// no STM to compose, and the ABI must say so with a null pointer and
-    /// a zero length — never a zero-filled buffer, which a caller cannot
+    /// a zero length, never a zero-filled buffer, which a caller cannot
     /// tell apart from a real all-zero Jacobian.
     #[test]
     fn compute_stm_zero_leaves_the_jacobian_null_through_the_abi() {
@@ -2097,14 +2218,14 @@ mod ephemeris_config_end_to_end_tests {
     }
 
     /// The reorder fix, asserted at the ABI boundary. Interleaving two
-    /// observatories — and repeating one `(code, epoch)` exposure — is the
+    /// observatories, and repeating one `(code, epoch)` exposure, is the
     /// arc the engine's per-`(orbit, obs_code)` BTreeMap scrambles:
     /// iterating the chains hands back every `500` row, then every `I41`
     /// row, an order that disagrees with the observer-input `entries`.
     /// The flatten stable-sorts the rows back into input order; this pins
     /// that each delivered sensitivity row pairs position-for-position with
     /// the entry beside it (same code, same epoch), the duplicate exposure
-    /// included — which a `(code, epoch)` key alone cannot disambiguate.
+    /// included, which a `(code, epoch)` key alone cannot disambiguate.
     ///
     /// Mutation: delete the `sort_by_key` in the flatten and this goes
     /// red, the rows coming back grouped by code and disagreeing with the
@@ -2119,7 +2240,7 @@ mod ephemeris_config_end_to_end_tests {
         let mut cfg = config(&[]);
         cfg.propagation.compute_stm = 1;
 
-        // Request order: 500, I41, 500 (same epoch as row 0 — the
+        // Request order: 500, I41, 500 (same epoch as row 0: the
         // duplicate), I41, 500. "500" sorts before "I41", so the BTreeMap
         // places every 500 row ahead of every I41 row, an order that
         // disagrees with this request at positions 1 and 3.
@@ -2147,14 +2268,14 @@ mod ephemeris_config_end_to_end_tests {
         );
 
         // Each sensitivity row pairs positionally with the entry beside
-        // it — same code, same epoch. Grouped-by-code order fails this at
+        // it, same code, same epoch. Grouped-by-code order fails this at
         // the first interleaved position.
         for k in 0..out.num_entries {
             let entry = unsafe { &*out.entries.add(k) };
             let row = unsafe { &*out.sensitivity.add(k) };
             assert_eq!(
                 row.obs_code, entry.obs_code,
-                "row {k}: sensitivity obs_code {:?} != entry obs_code {:?} — the \
+                "row {k}: sensitivity obs_code {:?} != entry obs_code {:?}, the \
                  sensitivity rows are not in observer-input order",
                 row.obs_code, entry.obs_code
             );
@@ -2168,7 +2289,7 @@ mod ephemeris_config_end_to_end_tests {
         }
 
         // And the whole sequence matches the request's own (code, epoch)
-        // list — the pairing a caller makes against its observer array.
+        // list, the pairing a caller makes against its observer array.
         for (k, obs) in observers.iter().enumerate() {
             let row = unsafe { &*out.sensitivity.add(k) };
             assert_eq!(row.obs_code, obs.obs_code, "row {k}: code vs request");
@@ -2226,7 +2347,7 @@ mod ephemeris_outcome_channel_tests {
 
     /// An orbit the engine refuses: a finite state whose epoch is far outside
     /// the ephemeris span, so bringing it to the observer epoch fails on the
-    /// first perturber query — a carried per-orbit `Failed`, not a call-level
+    /// first perturber query: a carried per-orbit `Failed`, not a call-level
     /// abort. Deterministic and offline.
     fn refused_orbit() -> EmpyreanOrbit {
         let mut o = delivered_orbit(1.0);
@@ -2247,6 +2368,8 @@ mod ephemeris_outcome_channel_tests {
             observing_night: -1,
             frame: 0,
             origin: 0,
+            stamp_scale: 0,
+            stamp_mjd: 0.0,
         }
     }
 
@@ -2274,8 +2397,7 @@ mod ephemeris_outcome_channel_tests {
     #[test]
     fn a_mixed_batch_carries_the_failed_orbit_and_maps_the_entries() {
         let Some(ctx) = try_context() else {
-            eprintln!("skipping ephemeris outcome channel test: no data dir");
-            return;
+            panic!("cannot run ephemeris outcome channel test: no data dir");
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
         let cfg = first_order_config();
@@ -2335,8 +2457,7 @@ mod ephemeris_outcome_channel_tests {
     #[test]
     fn an_all_failed_ephemeris_batch_returns_the_accounting() {
         let Some(ctx) = try_context() else {
-            eprintln!("skipping ephemeris outcome channel test: no data dir");
-            return;
+            panic!("cannot run ephemeris outcome channel test: no data dir");
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
         let cfg = first_order_config();

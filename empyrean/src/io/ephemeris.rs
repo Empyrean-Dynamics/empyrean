@@ -1,4 +1,4 @@
-//! Ephemeris I/O — write across parquet, JSON, and CSV.
+//! Ephemeris I/O: write across parquet, JSON, and CSV.
 //!
 //! Read paths are not exposed: the propagator's
 //! [`Context::generate_ephemeris`](crate::Context::generate_ephemeris)
@@ -15,13 +15,22 @@ use super::path_to_cstring;
 fn ephemeris_to_ffi_array(
     entries: &[EphemerisEntry],
 ) -> Result<(Vec<empyrean_sys::EmpyreanEphemerisEntry>, Vec<CString>)> {
-    let mut keep = Vec::with_capacity(entries.len());
+    // Two strings per row: the orbit id, then the object id (empty when none).
+    let mut keep = Vec::with_capacity(2 * entries.len());
     let ffi: Vec<empyrean_sys::EmpyreanEphemerisEntry> = entries
         .iter()
         .map(|e| {
             let id_c = CString::new(e.orbit_id.as_bytes()).unwrap_or_default();
             let id_ptr = id_c.as_ptr() as *mut std::ffi::c_char;
             keep.push(id_c);
+            let object_c = e
+                .object_id
+                .as_deref()
+                .map(|o| CString::new(o.as_bytes()).unwrap_or_default());
+            let object_ptr = object_c.as_ref().map_or(std::ptr::null_mut(), |c| {
+                c.as_ptr() as *mut std::ffi::c_char
+            });
+            keep.push(object_c.unwrap_or_default());
             let mut obs_code = [0u8; 4];
             let bytes = e.obs_code.as_bytes();
             // Full 4-byte width, left-aligned and NUL-padded; a code longer
@@ -62,14 +71,15 @@ fn ephemeris_to_ffi_array(
                 aberrated_state: e.aberrated_state,
                 has_aberrated_covariance: u8::from(e.aberrated_covariance.is_some()),
                 aberrated_covariance: e.aberrated_covariance.unwrap_or([[f64::NAN; 6]; 6]),
-                // The row's covariance kind rides through faithfully. The
-                // packed joint is a library-owned output field the file
-                // writers do not read on this input path, so it is sent
-                // absent (width 0) rather than marshaling a borrowed triangle
-                // the writer would ignore; the bare 6×6 above is what the
-                // ephemeris file columns carry.
+                // The row's covariance kind rides through faithfully, and so
+                // does its sky joint, borrowed from the entry for the call:
+                // the file writers read the joint's expansion index beside
+                // the bare 6×6 above.
                 cov_kind: e.cov_kind.to_u8(),
-                joint: empyrean_sys::EmpyreanPackedJoint::default(),
+                joint: match &e.joint {
+                    Some(j) => j.to_ffi_borrowing(&j.tri)?,
+                    None => empyrean_sys::EmpyreanPackedJoint::default(),
+                },
                 // The mixture accounting rides through to the file writers
                 // (the six mix_* columns); absent when the row's covariance
                 // was not a mixture.
@@ -82,8 +92,11 @@ fn ephemeris_to_ffi_array(
                         n_unresolved: -1,
                         n_curvature_refused: -1,
                         n_sky_linearization_refused: -1,
+                        n_zone_missed: -1,
+                        weight_flown: f64::NAN,
                     }
                 }),
+                object_id: object_ptr,
             })
         })
         .collect::<Result<Vec<_>>>()?;

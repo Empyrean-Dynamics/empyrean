@@ -9,9 +9,9 @@ use crate::error::{Error, Result};
 pub struct State {
     /// Epoch.
     pub epoch: crate::Epoch,
-    /// Position (AU).
+    /// Position (au).
     pub position: [f64; 3],
-    /// Velocity (AU/day).
+    /// Velocity (au/day).
     pub velocity: [f64; 3],
     /// Reference frame.
     pub frame: Frame,

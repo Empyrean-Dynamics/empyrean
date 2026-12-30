@@ -1,6 +1,7 @@
 """Empyrean: high-fidelity orbital mechanics for Python."""
 
 import pathlib
+from collections.abc import Sequence
 
 from empyrean import io
 
@@ -21,9 +22,14 @@ from empyrean.coordinates.enums import Frame, Origin
 from empyrean.coordinates.epoch import Epochs, TimeScale
 
 # ── Function re-exports (organized by subpackage) ────────────
-from empyrean.coordinates.transform import transform_coordinates, transform_orbits
+from empyrean.coordinates.transform import (
+    TransformedCoordinates,
+    TransformResult,
+    transform_coordinates,
+    transform_orbits,
+)
 from empyrean.ephemeris.generate import generate_ephemeris
-from empyrean.ephemeris.result import Ephemeris, EphemerisConfig, EphemerisResult
+from empyrean.ephemeris.result import Ephemeris, EphemerisConfig, EphemerisFailure, EphemerisResult
 from empyrean.ephemeris.sensitivity import (
     SENSITIVITY_ROW_DEC,
     SENSITIVITY_ROW_RA,
@@ -34,10 +40,12 @@ from empyrean.ephemeris.sensitivity import (
     ObservationSensitivities,
     StateSensitivities,
 )
-from empyrean.errors import PushError, PushErrorVariant
+from empyrean.errors import AdesParseError, PushError, PushErrorVariant
 from empyrean.impact import (
+    BPlaneResult,
     BPlanes,
     ImpactProbabilities,
+    ImpactProbabilityResult,
     compute_b_planes,
     compute_impact_probabilities,
 )
@@ -47,39 +55,84 @@ from empyrean.io.sbdb import query_sbdb
 
 # NAME COLLISION, resolved by module path. This top-level
 # ``MixtureComponent`` is the ``split_gaussian`` primitive at t0 (weight /
-# mean / covariance, no basis tags). The AGM *read-back* component — the
-# basis-tagged one — is ``empyrean.propagation.mixtures.MixtureComponent``
+# mean / covariance, no basis tags). The AGM *read-back* component, the
+# basis-tagged one, is ``empyrean.propagation.mixtures.MixtureComponent``
 # and is deliberately NOT re-exported here: flattening both names would
 # need one of them renamed away from the name the engine uses.
-from empyrean.math import MixtureComponent, eigenvector_max_6x6, split_gaussian
+from empyrean.math import (
+    GaussianSplitError,
+    GaussianSplitRefusal,
+    MixtureComponent,
+    eigenvector_max_6x6,
+    split_gaussian,
+)
 from empyrean.observers.observers import Observers
 from empyrean.observers.state import get_observer_states
 from empyrean.od.ades_observations import ADESObservations
 from empyrean.od.determine import determine, evaluate, read_ades, refine
 from empyrean.od.disposition import ParamDisposition
+from empyrean.od.fit_path import (
+    ArcTruncationEscalation,
+    ArcTruncationOutcome,
+    LadderMerge,
+    LadderMergeKind,
+    NonGravModelComparison,
+    NonGravModelFamilyScore,
+    NonGravModelSource,
+    NonGravModelVerdict,
+    ObservationFamily,
+)
 from empyrean.od.radar_observations import ADESRadarObservations
 from empyrean.od.residuals import (
     AcceptabilityReport,
     FitSummary,
+    NuisanceCovarianceRows,
     ObservationResults,
     ResidualSummary,
     StationBiases,
+    TTMinusUT1Offsets,
 )
 from empyrean.od.result import (
     AcceptabilityThresholds,
+    AlternateSolution,
     AutoEscalationPolicy,
+    AutoRowBasis,
     BandStat,
+    CandidateModel,
+    CaptureCheck,
+    CovarianceInformation,
     CovarianceRepresentation,
     CovarianceTrust,
+    CrAreaToMass,
     DebiasingConfig,
     DebiasingResolution,
+    Delivery,
+    DetermineFailedError,
     DetermineFailure,
     DetermineResult,
     DetermineResults,
     EvaluateResult,
     GateRecord,
+    GeodesicDecline,
+    GeodesicDeclines,
     IODConfig,
+    MagnitudeCheck,
+    NightlyScheme,
+    NightlyScope,
+    NightlyUsed,
+    NoiseLaw,
+    NoiseModel,
+    NonGravCandidate,
+    NonGravSelection,
+    NonGravSignificance,
+    NonGravSignificanceTest,
+    NuisanceColumn,
+    NuisanceColumnKind,
+    NuisanceCovariance,
+    NuisanceUnit,
     ODConfig,
+    ODWarning,
+    OffsetConditioning,
     OriginPolicy,
     OriginPolicyMode,
     OutputEpoch,
@@ -87,24 +140,33 @@ from empyrean.od.result import (
     PhotometryConfig,
     PhotometryModel,
     PhotometryResult,
+    PossibleDestruction,
+    PriorOutcome,
+    RadialTest,
     RejectionConfig,
     RejectionKind,
+    RejectionSchedule,
+    RejectionScheduleRun,
     SigmaPolicy,
+    SigmaScope,
     SolvedCovariance,
     SolveFor,
     SolveForParams,
     StallDelivery,
     StationRADecConfig,
     TrustGateEvent,
+    TTMinusUT1Offset,
     WeightingConfig,
     WeightingLayer,
     WeightingLayerKind,
     WeightingPreset,
+    WeightingUsed,
 )
 from empyrean.od.session import Session, SessionDiff
 from empyrean.orbits.joint import (
     AssertedSource,
     CovarianceKind,
+    ExpansionIndex,
     JointFunctional,
     JointProvenance,
     JointQuality,
@@ -132,24 +194,34 @@ from empyrean.planning.plan import compute_visibility, evaluate_plan
 from empyrean.planning.result import (
     STAGE_POSTERIOR,
     STAGE_PRIOR,
+    DetectionInformation,
+    EscalationTrigger,
     LogDetWithheld,
     Nights,
     ObservatoryConfig,
     ObservatorySummary,
+    PlanBranchGain,
     PlanCandidates,
     PlanEphemeris,
     PlanMetrics,
     PlannedObservation,
     PlannedObservationKind,
     PlanningConfig,
+    PlanningWarning,
+    PlanPossibleDestruction,
+    PlanProduct,
     PlanResult,
+    PlanSurvival,
     RadarMode,
     RadarStation,
+    SurvivalCensus,
+    SurvivalWindow,
     VisibilityAnchors,
     VisibilityPoints,
     VisibilityResult,
     VisibilityWindows,
 )
+from empyrean.propagation.auto import AutoDecisions, AutoRowBases, AutoWindows
 from empyrean.propagation.config import (
     AdvancedIntegratorConfig,
     Auto,
@@ -164,6 +236,7 @@ from empyrean.propagation.config import (
     SigmaPoint,
     UncertaintyMethod,
 )
+from empyrean.propagation.encounters import EncounterPoints
 from empyrean.propagation.events import (
     AtmosphericEntries,
     AtmosphericExits,
@@ -189,6 +262,7 @@ from empyrean.propagation.tagged_covariance import (
     TaggedCovariance,
     TaggedCovariances,
 )
+from empyrean.propagation.warnings import PropagationWarnings
 from empyrean.states import get_states
 from empyrean.system import (
     BuiltSystem,
@@ -262,7 +336,7 @@ def default_data_dir() -> pathlib.Path:
        - macOS: ``~/Library/Application Support/empyrean/data/``
        - Windows: ``%APPDATA%\\empyrean\\data\\``
 
-    Cheap to call — does not touch the filesystem.
+    Cheap to call; does not touch the filesystem.
 
     Returns
     -------
@@ -360,7 +434,7 @@ _EARTH_ORIENTATION_SLOT_ROLE = {
 class KernelCoverageError(RuntimeError):
     """A kernel a data package shipped for a slot does not cover the slot.
 
-    Raised at provisioning — before any context is built — when the file a
+    Raised at provisioning, before any context is built, when the file a
     pip data package ships for an Earth-orientation slot does not reach the
     coverage that slot's role mandates (the long-term ``earth_*_predict.bpc``
     slot must reach the 2125 mandate horizon; the historical and
@@ -415,7 +489,7 @@ def _verify_earth_orientation_slot(
     No-op for a slot with no coverage contract (any ``key`` absent from
     :data:`_EARTH_ORIENTATION_SLOT_ROLE`). Otherwise reads the linked file's
     coverage through the engine's own BPC reader and raises
-    :class:`KernelCoverageError` when it does not satisfy the slot's role —
+    :class:`KernelCoverageError` when it does not satisfy the slot's role,
     the same reader and requirement the three-Earth-kernel mandate applies at
     load, so a slot that passes here and a context built later agree.
     """
@@ -438,7 +512,7 @@ def _ensure_data_dir(cache: pathlib.Path) -> None:
     """Create the data directory, naming a broken path instead of ``Errno 17``.
 
     ``Path.mkdir(exist_ok=True)`` re-raises ``FileExistsError`` whenever the
-    path exists but is not a directory — and ``mkdir(2)`` never follows a
+    path exists but is not a directory, and ``mkdir(2)`` never follows a
     trailing symbolic link, so a data dir that is a link to nowhere (or to a
     file, or to itself) raises a bare ``[Errno 17] File exists`` naming
     nothing the user can act on. Re-check what is actually there and say so.
@@ -474,6 +548,27 @@ def _ensure_data_dir(cache: pathlib.Path) -> None:
         ) from None
 
 
+def _is_package_link(link: "pathlib.Path", source: "pathlib.Path") -> bool:
+    """Whether the symbolic link ``link`` is one a data package's staging left.
+
+    That is a link to ``source`` itself, a link whose target is gone (a package
+    that was updated or removed), or a link into the directory the packages are
+    installed under (``source``'s grandparent: ``site-packages`` for a kernel
+    inside ``<package>/``). A link to a file the user chose elsewhere is not.
+    """
+    import os
+    from pathlib import Path
+
+    target = Path(os.readlink(link))
+    if not target.is_absolute():
+        target = link.parent / target
+    if not target.exists():
+        return True
+    install_root = Path(os.path.realpath(source)).parent.parent
+    resolved = Path(os.path.realpath(target))
+    return resolved == Path(os.path.realpath(source)) or install_root in resolved.parents
+
+
 def _stage_b612_cache(b612: dict[str, str]) -> pathlib.Path:
     """Stage B612-provided kernel symlinks inside the platform data directory.
 
@@ -486,16 +581,18 @@ def _stage_b612_cache(b612: dict[str, str]) -> pathlib.Path:
 
     Linking *into* the canonical data directory (not a sibling
     ``b612-cache/``) keeps villeneuve and scott in agreement: villeneuve
-    downloads anything missing — ``bias.dat`` is the practical case —
+    downloads anything missing (``bias.dat`` is the practical case)
     next to the symlinks, and scott's catalog-debiasing loader
     (``DataManager::new().data_dir()``) finds the bias table at the same
     XDG default. Honors ``EMPYREAN_DATA_DIR`` via the same logic
     :func:`Context.from_data_dir(None) <Context.from_data_dir>` uses.
 
-    Existing real files at a target path take precedence — only stale
-    symlinks are replaced, so a user who already downloaded a fresh
-    kernel does not have it silently swapped for the (possibly older)
-    version that ships with a B612 release.
+    Existing real files at a target path take precedence, and so does a
+    symbolic link the user made to a file of their own. Only a link a data
+    package left is replaced (one whose target is gone, or that points into
+    the directory the packages install under), so a user who already
+    downloaded a fresh kernel does not have it silently swapped for the
+    (possibly older) version that ships with a B612 release.
 
     Returns the data directory path.
     """
@@ -507,10 +604,13 @@ def _stage_b612_cache(b612: dict[str, str]) -> pathlib.Path:
     _ensure_data_dir(cache)
 
     def _link_if_safe(target: Path, link: Path) -> None:
-        # Replace stale symlinks (e.g. when a B612 package updated and
-        # the previous version was unlinked from site-packages) but
-        # never overwrite a real file the user fetched themselves.
+        # Replace only a link a data package left behind: one whose target no
+        # longer exists (the package was updated or removed) or one that points
+        # into the directory the packages install under. A real file, and a
+        # link the user made to a file of their own, are kept.
         if link.is_symlink():
+            if not _is_package_link(link, target):
+                return
             link.unlink()
         elif link.exists():
             return
@@ -523,7 +623,7 @@ def _stage_b612_cache(b612: dict[str, str]) -> pathlib.Path:
         link = cache / filename
         _link_if_safe(source, link)
         # Verify the file we just linked covers what the slot requires before
-        # declaring the slot provisioned — a name-vs-content check at the one
+        # declaring the slot provisioned, a name-vs-content check at the one
         # link point, so a wrong file is named here, not at initialize().
         _verify_earth_orientation_slot(key, filename, link, source)
 
@@ -541,11 +641,12 @@ def initialize(
     de440_path: str | pathlib.Path | None = None,
     gm_path: str | pathlib.Path | None = None,
     refresh: bool = True,
+    spk: Sequence[str | pathlib.Path] | None = None,
 ) -> None:
     """Initialize empyrean with SPICE kernel data.
 
     On first call, loads ephemeris data into a global context. Subsequent
-    calls are no-ops — including their ``refresh``, so the first call in
+    calls are no-ops, including their ``refresh``, so the first call in
     a process is the one that decides whether the network is reachable.
 
     If the B612 Foundation data packages (``naif-de440``,
@@ -556,7 +657,7 @@ def initialize(
     (``$XDG_DATA_HOME/empyrean/data/`` on Linux,
     ``~/Library/Application Support/empyrean/data/`` on macOS,
     ``%APPDATA%\\empyrean\\data\\`` on Windows; honors
-    ``EMPYREAN_DATA_DIR``) and uses that as the data directory — zero
+    ``EMPYREAN_DATA_DIR``) and uses that as the data directory, zero
     network access required. Falls back to ``data_dir`` (default: the
     same XDG ``.../empyrean/data/`` location) plus :func:`download_data`
     otherwise.
@@ -588,12 +689,32 @@ def initialize(
         operator asserting "this machine must not reach the network"
         cannot have that reversed by a library call.
 
+    spk : sequence of str or path, optional
+        Spacecraft or other SPK kernels to attach to the context, as C's
+        ``empyrean_context_with_spk`` and Rust's ``Context::with_spk`` do.
+        After ``initialize(spk=["jwst_rec.bsp"])``,
+        ``Observers.from_codes(["274"], ...)`` places JWST, and Gaia (``258``)
+        the same way with its own file. The engine reads SPK segment types 2
+        and 13; the registered HST file (``250``) is type 10, so it attaches
+        but ``250`` is refused by name. A file that does
+        not exist, is not an SPK, or holds no body empyrean can place is
+        refused by name before anything is loaded.
+
+        The context is built once and shared, and a kernel cannot be attached
+        to a context in use, so the files are attached by the call that builds
+        it. A later call is the no-op it always was when it names no file, or
+        files the first call loaded; a later call that names a file the first
+        call did not load raises ``RuntimeError`` naming it (pass every file
+        in the first call, or restart the process). It never loads the file
+        late and never ignores it.
+
     Raises
     ------
     FileNotFoundError
-        Under ``refresh=False`` when the data directory is missing a
+        An ``spk`` path that is not a file; or, under ``refresh=False``,
+        the data directory is missing a
         required kernel. The exception carries a ``missing_data_files``
-        attribute — the list of absent filenames — so a caller can fetch
+        attribute, the list of absent filenames, so a caller can fetch
         or report exactly that set without re-parsing the message.
     RuntimeError
         Any other initialization failure.
@@ -603,6 +724,9 @@ def initialize(
     >>> empyrean.initialize(refresh=False)  # air-gapped / reproducible run
     """
     from empyrean._empyrean_rs import _initialize
+    from empyrean._spk import check_spk_files
+
+    spk_files = None if spk is None else check_spk_files(spk)
 
     if data_dir is None and de440_path is None:
         b612 = _discover_b612_data()
@@ -614,6 +738,7 @@ def initialize(
         de440_path=None if de440_path is None else str(de440_path),
         gm_path=None if gm_path is None else str(gm_path),
         refresh=refresh,
+        spk=spk_files,
     )
 
 
@@ -647,24 +772,24 @@ def download_data(*, data_dir: str | pathlib.Path | None = None) -> str:
     RuntimeError
         If ``EMPYREAN_OFFLINE=1`` is set. That variable is a floor on the
         process, and it downgrades a context construction from "refresh"
-        to "resolve what is already here" — but provisioning has no such
+        to "resolve what is already here", but provisioning has no such
         second mode, because reaching the network *is* the call. So it
         refuses rather than ignoring the assertion, naming the variable.
         Build against an already-provisioned directory with
         :func:`initialize` and ``refresh=False`` instead, or unset the
         variable for the process that must provision.
     RuntimeError
-        If a kernel fetch was attempted and failed — a 404 from an upstream
+        If a kernel fetch was attempted and failed: a 404 from an upstream
         that rotated or withdrew a pinned kernel, a refused connection, a
         mid-transfer failure. The message leads with ``"Data download
         failed: "`` and carries the request context (``GET <url>: ...``),
         so the kernel that could not be fetched is named by its URL. The
-        remedy is connectivity, or — when the URL 404s — staging that file
+        remedy is connectivity, or, when the URL 404s, staging that file
         by hand into ``data_dir``, or moving to a release whose kernel pin
         is still served. Retrying this call does not help, and neither does
         local file repair: nothing is wrong on disk.
     """
-    # Prefer installed B612 data packages — symlink the kernels they ship into
+    # Prefer installed B612 data packages: symlink the kernels they ship into
     # the data dir (no network) and let the engine fetch only the remainder.
     if data_dir is None:
         b612 = _discover_b612_data()

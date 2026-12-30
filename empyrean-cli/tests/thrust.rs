@@ -5,7 +5,7 @@
 //! and changes propagation: the thrusted trajectory diverges from the
 //! identical ballistic orbit. A second test asserts a thrust file still
 //! carrying the removed `correction_covariances` field is refused by name
-//! as a loud, non-zero-exit CLI error — never silently dropped.
+//! as a loud, non-zero-exit CLI error, never silently dropped.
 //!
 //! Needs kernels (`EMPYREAN_DATA_DIR` or `~/.empyrean/data`) + the
 //! `libempyrean` dylib. If the ballistic reference propagation can't run
@@ -75,7 +75,7 @@ fn write_input_orbit(dir: &Path) -> PathBuf {
 }
 
 /// Final propagated Cartesian position read back from a `states.json`
-/// written by the CLI (uses the wrapper's own reader — no hand-parsing).
+/// written by the CLI (uses the wrapper's own reader, no hand-parsing).
 fn final_position(states_json: &Path) -> [f64; 3] {
     let batch = empyrean::read_orbits_json(states_json).expect("read states.json");
     let e = batch
@@ -102,7 +102,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// A ConstantRTN thrust file (strong burn) with a Δv correction — the
+/// A ConstantRTN thrust file (strong burn) with a Δv correction, the
 /// full input schema, mirroring the wrapper's
 /// `propagate_with_thrust_perturbs_trajectory` scenario.
 const THRUST_JSON: &str = r#"{
@@ -116,14 +116,14 @@ const THRUST_JSON: &str = r#"{
         "sharpness": 100.0,
         "central_body": 10
     }],
-    "dv_corrections": [[0.0, 0.0, 0.0]]
+    "dv_corrections": [[0.0, 0.0, 0.0]],
+    "dv_frame": "icrf"
 }"#;
 
 #[test]
 fn propagate_with_thrust_json_perturbs_trajectory() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping propagate_with_thrust_json_perturbs_trajectory: no data dir");
-        return;
+        panic!("cannot run propagate_with_thrust_json_perturbs_trajectory: no data dir");
     };
     let data_dir = data_dir.to_str().unwrap().to_string();
 
@@ -154,12 +154,11 @@ fn propagate_with_thrust_json_perturbs_trajectory() {
         "json",
     ]);
     if !ballistic.status.success() {
-        eprintln!(
-            "skipping propagate_with_thrust_json_perturbs_trajectory: ballistic propagate failed \
+        panic!(
+            "cannot run propagate_with_thrust_json_perturbs_trajectory: ballistic propagate failed \
              (likely missing kernels)\n{}",
             String::from_utf8_lossy(&ballistic.stderr)
         );
-        return;
     }
 
     // Identical orbit, now with the thrust file attached.
@@ -203,8 +202,7 @@ fn propagate_with_thrust_json_perturbs_trajectory() {
 #[test]
 fn thrust_removed_correction_covariances_field_is_refused() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping thrust_removed_correction_covariances_field_is_refused: no data dir");
-        return;
+        panic!("cannot run thrust_removed_correction_covariances_field_is_refused: no data dir");
     };
     let data_dir = data_dir.to_str().unwrap().to_string();
 
@@ -215,7 +213,7 @@ fn thrust_removed_correction_covariances_field_is_refused() {
     // A per-correction burn prior rides the orbit's packed joint now, so the
     // thrust file's old `correction_covariances` carrier is gone. A stale
     // file still naming it must reach the CLI as a non-zero exit + named
-    // refusal (`deny_unknown_fields`) — never silently dropped.
+    // refusal (`deny_unknown_fields`), never silently dropped.
     let stale_json = r#"{
         "arcs": [{
             "start_mjd": 59000.0,
@@ -250,8 +248,7 @@ fn thrust_removed_correction_covariances_field_is_refused() {
         "json",
     ]);
     if !ballistic.status.success() {
-        eprintln!("skipping thrust_removed_correction_covariances_field_is_refused: no kernels");
-        return;
+        panic!("cannot run thrust_removed_correction_covariances_field_is_refused: no kernels");
     }
 
     let out = run_cli(&[

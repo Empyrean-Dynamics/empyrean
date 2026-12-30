@@ -78,6 +78,13 @@ class ADESObservations(qv.Table):
     rms_ra = qv.Float64Column(nullable=True)  # arcsec
     rms_dec = qv.Float64Column(nullable=True)  # arcsec
     rms_corr = qv.Float64Column(nullable=True)  # correlation [-1, 1]
+    # The time's two errors, which the fit carries into each row's weight
+    # through the object's sky rate: the random clock error (ADES ``rmsTime``,
+    # seconds) and the stated stamp's precision (ADES ``precTime``, millionths
+    # of a day). Null when the row states none; a stated value must be finite
+    # and positive, or the fit refuses the row by name.
+    rms_time = qv.Float64Column(nullable=True)
+    prec_time = qv.Float64Column(nullable=True)
 
     # ── Astrometric catalog ──────────────────────────
     ast_cat = qv.LargeStringColumn(nullable=True)
@@ -97,6 +104,20 @@ class ADESObservations(qv.Table):
     n_stars = qv.Int32Column(nullable=True)
     notes = qv.LargeStringColumn(nullable=True)
     remarks = qv.LargeStringColumn(nullable=True)
+
+    # ── Archive and submission (ADES; the fit reads none of them but
+    #    ``deprecated``) ──────────────────────────────
+    trk_mpc = qv.LargeStringColumn(nullable=True)  # the MPC's tracklet grouping
+    prec_ra = qv.Float64Column(nullable=True)  # precision of RA, seconds of time
+    prec_dec = qv.Float64Column(nullable=True)  # precision of Dec, arcsec
+    unc_time = qv.Float64Column(nullable=True)  # systematic clock error, seconds
+    reference = qv.LargeStringColumn(nullable=True)  # ADES ``ref``: the publication
+    disc = qv.LargeStringColumn(nullable=True)  # discovery flag ("*" or "+")
+    sub_frm = qv.LargeStringColumn(nullable=True)  # frame first submitted in
+    sub_fmt = qv.LargeStringColumn(nullable=True)  # format first submitted in
+    # The MPC's deprecation mark ("X"): a row that states one is never fitted;
+    # it comes back as a named, unselected row (reason ``deprecated_observation``).
+    deprecated = qv.LargeStringColumn(nullable=True)
 
     # ── Selection helpers ────────────────────────────────
 

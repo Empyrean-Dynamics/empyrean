@@ -9,8 +9,8 @@ the offline unit suite in ``test_uncertainty_methods.py``.
 The object comes back in the **cometary** representation (SBDB
 convention), which used to surface a distinct, deeper engine limitation:
 the sigma-point path silently skipped non-Cartesian input orbits and left
-a first-order (linear) covariance in place. That is fixed engine-side —
-sigma points are constructed in native element space — so the cometary
+a first-order (linear) covariance in place. That is fixed engine-side:
+sigma points are constructed in native element space, so the cometary
 path is now asserted directly rather than xfailed. The Cartesian orbit derived from the same SBDB
 record is kept as a second, independent check of the same property.
 """
@@ -43,7 +43,7 @@ def sbdb_orbit():
     empyrean.initialize()
     try:
         orb = empyrean.query_sbdb([_TARGET])
-    except Exception as e:  # noqa: BLE001 — any network/parse failure → skip
+    except Exception as e:  # any network/parse failure → skip  # noqa: BLE001
         pytest.skip(f"SBDB query for {_TARGET} unavailable: {type(e).__name__}: {e}")
     if orb.coordinates.covariance is None:
         pytest.skip(f"SBDB record for {_TARGET} carries no covariance")
@@ -114,7 +114,7 @@ def _assert_sigma_point_is_not_linear(res_fo, res_sp) -> None:
     resampled values rather than the linear ones under a new label.
 
     Asserting the tag alone cannot distinguish a working sigma-point path
-    from a mislabelled first-order one — the covariance has to be shown
+    from a mislabelled first-order one; the covariance has to be shown
     to differ. The correction is genuine but small on a well-determined
     orbit over a short arc, so this checks the covariance moved at all
     and stayed finite, without pinning a magnitude that would re-baseline
@@ -131,14 +131,14 @@ def _assert_sigma_point_is_not_linear(res_fo, res_sp) -> None:
         )
         assert not np.array_equal(a, b), (
             f"sigma-point covariance is bit-identical to the first-order one at "
-            f"epoch {i} — tagged 'sigma_point' but never resampled"
+            f"epoch {i}: tagged 'sigma_point' but never resampled"
         )
 
 
 def test_sbdb_cartesian_sigma_point_is_genuine(sbdb_orbit_cartesian, sbdb_grid) -> None:
     """On a Cartesian orbit derived from the SBDB record, SIGMA_POINT
     produces a genuine, provenance-tagged sample covariance distinct from
-    the linear first-order one — the fix's core value."""
+    the linear first-order one, the fix's core value."""
     res_fo = empyrean.propagate(
         sbdb_orbit_cartesian,
         Epochs.from_mjd(sbdb_grid, scale="tdb"),
@@ -158,7 +158,7 @@ def test_sbdb_cartesian_sigma_point_is_genuine(sbdb_orbit_cartesian, sbdb_grid) 
 
 def test_agm_fires_and_labels_on_a_synthetic_earth_encounter() -> None:
     """GaussianMixture (AGM) in ``compute_impact_probabilities`` fires and
-    labels correctly on a SYNTHETIC Earth-encounter orbit — the firing case
+    labels correctly on a SYNTHETIC Earth-encounter orbit, the firing case
     the heliocentric offline fixtures in ``test_impact`` cannot reach (no
     encounter → empty table), reached here with no network query and no
     bug-report object.
@@ -172,7 +172,7 @@ def test_agm_fires_and_labels_on_a_synthetic_earth_encounter() -> None:
     (κ ≈ 9.5 at ×1e6, an 3-component mixture, ``ip_agm`` ≈ 3e-3). The tag-5
     row must:
 
-    1. be labelled ``"gaussian_mixture"`` — NOT silently relabelled
+    1. be labelled ``"gaussian_mixture"``, NOT silently relabelled
        ``"first_order"`` as it was before the ``method_from_tag`` readback
        fix (``empyrean/src/impact.rs``); the paired ``first_order`` row with
        a distinct label proves the tag is not collapsed in the round-trip;
@@ -183,7 +183,7 @@ def test_agm_fires_and_labels_on_a_synthetic_earth_encounter() -> None:
     Offline: needs the local SPICE kernels (``EMPYREAN_DATA_DIR``), no SBDB.
     """
     empyrean.initialize()
-    # Synthetic Earth-impactor from the validation parity manifest — a
+    # Synthetic Earth-impactor from the validation parity manifest, a
     # constructed fixture, never a real or bug-report object.
     epoch = 54746.0
     state = [
@@ -195,7 +195,7 @@ def test_agm_fires_and_labels_on_a_synthetic_earth_encounter() -> None:
         -0.0008295684050048718,
     ]
     base_diag = np.array([1e-12, 1e-12, 1e-12, 1e-16, 1e-16, 1e-16])
-    # ×1e6 puts the encounter's nonlinearity at κ ≈ 9.5 — well above the
+    # ×1e6 puts the encounter's nonlinearity at κ ≈ 9.5, well above the
     # ~κ=1 firing threshold measured above, so the firing is robust to the
     # ~1e-10 platform spread in the SPICE-backed propagation.
     cov = np.diag(base_diag * 1e6)
@@ -221,10 +221,10 @@ def test_agm_fires_and_labels_on_a_synthetic_earth_encounter() -> None:
         end_epoch=Epochs.from_mjd([54748.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER, GaussianMixture()],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     df = ips.to_dataframe()
     labels = set(df["method"].tolist())
-    # Distinct, correct labels — the tag is not collapsed in the round-trip.
+    # Distinct, correct labels; the tag is not collapsed in the round-trip.
     assert "gaussian_mixture" in labels, f"tag-5 row mislabelled; got {labels}"
     assert "first_order" in labels, f"first_order row missing; got {labels}"
 
@@ -240,7 +240,7 @@ def test_agm_fires_and_labels_on_a_synthetic_earth_encounter() -> None:
 
 def test_sbdb_cometary_sigma_point_is_genuine(sbdb_orbit, sbdb_grid) -> None:
     """The SBDB (cometary) sigma-point path, which is the workflow a user
-    actually runs — ``query_sbdb`` returns cometary orbits.
+    actually runs: ``query_sbdb`` returns cometary orbits.
 
     This was a strict-xfail guard for the case where the engine silently
     skipped non-Cartesian input and left a first-order covariance in
@@ -280,15 +280,15 @@ def test_sbdb_generate_ephemeris_sampling_is_the_engines_call(
     The record as queried carries a Cometary primary coordinate. The one
     cause this test pins: villeneuve #264 samples a non-Cartesian primary
     (Cometary, Keplerian, Spherical) in its OWN representation, so the
-    sampled sky path now DELIVERS for it — ephemeris rows and a per-orbit
-    ``DELIVERED`` outcome — instead of returning an empty ephemeris (the old
+    sampled sky path now DELIVERS for it, ephemeris rows and a per-orbit
+    ``DELIVERED`` outcome, instead of returning an empty ephemeris (the old
     uncovered-Cometary residue) or refusing by name. Apophis's SBDB
-    element-space covariance is wide enough that the sampled sky moment over
-    a year is not positive-definite, so the per-row sky covariance is
-    *withheld* and the reason rides ``EphemerisResult.warnings`` while the
-    ephemeris rows themselves are still delivered — delivery with a named,
-    withheld covariance, never a silent empty table. A future engine that
-    returns to an empty ephemeris or a by-name refusal for a Cometary
+    element-space covariance used to be wide enough that the sampled sky
+    moment was not positive-definite and the per-row sky covariance was
+    withheld with a named warning; the engine now delivers a finite sampled
+    sky covariance for it, and this test pins that, no warning raised. A
+    future engine that returns to an empty ephemeris, a by-name refusal or a
+    withheld covariance for a Cometary
     primary is caught here. The SAME record as a Cartesian orbit, whose
     propagated-to-epoch covariance is well conditioned, delivers a finite
     sky covariance that is not the first-order projection.
@@ -297,8 +297,7 @@ def test_sbdb_generate_ephemeris_sampling_is_the_engines_call(
 
     # Cometary primary under a sampling method: the engine samples it in its
     # own representation and DELIVERS. Rows + a `delivered` outcome come
-    # through; the wide element-space cloud's sky moment is not
-    # positive-definite, so the covariance is withheld with a named warning.
+    # through with a finite sampled sky covariance.
     for method in (UncertaintyMethod.SIGMA_POINT, MonteCarlo(n_samples=64, seed=7)):
         eph = empyrean.generate_ephemeris(sbdb_orbit, observers, uncertainty_method=method)
         assert len(eph.ephemeris) == len(sbdb_grid), (
@@ -310,16 +309,23 @@ def test_sbdb_generate_ephemeris_sampling_is_the_engines_call(
             f"{eph.status.outcome.to_pylist()}"
         )
         assert eph.status.outcome[0].as_py() == OrbitOutcome.DELIVERED.value
-        assert any("CovarianceWithheld" in w for w in eph.warnings), (
-            f"{method}: a withheld sampled covariance must be named in warnings; "
-            f"got {eph.warnings!r}"
+        # Old: the wide element-space cloud's sky moment was not positive
+        # definite, so the covariance was withheld with a named warning
+        # ("covariance_withheld" ... "not positive-definite"). New: the engine
+        # delivers a finite sampled sky covariance at both rows and raises no
+        # such warning. Source: measured through the distribution on this
+        # SBDB record (SIGMA_POINT and MonteCarlo(64, seed 7), two epochs).
+        cov = eph.ephemeris.coordinates.covariance
+        assert cov is not None, f"{method}: the sampled sky covariance column is missing"
+        m = cov.to_matrix()
+        assert m.shape[0] == len(sbdb_grid) and np.isfinite(m).all(), (
+            f"{method}: the sampled sky covariance must be delivered and finite"
         )
-        assert any("not positive-definite" in w for w in eph.warnings), (
-            f"{method}: the withheld-covariance warning must name the reason "
-            f"(sky moment not positive-definite); got {eph.warnings!r}"
+        assert "covariance_withheld" not in eph.warnings.kind.to_pylist(), (
+            f"{method}: a delivered covariance carries no withheld warning"
         )
 
-    # Cartesian primary: delivered — a finite sampled sky covariance distinct
+    # Cartesian primary: delivered, a finite sampled sky covariance distinct
     # from the first-order projection.
     def sky(method):
         cov = empyrean.generate_ephemeris(

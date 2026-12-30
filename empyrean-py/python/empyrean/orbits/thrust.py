@@ -3,7 +3,7 @@ parameters for low-thrust / finite-burn propagation.
 
 These dataclasses are the Python mirror of the engine's thrust surface.
 Attach a :class:`ThrustParams` to an orbit at propagation time via the
-``thrust_arcs`` keyword of :func:`empyrean.propagate` — one entry per
+``thrust_arcs`` keyword of :func:`empyrean.propagate`, one entry per
 orbit, positionally aligned with the orbit batch (pass ``None`` for the
 gravity / non-grav-only orbits). Field names, units, and semantics match
 the engine one-for-one so a thrust arc round-trips without renaming or
@@ -49,7 +49,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from empyrean.coordinates.enums import Origin
+from empyrean.coordinates.enums import Frame, Origin
 from empyrean.coordinates.epoch import _scale_str
 
 __all__ = [
@@ -60,6 +60,29 @@ __all__ = [
     "ThrustParams",
     "VelocityTangent",
 ]
+
+
+def _thrust_frame(value: object, what: str) -> str:
+    """Normalize a thrust frame to ``"icrf"`` or ``"ecliptic_j2000"``.
+
+    A thrust record states the frame of every direction it carries, with no
+    default: the same components point two ways in the two frames. Accepts a
+    :class:`~empyrean.Frame` or a case-insensitive string (``"eclipticj2000"``
+    is read as ``"ecliptic_j2000"``); any other frame, ``None`` included, is
+    refused by name.
+    """
+    if isinstance(value, Frame):
+        value = value.value
+    if isinstance(value, str):
+        text = value.lower().replace("-", "_")
+        if text == "icrf":
+            return "icrf"
+        if text in ("ecliptic_j2000", "eclipticj2000"):
+            return "ecliptic_j2000"
+    raise ValueError(
+        f"{what} must be 'icrf' or 'ecliptic_j2000' (a thrust record has no default "
+        f"frame, and a frame that turns with the Earth has no fixed axes); got {value!r}"
+    )
 
 
 @dataclass(frozen=True)
@@ -92,10 +115,20 @@ class VelocityTangent:
 
 @dataclass(frozen=True)
 class InertialFixed:
-    """Fixed direction in the inertial frame (normalized internally)."""
+    """Fixed direction in an inertial frame (normalized internally).
+
+    The frame is required: the same components point two ways in ICRF and in
+    the ecliptic. ``InertialFixed(direction=(x, y, z), frame="icrf")``.
+    """
 
     direction: tuple[float, float, float]
-    """Direction vector; normalized by the engine."""
+    """Direction vector, components in :attr:`frame`; normalized by the engine."""
+    frame: str
+    """The frame :attr:`direction` is stated in: ``"icrf"`` or
+    ``"ecliptic_j2000"`` (a :class:`~empyrean.Frame` is accepted). No default."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "frame", _thrust_frame(self.frame, "InertialFixed.frame"))
 
 
 # The steering law is one of the three variants above. The Python class
@@ -133,7 +166,7 @@ class ThrustArc:
     central_body: Origin
     """Central body for the RTN / velocity-tangent frame reference. The
     spacecraft state is expressed relative to this body before the thrust
-    direction is computed — e.g. ``Origin.EARTH`` for geocentric arcs,
+    direction is computed, e.g. ``Origin.EARTH`` for geocentric arcs,
     ``Origin.SUN`` for heliocentric ones."""
     isp_s: float | None = None
     r"""Specific impulse in seconds. When set, mass depletes linearly
@@ -153,15 +186,29 @@ class ThrustParams:
     :math:`\\Delta v` targeting corrections.
 
     Arc / correction length mismatches surface loudly as an exception
-    during propagation — never silently repaired or dropped. The burn
+    during propagation, never silently repaired or dropped. The burn
     prior rides the orbit's packed joint covariance.
     """
 
     arcs: list[ThrustArc]
     """Ordered list of thrust arcs. May overlap in time."""
     dv_corrections: list[tuple[float, float, float]] = field(default_factory=list)
-    r"""Per-arc :math:`\Delta v` corrections (AU/day) for targeting,
+    r"""Per-arc :math:`\Delta v` corrections (au/day) for targeting,
     positional with :attr:`arcs`. Each is applied as a constant inertial
     acceleration during its arc's window; when seeded as Jet variables it
     provides :math:`\partial\text{state}/\partial\Delta v`. Empty = no
     corrections."""
+    dv_frame: str | None = None
+    r"""The frame :attr:`dv_corrections` are stated in: ``"icrf"`` or
+    ``"ecliptic_j2000"``. Required whenever :attr:`dv_corrections` is not
+    empty, with no default: a correction is a different acceleration in space
+    in the two frames. A fit states the frame of the corrections it returns."""
+
+    def __post_init__(self) -> None:
+        if self.dv_frame is not None:
+            self.dv_frame = _thrust_frame(self.dv_frame, "ThrustParams.dv_frame")
+        elif self.dv_corrections:
+            raise ValueError(
+                "ThrustParams.dv_frame is required with dv_corrections: state the frame "
+                "the corrections are in, 'icrf' or 'ecliptic_j2000' (there is no default)"
+            )

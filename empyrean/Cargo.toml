@@ -19,7 +19,7 @@ categories = ["science", "aerospace::simulation", "api-bindings"]
 # Ship only the wrapper sources, the per-crate README + LICENSE, and
 # the docs.rs KaTeX header. Sibling Rust crates (`empyrean-sys`,
 # `empyrean-c`, `empyrean-cli`, `empyrean-py`) and the validation
-# runners are excluded — this crate is the documented public Rust
+# runners are excluded; this crate is the documented public Rust
 # surface, not the workspace as a whole. Cargo's `include` rejects
 # paths outside the crate directory, so anything we want shipped has
 # to live under `empyrean/`.
@@ -53,4 +53,9 @@ empyrean-sys = { path = "../empyrean-sys", version = "0.12.0-rc.0" }
 # identical inputs (the chaotic impactor amplifies 1-ULP differences).
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# The event-file test reads the parquet it wrote, at the same version the
+# writer uses.
+arrow = "58"
+parquet = "58"
+csv = "1"
 rusty-hook = "^0.11.2"

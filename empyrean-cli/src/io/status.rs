@@ -2,7 +2,7 @@
 //! `ephemeris`).
 //!
 //! The engine carries a per-input-orbit delivery verdict: one orbit's
-//! failure no longer ends a batch — the failing orbit is recorded and
+//! failure no longer ends a batch; the failing orbit is recorded and
 //! every other orbit delivers its rows. These helpers surface that verdict
 //! the way `determine` surfaces its fit summary: a status table the
 //! operator reads on stderr, and a status file written beside the
@@ -43,7 +43,7 @@ pub struct OrbitStatusRow {
     pub first_row: Option<usize>,
     /// Delivered row count for this orbit (`0` for a failed orbit, and also
     /// `0` for a delivered orbit whose marker stop fired before its first
-    /// requested epoch — delivery is `status`, never this count).
+    /// requested epoch; delivery is `status`, never this count).
     pub num_rows: usize,
 }
 
@@ -113,10 +113,10 @@ pub fn report_status(rows: &[OrbitStatusRow]) {
     }
 }
 
-/// Minimal JSON string escaping — quotes, backslash, and the control
+/// Minimal JSON string escaping: quotes, backslash, and the control
 /// characters a failure message can carry. Enough for the engine's
 /// single-line failure text; the CLI has no JSON serializer dependency.
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
         match c {

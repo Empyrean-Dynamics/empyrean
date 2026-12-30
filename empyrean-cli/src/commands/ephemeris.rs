@@ -4,10 +4,11 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use super::determine::batch_exit_code;
-use super::{DataOptions, load_context};
-use crate::ForceModel;
+use super::engine_args::{FlightArgs, SpkArgs};
+use super::{DataOptions, load_context_with_spk};
 use crate::io::output::OutputFormat;
-use crate::io::{orbit_input, output, status};
+use crate::io::{orbit_input, output, status, warnings};
+use crate::{ForceModel, UncertaintyMethodArg};
 
 /// Why there is no `--compute-stm` here.
 ///
@@ -18,40 +19,22 @@ use crate::io::{orbit_input, output, status};
 /// for those rows**: `write_ephemeris` serializes `entries` only, and
 /// nothing here reads `sensitivity`. Exposing the flag would accept the
 /// request, pay for the hyperdual integration, and then discard every
-/// partial it produced — accept-and-drop, the exact defect class the ABI
+/// partial it produced, accept-and-drop, the exact defect class the ABI
 /// work removed.
 ///
-/// It is also outside this command's established surface: `ephemeris`
-/// exposes exactly one propagation knob (`--force-model`) and no sibling
-/// propagation knobs at all, so `--compute-stm` would be new surface
-/// rather than parity with an existing pattern. Subsetting is allowed;
-/// inventing a knob whose output has nowhere to go is not.
+/// # SB441-N16 bodies
 ///
-/// Adding it is a two-part change: an output channel for the sensitivity
-/// rows (writer + `--out-dir` file) *and* the flag, landed together. That
-/// writer would serialize `EphemerisResult::sensitivity` as it arrives —
-/// in observer-input order, row for row with the `entries` this command
-/// already writes.
-///
-/// # Known gap: SB441-N16 bodies
-///
-/// `ephemeris_overlap_policy` is subsetted out for the same reason, and
-/// unlike `--compute-stm` its absence costs a capability rather than a
-/// detail: an SB441-N16 body (1 Ceres, 2 Pallas, 4 Vesta, …) at Standard
-/// tier is both the target and one of its own perturbers, and generating
-/// its ephemeris needs either `EXCLUDE_AND_INTEGRATE` or an explicit
-/// exclusion — neither of which this command can express. So
-/// `empyrean ephemeris --object-id 1` fails, with no in-CLI remedy; use
-/// the Python, Rust, or C channel for those sixteen bodies. Closing it
-/// means growing this command's propagation surface deliberately, not
-/// bolting on one flag.
+/// An SB441-N16 body (1 Ceres, 2 Pallas, 4 Vesta, ...) at Standard tier is
+/// both the target and one of its own perturbers. Name it with
+/// `--exclude-perturber asteroid_1` (the perturber set then leaves it out) to
+/// generate its ephemeris.
 ///
 /// # Exit code
 ///
 /// The batch's verdict, shared with `propagate` and `determine`: 0 when
 /// every orbit delivered an ephemeris, 3 when some delivered and some
 /// failed, 4 when the batch ran but none delivered. A per-orbit failure
-/// does not end the batch — the failing orbit is named on stderr with its
+/// does not end the batch; the failing orbit is named on stderr with its
 /// reason and recorded in the status table, while the others still deliver.
 #[derive(clap::Args)]
 pub struct EphemerisArgs {
@@ -66,21 +49,37 @@ pub struct EphemerisArgs {
     /// MPC observatory codes (comma-separated). States are computed in
     /// the ICRF / SSB construction basis, which is what ephemeris
     /// generation requires; the basis is not selectable here.
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', required = true)]
     pub observers: Vec<String>,
 
     /// Observation epoch (MJD), interpreted in the scale given by `--scale`.
-    #[arg(long)]
+    #[arg(long, value_parser = super::finite_mjd)]
     pub epoch: f64,
 
-    /// Time scale of `--epoch` (`utc` or `tdb`). Required: an MJD carries no
-    /// scale, so it is stated rather than assumed.
+    /// Time scale of `--epoch` (`utc`, `ut` or `tdb`). Required: an MJD
+    /// carries no scale, so it is stated rather than assumed. `ut` is an
+    /// observation stamp before 1960-01-01 (a UTC stamp before it, and a UT
+    /// stamp at or after it, are refused by name); the observer keeps the
+    /// stamp, and the Earth's rotation reads it as UT1.
     #[arg(long, value_enum)]
-    pub scale: crate::TimeScaleArg,
+    pub scale: EphemerisScale,
 
     /// Force model tier.
     #[arg(long, default_value = "standard")]
     pub force_model: ForceModel,
+
+    /// Uncertainty method of the sky covariance.
+    #[arg(long, value_enum, default_value_t = UncertaintyMethodArg::FirstOrder)]
+    pub uncertainty_method: UncertaintyMethodArg,
+
+    /// The method's samples and seed, the integrator tolerance and the
+    /// perturbers to leave out.
+    #[command(flatten)]
+    pub flight: FlightArgs,
+
+    /// Extra SPK kernels.
+    #[command(flatten)]
+    pub spk: SpkArgs,
 
     /// Output directory.
     #[arg(long, default_value = ".")]
@@ -89,24 +88,79 @@ pub struct EphemerisArgs {
     /// Output file format.
     #[arg(long, value_enum, default_value_t = OutputFormat::Parquet)]
     pub format: OutputFormat,
+
+    /// Form the expansion index of every sky row, under every uncertainty
+    /// method. Off by default, so a default run does not pay
+    /// for a second-order run; without it a row's index reads "no curvature
+    /// propagated". The index says whether the first-order sky covariance
+    /// still describes where the object can be; forming it costs one extra
+    /// second-order propagation of each orbit. No value changes. Runs
+    /// in-process; the daemon fast path is skipped when this is set.
+    #[arg(long)]
+    pub assess_expansion_validity: bool,
+}
+
+/// The scale of `--epoch`: the two of every other command, and `ut` for a
+/// stamp before 1960.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum EphemerisScale {
+    Utc,
+    Ut,
+    Tdb,
+}
+
+/// The ephemeris config a command line asks for; the daemon builds its own
+/// from the same function.
+pub fn ephemeris_config(
+    force_model: empyrean::ForceModelTier,
+    method: UncertaintyMethodArg,
+    flight: &FlightArgs,
+    assess_expansion_validity: bool,
+) -> Result<empyrean::EphemerisConfig> {
+    let mut config = empyrean::EphemerisConfig::with_force_model(force_model);
+    config.propagation.uncertainty_method = flight.method(method)?;
+    flight.apply(&mut config.propagation)?;
+    config.propagation.assess_expansion_validity = assess_expansion_validity;
+    Ok(config)
 }
 
 pub fn run(data: &DataOptions, args: EphemerisArgs) -> Result<()> {
+    // Refuse a contradictory option before anything expensive.
+    let config = ephemeris_config(
+        args.force_model.to_empyrean(),
+        args.uncertainty_method,
+        &args.flight,
+        args.assess_expansion_validity,
+    )?;
     // The requested instant, in the caller's scale; the engine works in TDB,
-    // so convert once here at the CLI boundary.
-    let target = args.scale.epoch(args.epoch);
-    let epoch_mjd_tdb = target
-        .mjd_tdb()
-        .context("could not interpret --epoch in the given --scale")?;
-    // Try daemon first — unless a strict-offline context was requested,
-    // which a running daemon's already-built context cannot honour.
-    if data.daemon_eligible() {
+    // so convert once here at the CLI boundary. A UT stamp is converted by
+    // the engine, when the observers are built from it.
+    let ut_stamp = args.scale == EphemerisScale::Ut;
+    let target = match args.scale {
+        EphemerisScale::Utc => Some(crate::TimeScaleArg::Utc.epoch(args.epoch)),
+        EphemerisScale::Tdb => Some(crate::TimeScaleArg::Tdb.epoch(args.epoch)),
+        EphemerisScale::Ut => None,
+    };
+    let epoch_mjd_tdb = match target {
+        Some(t) => t
+            .mjd_tdb()
+            .context("could not interpret --epoch in the given --scale")?,
+        None => f64::NAN,
+    };
+    // Try daemon first, unless a strict-offline context was requested,
+    // which a running daemon's already-built context cannot honour. A UT
+    // stamp is built from the stamp, which the daemon's TDB request carries
+    // no way to say, so it runs in-process.
+    if data.daemon_eligible() && !ut_stamp && !args.assess_expansion_validity && !args.spk.is_set()
+    {
         let request = crate::daemon::protocol::Request::Ephemeris {
             object_ids: args.object_ids.clone(),
             input_path: args.input.as_ref().map(|p| p.display().to_string()),
             observers: args.observers.clone(),
             epoch: epoch_mjd_tdb,
             force_model: args.force_model.as_str().to_string(),
+            uncertainty_method: args.uncertainty_method.as_str().to_string(),
+            flight: args.flight.clone(),
             out_dir: args.out_dir.display().to_string(),
             format: super::propagate::format_to_str(args.format).into(),
         };
@@ -121,15 +175,21 @@ pub fn run(data: &DataOptions, args: EphemerisArgs) -> Result<()> {
     }
 
     // In-process fallback.
-    let ctx = load_context(data)?;
+    let ctx = load_context_with_spk(data, &args.spk)?;
 
-    let batch = orbit_input::load_orbits(&args.object_ids, &args.input)?;
+    let mut batch = orbit_input::load_orbits(&args.object_ids, &args.input)?;
+    // The rows carry the orbit's own id and object id, not a position.
+    orbit_input::attach_ids(&mut batch);
 
     let obs_refs: Vec<&str> = args.observers.iter().map(|s| s.as_str()).collect();
+    let at = match target {
+        Some(t) => empyrean::ObserverEpoch::Tdb(t.mjd_tdb()?),
+        None => empyrean::ObserverEpoch::Ut(args.epoch),
+    };
     let observers = ctx
-        .get_observers(
+        .get_observers_at(
             &obs_refs,
-            &[target],
+            &[at],
             // The construction basis: these observers go straight into
             // ephemeris generation, which requires it.
             empyrean::Frame::ICRF,
@@ -144,7 +204,6 @@ pub fn run(data: &DataOptions, args: EphemerisArgs) -> Result<()> {
 
     eprintln!("Generating ephemeris for {} orbit(s)...", batch.len());
     let t1 = Instant::now();
-    let config = empyrean::EphemerisConfig::with_force_model(args.force_model.to_empyrean());
     // Keep the whole result: its per-orbit `outcomes` are the delivery
     // verdict a failed orbit is carried in, not just the delivered entries.
     let result = ctx
@@ -159,10 +218,28 @@ pub fn run(data: &DataOptions, args: EphemerisArgs) -> Result<()> {
     // shorter ephemeris file.
     let status_rows = status::status_rows(&result.outcomes, &batch.orbit_ids);
     status::report_status(&status_rows);
+    warnings::report_warnings(&result.warnings);
 
     eprintln!("\n  Output: {}/", args.out_dir.display());
-    output::write_ephemeris(&args.out_dir, "ephemeris", entries, args.format)?;
-    status::write_status(&args.out_dir, "status", &status_rows, args.format)?;
+    let mut writes = output::WriteSet::default();
+    writes.attempt(output::write_ephemeris(
+        &args.out_dir,
+        "ephemeris",
+        entries,
+        args.format,
+    ));
+    writes.attempt(status::write_status(
+        &args.out_dir,
+        "status",
+        &status_rows,
+        args.format,
+    ));
+    writes.attempt(warnings::write_warnings(
+        &args.out_dir,
+        "warnings",
+        &result.warnings,
+    ));
+    writes.finish()?;
 
     eprintln!(
         "\n  Summary: {} orbit(s), {} observer(s), {} row(s)",
@@ -178,4 +255,34 @@ pub fn run(data: &DataOptions, args: EphemerisArgs) -> Result<()> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[derive(clap::Parser)]
+    struct Harness {
+        #[command(flatten)]
+        args: EphemerisArgs,
+    }
+
+    /// Off by default; `--assess-expansion-validity` parses as a bare flag.
+    #[test]
+    fn the_expansion_switch_is_off_by_default_and_parses_when_given() {
+        let base = [
+            "ephemeris",
+            "--observers",
+            "500",
+            "--epoch",
+            "61000",
+            "--scale",
+            "tdb",
+        ];
+        assert!(!Harness::parse_from(base).args.assess_expansion_validity);
+        let mut argv = base.to_vec();
+        argv.push("--assess-expansion-validity");
+        assert!(Harness::parse_from(argv).args.assess_expansion_validity);
+    }
 }

@@ -3,18 +3,19 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use empyrean::{OrbitBatch, PropagationConfig, PropagationResult, UncertaintyMethod};
+use empyrean::{OrbitBatch, PropagationConfig, PropagationResult};
 
 use super::determine::batch_exit_code;
-use super::{DataOptions, load_context};
+use super::engine_args::{DenseArgs, FlightArgs, SpkArgs};
+use super::{DataOptions, load_context_with_spk};
 use crate::io::output::OutputFormat;
-use crate::io::{orbit_input, output, status};
+use crate::io::{auto, orbit_input, output, row_refusals, status, warnings};
 use crate::{ForceModel, UncertaintyMethodArg};
 
 /// Propagate orbits to a target epoch.
 ///
 /// Batch-first: every input orbit is propagated and accounted for. A
-/// per-orbit failure does not end the batch — the failing orbit is named on
+/// per-orbit failure does not end the batch; the failing orbit is named on
 /// stderr with its reason and recorded in the status table, while the other
 /// orbits still deliver their states.
 ///
@@ -31,7 +32,7 @@ pub struct PropagateArgs {
     pub input: Option<PathBuf>,
 
     /// Target epoch (MJD), interpreted in the scale given by `--scale`.
-    #[arg(long)]
+    #[arg(long, value_parser = super::finite_mjd)]
     pub epoch: f64,
 
     /// Time scale of `--epoch` (`utc` or `tdb`). Required: an MJD carries no
@@ -48,6 +49,19 @@ pub struct PropagateArgs {
     #[arg(long, value_enum, default_value_t = UncertaintyMethodArg::FirstOrder)]
     pub uncertainty_method: UncertaintyMethodArg,
 
+    /// The method's samples and seed, the integrator tolerance and the
+    /// perturbers to leave out.
+    #[command(flatten)]
+    pub flight: FlightArgs,
+
+    /// Dense output through close approaches, written to `encounters`.
+    #[command(flatten)]
+    pub dense: DenseArgs,
+
+    /// Extra SPK kernels.
+    #[command(flatten)]
+    pub spk: SpkArgs,
+
     /// Output directory.
     #[arg(long, default_value = ".")]
     pub out_dir: PathBuf,
@@ -58,7 +72,7 @@ pub struct PropagateArgs {
 
     /// Print the resolved-kind tagged covariance series for each orbit
     /// (position 1σ, resolved kind, definiteness, solved width). Runs
-    /// in-process — the daemon fast path is skipped when this is set.
+    /// in-process; the daemon fast path is skipped when this is set.
     #[arg(long)]
     pub tagged_covariance: bool,
 
@@ -73,7 +87,7 @@ pub struct PropagateArgs {
     /// `{ "type": "velocity_tangent" }`, or `{ "type": "inertial_fixed",
     /// "direction": [x, y, z] }`; `central_body` is a NAIF body code
     /// (10 = Sun, 399 = Earth, 301 = Moon); `isp_s` omitted = constant
-    /// mass. Runs in-process — the daemon fast path is skipped when this
+    /// mass. Runs in-process; the daemon fast path is skipped when this
     /// is set so the thrust is never silently dropped.
     #[arg(long)]
     pub thrust_arcs: Option<PathBuf>,
@@ -81,19 +95,32 @@ pub struct PropagateArgs {
     /// Switch per-substep event detection off
     /// (`EventConfig::detection_enabled = false`).
     ///
-    /// The events file comes back empty and the propagation runs
-    /// measurably faster — 1.5x on a 64-orbit covariance-free batch —
+    /// The events file holds only the capture rows (they are read off the
+    /// integrated path, not detected), and the propagation runs
+    /// measurably faster, 1.5x on a 64-orbit covariance-free batch,
     /// because no observational detector is installed and the
     /// per-substep dispatch is skipped. The propagated states are
     /// unchanged: detection is observation, not dynamics. Runs
-    /// in-process — the daemon fast path is skipped when this is set, so
+    /// in-process; the daemon fast path is skipped when this is set, so
     /// the flag is never silently dropped.
     #[arg(long)]
     pub no_events: bool,
+
+    /// Form the expansion index of every row, under every uncertainty method.
+    /// Off by default: only `--uncertainty-method auto` forms it, so a default
+    /// run does not pay for a second-order run. The index says whether a row's
+    /// first-order covariance still describes the distribution; a method that
+    /// propagates no curvature (`first-order`, `sigma-point`, `monte-carlo`)
+    /// cannot form it from its own flight, so this costs one extra
+    /// second-order propagation of each orbit, and without it such a row's
+    /// index reads "no curvature propagated". No value changes. Runs
+    /// in-process; the daemon fast path is skipped when this is set.
+    #[arg(long)]
+    pub assess_expansion_validity: bool,
 }
 
 /// Astronomical unit in km (IAU 2012, exact). The tagged-covariance
-/// matrices are AU-based; position σ is reported in km.
+/// matrices are au-based; position σ is reported in km.
 const AU_KM: f64 = 149_597_870.7;
 
 /// Whether these arguments may be served by a running daemon.
@@ -104,11 +131,17 @@ const AU_KM: f64 = 149_597_870.7;
 /// `--tagged-covariance` (the daemon cannot stream the per-epoch
 /// series), `--thrust-arcs` (the burn would be dropped) and
 /// `--no-events` (detection would run anyway and the caller would be
-/// handed the events it asked not to pay for).
+/// handed the events it asked not to pay for), and
+/// `--assess-expansion-validity` (the daemon would not form the index).
 ///
 /// Lifted out of [`run`] so the predicate can be asserted directly.
 fn daemon_eligible(args: &PropagateArgs) -> bool {
-    !args.tagged_covariance && args.thrust_arcs.is_none() && !args.no_events
+    // `--spk` loads into a context, and a daemon's context is built once.
+    !args.spk.is_set()
+        && !args.tagged_covariance
+        && args.thrust_arcs.is_none()
+        && !args.no_events
+        && !args.assess_expansion_validity
 }
 
 /// The propagation config these arguments ask for.
@@ -116,26 +149,26 @@ fn daemon_eligible(args: &PropagateArgs) -> bool {
 /// Lifted out of [`run`] so the mapping from flags to engine config has
 /// exactly one definition and can be asserted directly, rather than
 /// re-derived by a test that would then be checking itself.
-fn propagation_config(args: &PropagateArgs) -> PropagationConfig {
-    PropagationConfig {
-        force_model: args.force_model.to_empyrean(),
-        uncertainty_method: args.uncertainty_method.to_empyrean(),
-        events: empyrean::EventConfig {
-            // `--no-events` is the negation, the way `--no-refresh` is
-            // the negation of `refresh`.
-            detection_enabled: !args.no_events,
-            ..empyrean::EventConfig::default()
-        },
-        ..PropagationConfig::default()
-    }
+fn propagation_config(args: &PropagateArgs) -> Result<PropagationConfig> {
+    let mut config = super::engine_args::propagation_config(
+        args.force_model.to_empyrean(),
+        args.uncertainty_method,
+        &args.flight,
+        &args.dense,
+    )?;
+    // `--no-events` is the negation, the way `--no-refresh` is the negation
+    // of `refresh`.
+    config.events.detection_enabled = !args.no_events;
+    config.assess_expansion_validity = args.assess_expansion_validity;
+    Ok(config)
 }
 
 pub fn run(data: &DataOptions, args: PropagateArgs) -> Result<()> {
     // Refuse an unserviceable flag pairing before anything expensive.
-    // The wrapper refuses it too, but only once a context is loaded —
+    // The wrapper refuses it too, but only once a context is loaded,
     // and making a caller wait half a minute to be told its flags
     // contradict each other is a worse way to say the same thing.
-    propagation_config(&args)
+    propagation_config(&args)?
         .validate()
         .context("--no-events is not compatible with this --uncertainty-method")?;
 
@@ -147,13 +180,13 @@ pub fn run(data: &DataOptions, args: PropagateArgs) -> Result<()> {
         .mjd_tdb()
         .context("could not interpret --epoch in the given --scale")?;
 
-    // Try daemon first — but only when neither the tagged-covariance
+    // Try daemon first, but only when neither the tagged-covariance
     // readback nor a thrust file is requested, and only when the caller
     // did not ask for a strict-offline context. The daemon protocol
     // returns a summary string and cannot stream the per-epoch series
     // (`--tagged-covariance`), and its wire request carries no thrust
     // fields, so `--thrust-arcs` must also fall through to the in-process
-    // path below — sending it to the daemon would silently drop the burn.
+    // path below; sending it to the daemon would silently drop the burn.
     // `--no-refresh` falls through for the same reason: a daemon already
     // holding a context built under its own policy cannot honour the
     // request, and serving it anyway would quietly ignore the flag.
@@ -167,6 +200,8 @@ pub fn run(data: &DataOptions, args: PropagateArgs) -> Result<()> {
             epoch: epoch_mjd_tdb,
             force_model: args.force_model.as_str().to_string(),
             uncertainty_method: args.uncertainty_method.as_str().to_string(),
+            flight: args.flight.clone(),
+            dense: args.dense.clone(),
             out_dir: args.out_dir.display().to_string(),
             format: format_to_str(args.format).into(),
         };
@@ -181,7 +216,7 @@ pub fn run(data: &DataOptions, args: PropagateArgs) -> Result<()> {
     }
 
     // In-process fallback.
-    let ctx = load_context(data)?;
+    let ctx = load_context_with_spk(data, &args.spk)?;
 
     let mut batch = orbit_input::load_orbits(&args.object_ids, &args.input)?;
 
@@ -204,7 +239,9 @@ pub fn run(data: &DataOptions, args: PropagateArgs) -> Result<()> {
         }
     }
 
-    let config = propagation_config(&args);
+    orbit_input::attach_ids(&mut batch);
+
+    let config = propagation_config(&args)?;
 
     eprintln!(
         "Propagating {} orbit(s) to MJD {:.1}...",
@@ -229,12 +266,64 @@ pub fn run(data: &DataOptions, args: PropagateArgs) -> Result<()> {
     // reported here rather than vanishing from a shorter states file.
     let status_rows = status::status_rows(&result.outcomes, &batch.orbit_ids);
     status::report_status(&status_rows);
+    warnings::report_warnings(&result.warnings);
+    auto::report_auto(&result, &batch.orbit_ids);
+    row_refusals::report_row_refusals(&result, &batch.orbit_ids);
 
     eprintln!("\n  Output: {}/", args.out_dir.display());
+    // Every file is written that can be: a states or events file that fails
+    // to write must not take the run's own account of what it warned, or the
+    // other files, with it. The failures are named together after the last
+    // write.
+    let mut writes = output::WriteSet::default();
+    writes.attempt(warnings::write_warnings(
+        &args.out_dir,
+        "warnings",
+        &result.warnings,
+    ));
+    // What `Auto` chose, written with its empty lists for any other method so
+    // a reused directory never keeps an earlier run's decision.
+    writes.attempt(auto::write_auto(
+        &args.out_dir,
+        "auto",
+        &result,
+        &batch.orbit_ids,
+    ));
+    // The rows whose covariance the engine refused, `[]` when none.
+    writes.attempt(row_refusals::write_row_refusals(
+        &args.out_dir,
+        "row_refusals",
+        &result,
+        &batch.orbit_ids,
+    ));
     let propagated = propagated_to_batch(&batch, &result);
-    output::write_orbits(&args.out_dir, "states", &propagated, args.format)?;
-    output::write_events(&args.out_dir, "events", &result.events, args.format)?;
-    status::write_status(&args.out_dir, "status", &status_rows, args.format)?;
+    writes.attempt(output::write_orbits(
+        &args.out_dir,
+        "states",
+        &propagated,
+        args.format,
+    ));
+    writes.attempt(output::write_events(
+        &args.out_dir,
+        "events",
+        &result.events,
+        args.format,
+    ));
+    // The dense points, empty included: the file records that the run was
+    // asked for them (or not), and a reused directory keeps no earlier run's.
+    writes.attempt(output::write_encounters(
+        &args.out_dir,
+        "encounters",
+        &result.encounters,
+        args.format,
+    ));
+    writes.attempt(status::write_status(
+        &args.out_dir,
+        "status",
+        &status_rows,
+        args.format,
+    ));
+    writes.finish()?;
 
     // The exit code is the batch's verdict (shared with `determine` and
     // `ephemeris`): 0 all delivered, 3 partial, 4 none.
@@ -328,7 +417,7 @@ fn print_tagged_covariance_series(input: &OrbitBatch, result: &PropagationResult
                 eprintln!("    {}", "-".repeat(78));
                 for tagged in &series {
                     // Per-axis position 1σ: sqrt of the upper-left 3×3
-                    // diagonal (AU² → AU) scaled to km. `matrix()` is the
+                    // diagonal (au² → au) scaled to km. `matrix()` is the
                     // joint's derived read-only state-block view, so bind it
                     // once per row rather than re-deriving per axis.
                     let m = tagged.matrix();
@@ -428,12 +517,21 @@ pub(crate) fn propagated_to_batch(input: &OrbitBatch, result: &PropagationResult
             // the state is replaced. Functional-update syntax so future
             // additions to `Orbit` (phot_system / h_mag / slope1 / slope2,
             // etc.) don't break this site.
+            //
+            // The joint is the PROPAGATED row's own, never the template's:
+            // the template is the input orbit at its own epoch, and its joint
+            // beside this row's state is a covariance at the wrong time (the
+            // writers refuse the disagreement by name).
             let orbit = match &template {
                 Some(t) => Orbit {
                     state: cs,
+                    covariance: state.joint.clone(),
                     ..t.clone()
                 },
-                None => Orbit::new(cs),
+                None => Orbit {
+                    covariance: state.joint.clone(),
+                    ..Orbit::new(cs)
+                },
             };
             orbits.push(orbit);
             orbit_ids.push(id.clone());
@@ -452,14 +550,16 @@ pub(crate) fn propagated_to_batch(input: &OrbitBatch, result: &PropagationResult
 /// for the daemon server, which receives the value as a JSON string
 /// over the Unix socket and must reject anything outside the supported
 /// set rather than silently coercing to FirstOrder.
-pub(crate) fn parse_uncertainty_method(s: &str) -> Result<UncertaintyMethod, String> {
+pub(crate) fn parse_uncertainty_method(s: &str) -> Result<UncertaintyMethodArg, String> {
     match s {
-        "first-order" | "first" => Ok(UncertaintyMethod::FirstOrder),
-        "second-order" | "second" => Ok(UncertaintyMethod::SecondOrder),
-        "sigma-point" => Ok(UncertaintyMethod::sigma_point()),
-        "monte-carlo" => Ok(UncertaintyMethod::monte_carlo(1000)),
+        "first-order" | "first" => Ok(UncertaintyMethodArg::FirstOrder),
+        "second-order" | "second" => Ok(UncertaintyMethodArg::SecondOrder),
+        "sigma-point" => Ok(UncertaintyMethodArg::SigmaPoint),
+        "monte-carlo" => Ok(UncertaintyMethodArg::MonteCarlo),
+        "gaussian-mixture" => Ok(UncertaintyMethodArg::GaussianMixture),
+        "auto" => Ok(UncertaintyMethodArg::Auto),
         _ => Err(format!(
-            "unknown uncertainty method '{s}' (expected one of: first-order, second-order, sigma-point, monte-carlo)"
+            "unknown uncertainty method '{s}' (expected one of: first-order, second-order, sigma-point, monte-carlo, gaussian-mixture, auto)"
         )),
     }
 }
@@ -485,31 +585,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_uncertainty_method_accepts_auto_and_takes_no_arguments() {
+        assert!(matches!(
+            parse_uncertainty_method("auto"),
+            Ok(UncertaintyMethodArg::Auto)
+        ));
+        for refused in ["auto:0.05", "auto(threshold_first=0.05)", "Auto"] {
+            assert!(parse_uncertainty_method(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
     fn parse_uncertainty_method_accepts_all_four() {
         assert!(matches!(
             parse_uncertainty_method("first-order"),
-            Ok(UncertaintyMethod::FirstOrder)
+            Ok(UncertaintyMethodArg::FirstOrder)
         ));
         assert!(matches!(
             parse_uncertainty_method("first"),
-            Ok(UncertaintyMethod::FirstOrder)
+            Ok(UncertaintyMethodArg::FirstOrder)
         ));
         assert!(matches!(
             parse_uncertainty_method("second-order"),
-            Ok(UncertaintyMethod::SecondOrder)
+            Ok(UncertaintyMethodArg::SecondOrder)
         ));
         assert!(matches!(
             parse_uncertainty_method("second"),
-            Ok(UncertaintyMethod::SecondOrder)
+            Ok(UncertaintyMethodArg::SecondOrder)
         ));
         assert!(matches!(
             parse_uncertainty_method("sigma-point"),
-            Ok(UncertaintyMethod::SigmaPoint { .. })
+            Ok(UncertaintyMethodArg::SigmaPoint)
         ));
         assert!(matches!(
             parse_uncertainty_method("monte-carlo"),
-            Ok(UncertaintyMethod::MonteCarlo { .. })
+            Ok(UncertaintyMethodArg::MonteCarlo)
         ));
+    }
+
+    /// `empyrean serve` reads the method name through this parser while the
+    /// command line reads it through `UncertaintyMethodArg`. Every method the
+    /// command line offers must be a name the parser accepts, or a request to
+    /// a running daemon refuses a method the command itself runs.
+    #[test]
+    fn serve_parses_every_method_the_command_line_offers() {
+        use clap::ValueEnum as _;
+
+        for arg in UncertaintyMethodArg::value_variants() {
+            let name = arg.as_str();
+            let parsed = parse_uncertainty_method(name)
+                .unwrap_or_else(|e| panic!("the daemon refuses '{name}': {e}"));
+            assert_eq!(
+                parsed, *arg,
+                "'{name}' parses to a different method than the command line gives it"
+            );
+        }
     }
 
     #[test]
@@ -553,13 +683,19 @@ mod tests {
         ];
         let on = Harness::parse_from(base).args;
         assert!(
-            propagation_config(&on).events.detection_enabled,
+            propagation_config(&on)
+                .expect("a valid config")
+                .events
+                .detection_enabled,
             "detection stays on when the flag is absent"
         );
 
         let off = Harness::parse_from(base.iter().copied().chain(["--no-events"])).args;
         assert!(
-            !propagation_config(&off).events.detection_enabled,
+            !propagation_config(&off)
+                .expect("a valid config")
+                .events
+                .detection_enabled,
             "--no-events must switch detection off"
         );
     }
@@ -570,7 +706,7 @@ mod tests {
     /// Same reasoning as `--tagged-covariance` and `--thrust-arcs`.
     ///
     /// Asserted against the predicate itself rather than against the
-    /// source text that implements it — a text assertion would still
+    /// source text that implements it; a text assertion would still
     /// pass if the gate were deleted and the words survived in a comment.
     #[test]
     fn no_events_falls_through_to_the_in_process_path() {
@@ -639,6 +775,7 @@ mod tests {
         };
 
         let err = propagation_config(&parse(&["--no-events", "--uncertainty-method", "auto"]))
+            .expect("a valid config")
             .validate()
             .expect_err("--no-events with auto must be refused");
         assert!(
@@ -649,9 +786,11 @@ mod tests {
 
         // The controls: either flag alone is fine.
         propagation_config(&parse(&["--no-events"]))
+            .expect("a valid config")
             .validate()
             .expect("--no-events alone is legal");
         propagation_config(&parse(&["--uncertainty-method", "auto"]))
+            .expect("a valid config")
             .validate()
             .expect("auto alone is legal");
     }
@@ -685,5 +824,54 @@ mod tests {
             parse_uncertainty_method(arg.as_str())
                 .unwrap_or_else(|e| panic!("round-trip failed for {}: {e}", arg.as_str()));
         }
+    }
+}
+
+#[cfg(test)]
+mod expansion_switch_tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[derive(clap::Parser)]
+    struct Harness {
+        #[command(flatten)]
+        args: PropagateArgs,
+    }
+
+    fn parse(extra: &[&str]) -> PropagateArgs {
+        let mut argv = vec![
+            "propagate",
+            "--epoch",
+            "61000",
+            "--scale",
+            "tdb",
+            "--out-dir",
+            "/tmp/x",
+        ];
+        argv.extend_from_slice(extra);
+        Harness::parse_from(argv).args
+    }
+
+    /// A default run does not ask for the expansion index and may use the
+    /// daemon; `--assess-expansion-validity` reaches the config and keeps the
+    /// run in-process, so the flag is never silently dropped.
+    #[test]
+    fn the_flag_is_off_by_default_and_reaches_the_config_when_given() {
+        let default = parse(&[]);
+        assert!(!default.assess_expansion_validity);
+        assert!(
+            !propagation_config(&default)
+                .expect("a valid config")
+                .assess_expansion_validity
+        );
+        assert!(daemon_eligible(&default));
+
+        let asked = parse(&["--assess-expansion-validity"]);
+        assert!(
+            propagation_config(&asked)
+                .expect("a valid config")
+                .assess_expansion_validity
+        );
+        assert!(!daemon_eligible(&asked));
     }
 }

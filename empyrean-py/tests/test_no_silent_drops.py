@@ -10,14 +10,14 @@ discovered one by one when users hit them.
 
 This test exercises every major output channel (propagation states,
 events, ephemeris, impact probabilities, B-planes) with a realistic
-input that exercises the full feature surface — covariance, photometry,
-non-grav, multi-year window with Earth close approaches — and asserts
+input that exercises the full feature surface (covariance, photometry,
+non-grav, multi-year window with Earth close approaches) and asserts
 that **every nullable column has at least one non-null value**.
 
 When a column legitimately can be all-null in the test inputs (no
 covariance for an OD-only field, no observer for a heliocentric-only
 field, etc.) it goes in :data:`ALLOWED_ALL_NULL` with a reason. Each
-"known drop" entry should be removed when the drop is fixed — and
+"known drop" entry should be removed when the drop is fixed, and
 the test enforces this in reverse: if an
 allow-listed column has *any* non-null values, the test fails to
 force the entry out.
@@ -39,6 +39,7 @@ from empyrean import (
     CartesianCoordinates,
     CartesianOrbits,
     CometaryCoordinates,
+    EphemerisConfig,
     Epochs,
     KeplerianCoordinates,
     NonGravParams,
@@ -79,8 +80,8 @@ def _prior_joint(state6: np.ndarray, param_vars: list[float], present_bits: int)
     variance per parameter axis (zero cross terms).
 
     ``present_bits`` masks the P parameter axes beyond the six state axes
-    (bit 0=A1, 1=A2, 2=A3, 3=DT, 4=AMRAT). The whole feature-set covariance —
-    state 6x6 plus the Marsden / AMRAT priors — rides this one joint now.
+    (bit 0=A1, 1=A2, 2=A3, 3=DT, 4=AMRAT). The whole feature-set covariance
+    (state 6x6 plus the Marsden / AMRAT priors) rides this one joint now.
     """
     width = 6 + len(param_vars)
     full = np.zeros((width, width), dtype=np.float64)
@@ -107,7 +108,7 @@ def _prior_joint(state6: np.ndarray, param_vars: list[float], present_bits: int)
 
 # ── Allow-list ───────────────────────────────────────────────────────
 #
-# Keys are "<TableClassName>.<flat_column_path>" — the dotted path matches
+# Keys are "<TableClassName>.<flat_column_path>"; the dotted path matches
 # what `pyarrow.Table.flatten()` produces for a quivr table. Each entry
 # pairs the column with a reason.
 #
@@ -116,20 +117,57 @@ def _prior_joint(state6: np.ndarray, param_vars: list[float], present_bits: int)
 #     because the feature isn't requested or doesn't apply (e.g. impact
 #     fields on non-impact close approaches).
 #   - "known drop": column is silently dropped; fixing the drop should
-#     re-populate it. When fixed, REMOVE the entry — the test will
+#     re-populate it. When fixed, REMOVE the entry; the test will
 #     enforce this by failing if the column starts having values.
 
+_EPISODE_WITHHELD = (
+    "withheld: no sampling method, so no episode estimator (the capture test asserts the status)"
+)
+
 ALLOWED_ALL_NULL: dict[str, str] = {
-    # ── PropagatedStates: schema artifact ──
-    # `result.states` is typed as `CartesianOrbits`, so it inherits the
-    # input non_grav and photometric sub-tables that don't apply to a
-    # propagation OUTPUT. Either change the schema (separate PropagatedStates
-    # type) or accept these as schema-leftover.
+    # -- PlanCandidates: a destruction probability is stated only for a candidate past an
+    # encounter that may destroy the object; this walk's plan has none, and
+    # tests/test_plan_survival.py asserts the columns on plans that do.
+    "PlanCandidates.destruction_probability": "no possible destruction in this plan",
+    "PlanCandidates.destruction_probability_upper": "no possible destruction in this plan",
+    "PlanCandidates.destruction_probability_rung": "no possible destruction in this plan",
+    "PlanCandidates.destruction_probability_conditioned": "no possible destruction in this plan",
+    # -- PlanCandidates: the sky mean shift and the curvature index are measured under
+    # the second-order and sampled methods only; this walk's plan is first order, and
+    # test_second_order_plan_measures_the_candidate_pairs asserts them on one that is not.
+    "PlanCandidates.sky_mean_shift_arcsec": "first order measures no mean shift",
+    "PlanCandidates.curvature_index": "first order measures no curvature index",
+    # -- PlanCandidates: the program a candidate states. The walk's candidates state none.
+    "PlanCandidates.weighting_program": "no planned row in this walk states a program",
+    # -- BPlanes: the refusal columns are null on a row whose uncertainty is
+    # delivered; this walk's orbit declares a covariance. A row without one
+    # carries them (tests/test_encounters.py).
+    "BPlanes.plane_refusal": "delivered rows carry no refusal",
+    "BPlanes.plane_disc_refusal": "delivered rows carry no refusal",
+    "BPlanes.plane_refusal_message": "delivered rows carry no refusal",
+    # -- CaptureEpisodes: the probability and its draw tally exist only under a
+    # sampling method; this propagation has none, and the capture test
+    # asserts every episode's status is withheld, so these are null by design.
+    "CaptureEpisodes.probability": _EPISODE_WITHHELD,
+    "CaptureEpisodes.interval_lo": _EPISODE_WITHHELD,
+    "CaptureEpisodes.interval_hi": _EPISODE_WITHHELD,
+    "CaptureEpisodes.contact_surface": _EPISODE_WITHHELD,
+    "CaptureEpisodes.sample_method": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_impactors": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_atmospheric_entries": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_periapsis_misses": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_wide_misses": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_absorbed": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_unresolved": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_failed": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_bound_to_body": _EPISODE_WITHHELD,
+    "CaptureEpisodes.tally_near_parabolic": _EPISODE_WITHHELD,
+    "CaptureEpisodes.drawn": _EPISODE_WITHHELD,
+    # ── PropagatedStates: values the source orbit leaves empty ──
+    # `result.states` carries the forces and photometry of the orbit each row
+    # came from. The entries below are the columns this test's orbit does not
+    # set (no law constants, no delay, no extra phase-function slopes).
     "PropagatedStates.non_grav": "schema-artifact (input fields on output table)",
-    "PropagatedStates.non_grav.a1": "schema-artifact (input fields on output table)",
-    "PropagatedStates.non_grav.a2": "schema-artifact (input fields on output table)",
-    "PropagatedStates.non_grav.a3": "schema-artifact (input fields on output table)",
-    "PropagatedStates.non_grav.model": "schema-artifact (input fields on output table)",
     "PropagatedStates.non_grav.alpha": "schema-artifact (input fields on output table)",
     "PropagatedStates.non_grav.r0": "schema-artifact (input fields on output table)",
     "PropagatedStates.non_grav.m": "schema-artifact (input fields on output table)",
@@ -140,11 +178,9 @@ ALLOWED_ALL_NULL: dict[str, str] = {
     # non_grav sub-table above it rides on the CartesianOrbits schema and is
     # not repopulated on a propagation OUTPUT.
     "PropagatedStates.srp": "schema-artifact (input fields on output table)",
-    "PropagatedStates.srp.amrat": "schema-artifact (input fields on output table)",
-    "PropagatedStates.srp.cr": "schema-artifact (input fields on output table)",
     # ── The one packed joint: the covariance authority on the output states.
     # It IS populated (a joint-bearing orbit propagates to a joint-bearing
-    # output), so none of its carrier columns are allow-listed — EXCEPT the
+    # output), so none of its carrier columns are allow-listed, EXCEPT the
     # two sub-fields that are meaningful only for a tag this positive-definite,
     # engine-DERIVED joint never carries: ``cov_min_eig_corr`` (the
     # most-negative correlation-scaled eigenvalue, meaningful only for an
@@ -152,33 +188,32 @@ ALLOWED_ALL_NULL: dict[str, str] = {
     # (which external source asserted the joint; None on a derived one). ──
     "PropagatedStates.covariance.cov_min_eig_corr": "by-design (NaN for a positive-definite joint)",
     "PropagatedStates.covariance.asserted_source": "by-design (None for a derived joint)",
+    # A first-order propagation formed no expansion index: its verdict is the
+    # named reason (``expansion_verdict``, which is not null), and the kind and
+    # the values are null by design, never NaN.
+    "PropagatedStates.covariance.expansion_kind": "by-design (null when the verdict is a reason)",
+    "PropagatedStates.covariance.expansion_first": "by-design (null when the verdict is a reason)",
+    "PropagatedStates.covariance.expansion_second": "by-design (null when the verdict is a reason)",
     # The ephemeris row's sky packed joint carries the same two tag-only
     # sub-fields, null for the same reason on a positive-definite, derived
     # sky joint.
     "Ephemeris.joint.cov_min_eig_corr": "by-design (NaN for a positive-definite joint)",
     "Ephemeris.joint.asserted_source": "by-design (None for a derived joint)",
     "PropagatedStates.photometric": "schema-artifact (input fields on output table)",
-    "PropagatedStates.photometric.model": "schema-artifact (input fields on output table)",
-    "PropagatedStates.photometric.h": "schema-artifact (input fields on output table)",
-    "PropagatedStates.photometric.g": "schema-artifact (input fields on output table)",
     "PropagatedStates.photometric.g1": "schema-artifact (input fields on output table)",
     "PropagatedStates.photometric.g2": "schema-artifact (input fields on output table)",
     "PropagatedStates.photometric.g12": "schema-artifact (input fields on output table)",
-    "PropagatedStates.photometric.covariance": "schema-artifact (input fields on output table)",
     # ── Ephemeris aberrated state + both covariances: populated as of
-    # v0.9.0 — the C ABI carries the sky-plane covariance,
+    # v0.9.0: the C ABI carries the sky-plane covariance,
     # the aberrated Cartesian state, and the aberrated covariance, so none
     # of them are allow-listed: this test re-fails if any regress to
     # all-null. Same for the six local-horizon / sky-motion angles
     # (zenith_angle, azimuth, hour_angle, lunar_elongation,
     # position_angle, sky_rate). ──
-    # ── BPlanes ip_linear: known drop (still pending) ──
-    # cov / ellipse fields below are now populated upstream (test
-    # caught the stale entry) and have been removed; ip_linear stays
-    # on the allow-list until the upstream fix lands.
-    "BPlanes.ip_linear": "known drop (pending upstream fix)",
-    # ── ObservationSensitivities: now wired through the C ABI
-    # — orbit_id key + Jacobian populated (deliberately NOT listed).
+    # ── BPlanes: every column is now populated upstream (the test caught the
+    # stale `ip_linear` entry), so none is allow-listed. ──
+    # ── ObservationSensitivities: now wired through the C ABI:
+    # orbit_id key + Jacobian populated (deliberately NOT listed).
     # `object_id` was on this list on the grounds that villeneuve's
     # sensitivity chain is keyed by (orbit_id, obs_code) and carries no
     # object_id; the real cause was the binding not applying to the
@@ -191,8 +226,8 @@ ALLOWED_ALL_NULL: dict[str, str] = {
     # ── Pre-retention Gaussian-mixture tallies: populated only on a mixture
     # covariance, and no fixture splits into a mixture at the current engine
     # pin, so these ride every covariance-bearing row as absent (null) here.
-    # They are a real, populated surface when a close approach splits — NOT a
-    # silent drop — proven structurally by the C/wrapper unit tests. ──
+    # They are a real, populated surface when a close approach splits, NOT a
+    # silent drop, proven structurally by the C/wrapper unit tests. ──
     "StateSensitivities.mix_n_components_total": "by-design (no mixture at this engine pin)",
     "StateSensitivities.mix_weight_delivered": "by-design (no mixture at this engine pin)",
     "StateSensitivities.mix_n_failed": "by-design (no mixture at this engine pin)",
@@ -214,7 +249,10 @@ ALLOWED_ALL_NULL: dict[str, str] = {
     "ImpactProbabilities.ip_second_order": "by-design (Jet2 method only)",
     "ImpactProbabilities.nonlinearity": "by-design (Jet2 method only)",
     "ImpactProbabilities.ip_agm": "by-design (AGM method only)",
-    "ImpactProbabilities.mc_confidence_interval": "by-design (MC method only)",
+    # Formed by the sigma-point rung only; test_sigma_point_probability asserts it there.
+    "ImpactProbabilities.ip_sigma_point": "by-design (sigma-point method only)",
+    "ImpactProbabilities.mc_interval_lo": "by-design (MC method only)",
+    "ImpactProbabilities.mc_interval_hi": "by-design (MC method only)",
     "ImpactProbabilities.mean_distance_second_order_au": "by-design (Jet2 or MC method only)",
     "ImpactProbabilities.sigma_distance_second_order_au": "by-design (Jet2 method only)",
     "ImpactProbabilities.skewness": "by-design (Jet2 method only)",
@@ -226,23 +264,23 @@ ALLOWED_ALL_NULL: dict[str, str] = {
     # event, and it is therefore identical on every uncertainty method.
     # It exists only when the nominal trajectory actually strikes the body
     # (miss_distance_km < effective_radius_km). Apophis passes 38,011 km
-    # from Earth's center against a 6,378 km effective radius — a fly-by,
+    # from Earth's center against a 6,378 km effective radius, a fly-by,
     # so it has no impact point and these are null on every row.
     # (Filling them from the fly-by's periapsis sub-point was the old
     # behaviour: it asserted a surface site for a 38,000 km miss.)
     # The C ABI carries all three fields and they ARE populated for a real
-    # impactor — `test_impactor_impact_probabilities_carry_the_surface_point`
+    # impactor: `test_impactor_impact_probabilities_carry_the_surface_point`
     # below is the wiring guard, so a drop still fails loudly.
     "ImpactProbabilities.impact_latitude_deg": "by-design (fly-by fixture: no surface strike)",
     "ImpactProbabilities.impact_longitude_deg": "by-design (fly-by fixture: no surface strike)",
     "ImpactProbabilities.impact_altitude_km": "by-design (fly-by fixture: no surface strike)",
     # (Periapses.relative_{x,y,z,vx,vy,vz} were once dropped here
-    # but are now wired through the C ABI and populated — removed, so this
+    # but are now wired through the C ABI and populated and removed, so this
     # test re-fails if they ever regress to all-null.)
     # ── PossibleImpacts second-order / AGM / Monte-Carlo probabilities are
     # method-dependent: NaN/null for the first-order Apophis fixture (the
     # engine only computes them under Jet2 / AGM / MC). Now carried through
-    # the C ABI — null here is by-design, not a drop. The
+    # the C ABI; null here is by-design, not a drop. The
     # 0.0-sentinel fields (effective_radius/sigma/ip_linear) the parity test
     # caught are wired too and deliberately NOT listed. ──
     "PossibleImpacts.ip_second_order": "by-design (Jet2 method only)",
@@ -250,12 +288,12 @@ ALLOWED_ALL_NULL: dict[str, str] = {
     "PossibleImpacts.ip_agm": "by-design (AGM method only)",
     "PossibleImpacts.ip_mc": "by-design (MonteCarlo method only)",
     # ── PlanMetrics: the withheld sampled-transport kind is null whenever
-    # log_det is delivered, which is always on this seam — it runs the
+    # log_det is delivered, which is always on this seam; it runs the
     # single-linearization (Linear) fold, so log_det_withheld is "none" and
     # no sampled method applies. The column carries a kind ONLY under a
     # SAMPLED_MOMENT withholding, which this planning entry point never
     # produces. (log_det_withheld itself is non-nullable and always "none"
-    # here, so it is not — and must not be — listed.) ──
+    # here, so it is not, and must not be, listed.) ──
     "PlanMetrics.log_det_withheld_method": (
         "by-design (sampled transport only; this seam runs Linear)"
     ),
@@ -283,7 +321,7 @@ def _full_feature_orbit() -> CartesianOrbits:
     """Apophis state with covariance, photometry, and non-grav attached.
 
     This is the input that every output channel should be able to fully
-    populate — anything that's still null on a result row points at a
+    populate; anything that's still null on a result row points at a
     real wiring gap.
     """
     s = APOPHIS_STATE
@@ -302,7 +340,7 @@ def _full_feature_orbit() -> CartesianOrbits:
     # 6x6 plus the fitted Marsden (A1, A2, A3) prior on the joint's Marsden
     # axes (bits 0/1/2). The A coefficients are zero here, so this covariance
     # is inert on the output (it only inflates the propagated covariance when
-    # the non-grav force term is active) — the load-bearing DIFFERENCE check
+    # the non-grav force term is active); the load-bearing DIFFERENCE check
     # lives in test_ng_covariance_reaches_propagated_covariance with an active
     # fixture.
     state6 = np.diag([1e-16, 1e-16, 1e-16, 1e-20, 1e-20, 1e-20])
@@ -359,10 +397,10 @@ def _wide_layout_orbit() -> CartesianOrbits:
     )
 
 
-# 2008 TC3 — the first asteroid ever detected before it hit Earth
+# 2008 TC3, the first asteroid ever detected before it hit Earth
 # (2008-Oct-07). JPL SBDB cometary elements at MJD 54746.0 TDB, the
 # covariance epoch (lifted from villeneuve/tests/test_jet2.rs so the
-# fixture stays hermetic — no SBDB/Horizons fetch). Angles in degrees;
+# fixture stays hermetic, no SBDB/Horizons fetch). Angles in degrees;
 # tp is MJD TDB (JD 2454790.8988481034 − 2400000.5).
 TC3_COMETARY = {
     "epoch": 54746.0,
@@ -379,10 +417,10 @@ def _impactor_orbit() -> CartesianOrbits:
     """2008 TC3 as a Cartesian orbit on its final approach to Earth.
 
     The Apophis fixture fires close approaches + periapses but never an
-    impact, atmospheric entry, or shadow entry — a grazing flyby reaches
+    impact, atmospheric entry, or shadow entry; a grazing flyby reaches
     none of those. An impactor does: propagated across its last day it
     enters the atmosphere and Earth's shadow and strikes the ground (so it
-    fires the ``*_entry`` families but never the ``*_exit`` ones — it
+    fires the ``*_entry`` families but never the ``*_exit`` ones; it
     doesn't come back out). That makes this the fixture that catches silent
     drops on ``impacts`` / ``atmospheric_entries`` / ``shadow_entries``.
 
@@ -402,7 +440,7 @@ def _impactor_orbit() -> CartesianOrbits:
         frame="ecliptic_j2000",
         origin=[str(Origin.SUN)],
     )
-    cart = transform_coordinates(com, CartesianCoordinates)
+    cart = transform_coordinates(com, CartesianCoordinates).coordinates
     cov_matrix = np.diag([1e-12, 1e-12, 1e-12, 1e-16, 1e-16, 1e-16])[None, :, :]
     cart = cart.set_column("covariance", CartesianCovariance.from_matrix(cov_matrix))
     non_grav = NonGravParams.from_kwargs(
@@ -428,7 +466,7 @@ def _walk_columns(table: qv.Table, prefix: str) -> list[tuple[str, int, int]]:
     from the root, prefixed with the class name (e.g.
     ``"Ephemeris.coordinates.lon"``).
 
-    "Effective null" counts pyarrow nulls AND float NaN sentinels — the
+    "Effective null" counts pyarrow nulls AND float NaN sentinels; the
     Rust binding sometimes emits NaN where it should emit a null, so
     pure ``null_count`` would miss those. Recursively flattens struct
     columns to leaf level so nested quivr sub-tables are checked too.
@@ -451,7 +489,7 @@ def _walk_columns(table: qv.Table, prefix: str) -> list[tuple[str, int, int]]:
         try:
             arr = col.to_pandas()
             null_count = int(pd.isna(arr).sum())
-        except Exception:  # noqa: BLE001 — fall back to arrow null_count
+        except Exception:  # noqa: BLE001 (fall back to arrow null_count)
             null_count = col.null_count
         rows.append((path, null_count, total))
     return rows
@@ -460,9 +498,9 @@ def _walk_columns(table: qv.Table, prefix: str) -> list[tuple[str, int, int]]:
 def _check_no_silent_drops(table: qv.Table, class_name: str) -> tuple[list[str], list[str]]:
     """Return two lists for one output table:
 
-    - ``unexpected_all_null`` — column paths that are 100% null and NOT
+    - ``unexpected_all_null``: column paths that are 100% null and NOT
       in :data:`ALLOWED_ALL_NULL`. These are the bugs.
-    - ``unexpected_not_null`` — column paths that ARE in the allow-list
+    - ``unexpected_not_null``: column paths that ARE in the allow-list
       but have at least one non-null value. The allow-list should be
       pruned (the underlying issue was fixed).
     """
@@ -500,13 +538,13 @@ def _format_failures(
     if unexpected_not_null:
         parts.append(
             f"\n{class_name}: columns are on the allow-list but DO have "
-            f"non-null values — the underlying issue was fixed:"
+            f"non-null values; the underlying issue was fixed:"
         )
         for c in unexpected_not_null:
             reason = ALLOWED_ALL_NULL.get(c, "?")
             parts.append(f"  - {c}  (allow-list reason: {reason!r})")
         parts.append(
-            "  Fix: remove these entries from ALLOWED_ALL_NULL — they're "
+            "  Fix: remove these entries from ALLOWED_ALL_NULL; they're "
             "now populated, so the entry is stale."
         )
     return "\n".join(parts)
@@ -529,13 +567,29 @@ def test_propagation_states_no_silent_drops() -> None:
     )
 
 
+def test_encounter_points_no_silent_drops() -> None:
+    """The dense points of an encounter carry every column the engine computes:
+    the orbit's covariance (declared here), the body, the index, the distance."""
+    from test_encounter_points import _flown
+
+    points = _flown(True, "bodycentric").encounters
+    if len(points) == 0:
+        pytest.fail(
+            "No encounter points in test propagation; channel not exercised.", pytrace=False
+        )
+    bad_null, bad_not_null = _check_no_silent_drops(points, "EncounterPoints")
+    assert not (bad_null or bad_not_null), _format_failures(
+        "EncounterPoints", bad_null, bad_not_null
+    )
+
+
 def test_propagation_events_summary_no_silent_drops() -> None:
     orbits = _full_feature_orbit()
     target_epochs = Epochs.from_mjd(np.array([61000.0 + 60.0 * i for i in range(40)]), scale="tdb")
     result = empyrean.propagate(orbits, target_epochs)
 
     if len(result.events.summary) == 0:
-        pytest.skip("No events in test propagation; channel not exercised.")
+        pytest.fail("No events in test propagation; channel not exercised.", pytrace=False)
 
     bad_null, bad_not_null = _check_no_silent_drops(result.events.summary, "EventSummary")
     assert not (bad_null or bad_not_null), _format_failures("EventSummary", bad_null, bad_not_null)
@@ -543,7 +597,7 @@ def test_propagation_events_summary_no_silent_drops() -> None:
 
 # (accessor, class name) for every typed event sub-table. The
 # summary-only check above is blind to per-table drops (e.g. the
-# historical periapsis relative_* drop) — this walks each one.
+# historical periapsis relative_* drop); this walks each one.
 _EVENT_SUBTABLES: list[tuple[str, str]] = [
     ("close_approach_starts", "CloseApproachStarts"),
     ("close_approach_ends", "CloseApproachEnds"),
@@ -557,6 +611,19 @@ _EVENT_SUBTABLES: list[tuple[str, str]] = [
     ("shadow_entries", "ShadowEntries"),
     ("shadow_exits", "ShadowExits"),
     ("covariance_regime_changes", "CovarianceRegimeChanges"),
+    ("surface_exits", "SurfaceExits"),
+    ("sampled_contacts_outside_encounters", "SampledContactsOutsideEncounters"),
+    ("captured_at_epochs", "CapturedAtEpochs"),
+    ("capture_episodes", "CaptureEpisodes"),
+    ("capture_periapses", "CapturePeriapses"),
+    ("high_sensitivities", "HighSensitivities"),
+    ("chaotic_regions", "ChaoticRegions"),
+    ("high_nonlinearities", "HighNonlinearities"),
+    ("keyholes", "Keyholes"),
+    ("bifurcations", "Bifurcations"),
+    ("central_periapses", "CentralPeriapses"),
+    ("ephemeris_overlaps", "EphemerisOverlaps"),
+    ("nominal_encounters", "NominalEncounters"),
 ]
 
 
@@ -564,11 +631,11 @@ def test_event_subtables_coverage_is_complete() -> None:
     """Forcing function: every sub-table declared on the ``Events`` type must
     be in :data:`_EVENT_SUBTABLES`, so the silent-drop walk can't miss one.
 
-    The walk lists are hand-maintained — the failure mode this guards is a
+    The walk lists are hand-maintained: the failure mode this guards is a
     new event family being added upstream (a new field on ``Events``) without
     anyone extending the walk, leaving the new sub-table silently unchecked.
     Reflecting the live type turns "remember to add it" into a red test.
-    Static (reads ``Events.__annotations__`` — no propagation/network).
+    Static (reads ``Events.__annotations__``, no propagation/network).
     """
     from empyrean.propagation import events as _evmod
 
@@ -592,12 +659,12 @@ def test_event_subtables_coverage_is_complete() -> None:
     if missing:
         problems.append(
             f"Events sub-table(s) NOT walked by test_no_silent_drops: {sorted(missing)} "
-            "— add them to _EVENT_SUBTABLES so they're checked for silent drops."
+            "(add them to _EVENT_SUBTABLES so they're checked for silent drops)."
         )
     if extra:
         problems.append(
             f"_EVENT_SUBTABLES lists table(s) not on the Events type: {sorted(extra)} "
-            "— remove the stale entries (renamed/removed upstream)."
+            "(remove the stale entries (renamed/removed upstream))."
         )
     if renamed:
         problems.append(f"_EVENT_SUBTABLES class-name mismatch vs Events: {renamed}")
@@ -631,7 +698,7 @@ def test_propagation_event_subtables_no_silent_drops() -> None:
         all_bad_not_null += bad_not_null
 
     if not fired:
-        pytest.skip("No event sub-tables populated by the fixture.")
+        pytest.fail("No event sub-tables populated by the fixture.", pytrace=False)
 
     assert not (all_bad_null or all_bad_not_null), (
         f"(fired sub-tables: {', '.join(fired)})\n"
@@ -643,7 +710,7 @@ def test_impactor_event_subtables_no_silent_drops() -> None:
     """Walk the impact / atmospheric-entry / shadow-entry sub-tables.
 
     Apophis grazes Earth but never hits it, so it never populates the
-    ``impacts`` / ``atmospheric_entries`` / ``shadow_entries`` families —
+    ``impacts`` / ``atmospheric_entries`` / ``shadow_entries`` families,
     they'd stay invisibly empty in the Apophis walk above. 2008 TC3
     actually strikes the ground, firing all three. We *assert* they fired
     (an empty result here is a fixture regression, not a silent skip)
@@ -665,7 +732,7 @@ def test_impactor_event_subtables_no_silent_drops() -> None:
     result = empyrean.propagate(orbit, target_epochs)
     events = result.events
 
-    # These three MUST fire — the whole point of the impactor fixture. If
+    # These three MUST fire, the whole point of the impactor fixture. If
     # they don't, the fixture has regressed (kernel/elements/window drift)
     # and the families below would be silently un-exercised.
     assert len(events.impacts) > 0, "impactor fixture fired no impact event"
@@ -693,7 +760,7 @@ def test_impactor_event_subtables_no_silent_drops() -> None:
 # ── Grazing flyby: atmospheric_exits + shadow_exits ──
 #
 # The 2008 TC3 impactor strikes the ground, so it only ever fires the
-# ``*_entry`` event families — it never comes back out. A grazing
+# ``*_entry`` event families; it never comes back out. A grazing
 # hyperbolic Earth flyby that dips into the atmosphere and Earth's shadow
 # and *exits* without striking the ground is the only thing that fires the
 # ``atmospheric_exits`` / ``shadow_exits`` sub-tables. The Earth radius /
@@ -790,7 +857,7 @@ def _grazing_flyby_orbit() -> tuple[CartesianOrbits, np.ndarray]:
 def test_grazer_event_subtables_no_silent_drops() -> None:
     """Walk the atmospheric-exit / shadow-exit sub-tables.
 
-    We *assert* atmospheric_exits and shadow_exits fired (and impacts == 0 —
+    We *assert* atmospheric_exits and shadow_exits fired (and impacts == 0,
     an impact means it struck the ground and the ``*_exit`` families would be
     empty), then walk every fired sub-table for silent drops.
     """
@@ -806,7 +873,7 @@ def test_grazer_event_subtables_no_silent_drops() -> None:
     result = empyrean.propagate(orbits, target_epochs, events=cfg)
     events = result.events
 
-    assert len(events.impacts) == 0, "grazer struck the ground — *_exit families won't fire"
+    assert len(events.impacts) == 0, "grazer struck the ground; *_exit families won't fire"
     assert len(events.atmospheric_exits) > 0, "grazer fired no atmospheric exit"
     assert len(events.shadow_exits) > 0, "grazer fired no shadow exit"
 
@@ -834,7 +901,7 @@ def test_grazer_event_subtables_no_silent_drops() -> None:
 def _cd3_capture_orbit() -> CartesianOrbits:
     """2020 CD3 on its real temporarily-captured (mini-moon) arc.
 
-    Real 2020 CD3 Keplerian elements at MJD 61000 TDB (MPCORB) — the same
+    Real 2020 CD3 Keplerian elements at MJD 61000 TDB (MPCORB), the same
     state villeneuve's ground-truth Rust test
     ``src/propagation.rs::test_cd3_capture_encounter_trajectory`` uses.
     Converted to Cartesian so a small diagonal covariance can be attached
@@ -854,7 +921,7 @@ def _cd3_capture_orbit() -> CartesianOrbits:
         frame="ecliptic_j2000",
         origin=[str(Origin.SUN)],
     )
-    cart = transform_coordinates(kep, CartesianCoordinates)
+    cart = transform_coordinates(kep, CartesianCoordinates).coordinates
     cov = np.diag([1e-16, 1e-16, 1e-16, 1e-20, 1e-20, 1e-20])[None, :, :]
     cart = cart.set_column("covariance", CartesianCovariance.from_matrix(cov))
     return CartesianOrbits.from_kwargs(
@@ -871,12 +938,14 @@ def test_capture_event_subtables_no_silent_drops() -> None:
     through the 2017-2020 window, then escapes (capture_end). We assert both
     capture families fired (an empty result is a fixture regression, not a
     silent skip) and walk every fired sub-table for silent drops. Only the
-    counts/columns are asserted — the exact capture epochs are chaotic and
+    counts/columns are asserted; the exact capture epochs are chaotic and
     FP-sensitive, so they are deliberately not pinned.
     """
     orbit = _cd3_capture_orbit()
     config = PropagationConfig(
         force_model=ForceModelTier.APPROXIMATE,
+        # The validity index at a capture periapsis is formed only when asked.
+        assess_expansion_validity=True,
         events=EventConfig(
             close_approaches=True,
             dense_output=True,
@@ -908,6 +977,12 @@ def test_capture_event_subtables_no_silent_drops() -> None:
         all_bad_null += bad_null
         all_bad_not_null += bad_not_null
 
+    # The allow-listed episode columns are null only because no sampling
+    # method was requested: every episode must say so.
+    assert set(events.capture_episodes.probability_status.to_pylist()) <= {
+        "withheld_not_an_estimator",
+        "withheld_no_resolved_draw",
+    }
     assert not (all_bad_null or all_bad_not_null), (
         f"(fired sub-tables: {', '.join(fired)})\n"
         + _format_failures("Capture event sub-tables", all_bad_null, all_bad_not_null)
@@ -919,7 +994,7 @@ def test_capture_event_subtables_no_silent_drops() -> None:
 # covariance_regime_changes fire under UncertaintyMethod.AUTO, which records a
 # Linear -> SecondOrder transition as a CovarianceRegimeChange. AUTO used to be
 # unreachable from empyrean.propagate (silently coerced to first_order in
-# PropagationConfig._to_wire_dict) — since fixed.
+# PropagationConfig._to_wire_dict), since fixed.
 _KM_PER_AU = 149_597_870.7
 _S_PER_DAY = 86_400.0
 
@@ -971,7 +1046,7 @@ def test_covariance_regime_changes_fire_under_auto() -> None:
     to escalate to second order under a real Jet2 pass, so AUTO emits
     Linear -> SecondOrder (and back) regime-change rows at the CA window
     boundary. We assert the family fired (an empty result means
-    AUTO regressed to a silent first_order downgrade — a previously fixed bug)
+    AUTO regressed to a silent first_order downgrade, a previously fixed bug)
     and walk the CovarianceRegimeChanges columns for silent drops, since this
     is the only fixture that reaches this event family.
     """
@@ -988,7 +1063,7 @@ def test_covariance_regime_changes_fire_under_auto() -> None:
     )
     regime_changes = result.events.covariance_regime_changes
     assert len(regime_changes) > 0, (
-        "AUTO fired no covariance_regime_changes — likely a silent first_order downgrade regression"
+        "AUTO fired no covariance_regime_changes, likely a silent first_order downgrade regression"
     )
 
     bad_null, bad_not_null = _check_no_silent_drops(regime_changes, "CovarianceRegimeChanges")
@@ -1002,7 +1077,7 @@ def test_auto_method_label_round_trips_in_ip_and_bplane() -> None:
 
     Auto IP/B-plane results were silently relabelled ``first_order`` on
     readback because the wrapper's ``method_from_tag`` and the Python
-    ``_TAG_TO_METHOD`` both lacked the tag-4 (Auto) arm — the
+    ``_TAG_TO_METHOD`` both lacked the tag-4 (Auto) arm; the
     IP value was correct but the reported method was wrong. Pin every method's
     label so a future tag-map gap fails loudly rather than silently collapsing
     to first_order.
@@ -1018,7 +1093,7 @@ def test_auto_method_label_round_trips_in_ip_and_bplane() -> None:
             end_epoch=Epochs.from_mjd([62300.0], scale="tdb"),
             methods=[method],
             body_filter=[Origin.EARTH],
-        )
+        ).probabilities
         if len(ips) > 0:
             assert set(ips.method.to_pylist()) == {expected}, (
                 f"IP method label for {method.value}: got {set(ips.method.to_pylist())}"
@@ -1028,7 +1103,7 @@ def test_auto_method_label_round_trips_in_ip_and_bplane() -> None:
             end_epoch=Epochs.from_mjd([62300.0], scale="tdb"),
             methods=[method],
             body_filter=[Origin.EARTH],
-        )
+        ).b_planes
         if len(bps) > 0:
             assert set(bps.method.to_pylist()) == {expected}, (
                 f"B-plane method label for {method.value}: got {set(bps.method.to_pylist())}"
@@ -1039,7 +1114,7 @@ def test_propagation_state_sensitivities_no_silent_drops() -> None:
     """STM/STT arrays on ``result.sensitivity`` (StateSensitivities).
 
     Requested via a second-order uncertainty method. The inventory found
-    this family clean across the C ABI — this locks that in, so a future
+    this family clean across the C ABI; this locks that in, so a future
     regression that drops an STM/STT column fails loudly.
     """
     orbits = _full_feature_orbit()
@@ -1048,7 +1123,7 @@ def test_propagation_state_sensitivities_no_silent_drops() -> None:
         orbits, target_epochs, uncertainty_method=UncertaintyMethod.SECOND_ORDER
     )
     if result.sensitivity is None or len(result.sensitivity) == 0:
-        pytest.skip("No state sensitivities produced.")
+        pytest.fail("No state sensitivities produced.", pytrace=False)
 
     bad_null, bad_not_null = _check_no_silent_drops(result.sensitivity, "StateSensitivities")
     assert not (bad_null or bad_not_null), _format_failures(
@@ -1063,7 +1138,7 @@ def test_ephemeris_observation_sensitivities_no_silent_drops() -> None:
     hand-rolled a three-field subset of the propagation config, so
     ``compute_stm`` never reached the engine and the table came back
     empty on every call. It is wired through now, so an empty table is a
-    regression, not a reason to skip — this test is the regression guard
+    regression, not a reason to skip; this test is the regression guard
     and it has to fail if the drop comes back.
     """
     orbits = _full_feature_orbit()
@@ -1073,7 +1148,7 @@ def test_ephemeris_observation_sensitivities_no_silent_drops() -> None:
     result = generate_ephemeris(orbits, observers, uncertainty_method=UncertaintyMethod.FIRST_ORDER)
     sens = result.sensitivity
     assert sens is not None and len(sens) > 0, (
-        "EphemerisResult.sensitivity came back empty for an orbit carrying a covariance — "
+        "EphemerisResult.sensitivity came back empty for an orbit carrying a covariance, "
         "the observation-sensitivity chain has been dropped at the C ABI again"
     )
 
@@ -1094,10 +1169,15 @@ def test_ephemeris_no_silent_drops() -> None:
     observers = Observers.from_code(
         "689", Epochs.from_mjd([61000.5, 61010.5, 61020.5], scale="tdb")
     )
-    result = generate_ephemeris(orbits, observers)
+    result = generate_ephemeris(
+        orbits,
+        observers,
+        # The sky joint's expansion index is formed only when asked.
+        config=EphemerisConfig(propagation=PropagationConfig(assess_expansion_validity=True)),
+    )
 
     if len(result.ephemeris) == 0:
-        pytest.skip("No ephemeris rows generated.")
+        pytest.fail("No ephemeris rows generated.", pytrace=False)
 
     bad_null, bad_not_null = _check_no_silent_drops(result.ephemeris, "Ephemeris")
     assert not (bad_null or bad_not_null), _format_failures("Ephemeris", bad_null, bad_not_null)
@@ -1110,9 +1190,9 @@ def test_impact_probabilities_no_silent_drops() -> None:
         end_epoch=Epochs.from_mjd([63000.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     if len(ips) == 0:
-        pytest.skip("No impact-probability rows produced.")
+        pytest.fail("No impact-probability rows produced.", pytrace=False)
 
     bad_null, bad_not_null = _check_no_silent_drops(ips, "ImpactProbabilities")
     assert not (bad_null or bad_not_null), _format_failures(
@@ -1134,11 +1214,11 @@ def test_impactor_impact_probabilities_carry_the_surface_point() -> None:
     * **Population is a property of the trajectory, not the method.** The
       impact point is the nominal trajectory's surface crossing (copied
       from the matching ``Impact`` event), so every uncertainty method
-      reports the same coordinates — an impacting row is never null and a
+      reports the same coordinates; an impacting row is never null and a
       fly-by row is never non-null, whichever method produced it.
     * **The coordinates are real.** 2008 TC3 fell over the Nubian Desert
       in northern Sudan on 2008-10-07 (Jenniskens et al. 2009, *Nature*
-      458, 485 — the Almahata Sitta fall), so the recovered sub-point must
+      458, 485, the Almahata Sitta fall), so the recovered sub-point must
       land in that region, on the surface.
     """
     orbit = _impactor_orbit()
@@ -1148,13 +1228,13 @@ def test_impactor_impact_probabilities_carry_the_surface_point() -> None:
             end_epoch=Epochs.from_mjd([54747.0], scale="tdb"),
             methods=[method],
             body_filter=[Origin.EARTH],
-        )
+        ).probabilities
         assert len(ips) > 0, f"impactor fixture produced no IP row under {method.value}"
 
         miss = ips.miss_distance_km.to_numpy(zero_copy_only=False)
         radius = ips.effective_radius_km.to_numpy(zero_copy_only=False)
         assert np.all(miss < radius), (
-            "impactor fixture no longer strikes Earth — the fixture has regressed "
+            "impactor fixture no longer strikes Earth; the fixture has regressed "
             f"(miss {miss} km vs effective radius {radius} km)"
         )
 
@@ -1179,9 +1259,9 @@ def test_b_planes_no_silent_drops() -> None:
         end_epoch=Epochs.from_mjd([63000.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).b_planes
     if len(bps) == 0:
-        pytest.skip("No b-plane rows produced.")
+        pytest.fail("No b-plane rows produced.", pytrace=False)
 
     bad_null, bad_not_null = _check_no_silent_drops(bps, "BPlanes")
     assert not (bad_null or bad_not_null), _format_failures("BPlanes", bad_null, bad_not_null)
@@ -1191,7 +1271,7 @@ def test_b_planes_no_silent_drops() -> None:
 #
 # The forward-model marshals (propagate / generate_ephemeris / impact) used to
 # silently drop the fitted non-grav 3x3 covariance (`ng_covariance`) that the
-# OD path already threaded — only the OD determine→refine loop carried it. The
+# OD path already threaded; only the OD determine→refine loop carried it. The
 # fix routes every builder through one exhaustive `assemble_orbit` chokepoint
 # and adds the (has_non_grav_cov, non_grav_cov) kwargs to each entry point. The
 # load-bearing assertion below is a DIFFERENCE, not a magnitude: an orbit with
@@ -1199,7 +1279,7 @@ def test_b_planes_no_silent_drops() -> None:
 # than the otherwise-identical orbit without one, because the non-grav
 # parameter uncertainty maps into state uncertainty through the STM's non-grav
 # partials. That only happens when the non-grav force term is active, so this
-# fixture carries a real (transverse Yarkovsky) A2 — unlike the all-zero-coef
+# fixture carries a real (transverse Yarkovsky) A2, unlike the all-zero-coef
 # `_full_feature_orbit`, where the covariance is inert.
 
 
@@ -1226,7 +1306,7 @@ def _non_grav_solved_orbit(with_cov: bool) -> CartesianOrbits:
     )
     non_grav = NonGravParams.from_kwargs(
         a1=[0.0],
-        a2=[1.0e-14],  # transverse Yarkovsky (AU/day^2) — activates the non-grav term
+        a2=[1.0e-14],  # transverse Yarkovsky (au/day^2); activates the non-grav term
         a3=[0.0],
         model=["inverse_square"],
     )
@@ -1259,11 +1339,11 @@ def _position_sigma(states: CartesianOrbits) -> np.ndarray:
 
 def test_ng_covariance_reaches_propagated_covariance() -> None:
     """A fitted non-grav covariance must inflate the propagated per-state
-    covariance — the direct reproduction of the dropped-covariance bug.
+    covariance, the direct reproduction of the dropped-covariance bug.
 
     Propagates two orbits identical except for the presence of ``ng_covariance``
     and asserts (1) the per-state position sigma is strictly larger with the
-    covariance present (proving it reached the engine — the bug dropped it and
+    covariance present (proving it reached the engine; the bug dropped it and
     the two runs were bit-identical), and (2) the no-covariance run is
     deterministic (control: re-running it reproduces the covariance exactly, so
     the difference in (1) is attributable to ``ng_covariance``, not noise).
@@ -1287,7 +1367,7 @@ def test_ng_covariance_reaches_propagated_covariance() -> None:
     # Later states must be strictly inflated by the non-grav prior. (The first
     # state is at the epoch, where the covariance is the input 6x6 for both.)
     assert np.all(sig_with[1:] > sig_without[1:] * (1.0 + 1.0e-6)), (
-        "ng_covariance did not inflate the propagated covariance — it was "
+        "ng_covariance did not inflate the propagated covariance; it was "
         f"dropped before reaching the engine.\n  with cov: {sig_with}\n"
         f"  without:  {sig_without}"
     )
@@ -1315,13 +1395,13 @@ def test_ng_covariance_threads_through_ephemeris_and_impact() -> None:
     reaches these paths without a marshal-time drop or crash. This test drives
     both with a covariance-bearing orbit and asserts they produce valid output.
 
-    A numeric DIFFERENCE assertion is deliberately NOT made here — it is not
+    A numeric DIFFERENCE assertion is deliberately NOT made here; it is not
     observable in this distribution:
 
-    * generate_ephemeris — the sky (spherical) covariance is dropped at the C
+    * generate_ephemeris: the sky (spherical) covariance is dropped at the C
       ABI (see the ``Ephemeris.coordinates.covariance.*`` allow-list entries
       above), so the non-grav contribution cannot be read back from Python.
-    * compute_impact_probabilities / compute_b_planes — the engine's IP /
+    * compute_impact_probabilities / compute_b_planes: the engine's IP /
       B-plane uncertainty is built from the 6x6 state covariance only; it does
       not fold in the non-grav 3x3, so ``sigma_distance`` is unchanged by
       ``ng_covariance`` (verified: unchanged even with a 1e-12 covariance).
@@ -1342,13 +1422,13 @@ def test_ng_covariance_threads_through_ephemeris_and_impact() -> None:
         end_epoch=Epochs.from_mjd([62300.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     bps = compute_b_planes(
         orbits,
         end_epoch=Epochs.from_mjd([62300.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).b_planes
     # The Apophis 2029 flyby fires a close approach, so both channels return a
     # row; a finite sigma confirms the covariance-bearing orbit propagated
     # through without a marshal-time failure.
@@ -1362,7 +1442,7 @@ def test_ng_covariance_threads_through_ephemeris_and_impact() -> None:
 #
 # The plan's output surface has two blocks that are null by construction
 # on the wrong kind of row (sky-plane geometry on radar, the radar block
-# on optical), so the fixture below carries BOTH kinds — the allow-list
+# on optical), so the fixture below carries BOTH kinds; the allow-list
 # is a last resort and neither block needs an entry.
 
 
@@ -1375,7 +1455,7 @@ def _plan_orbit_barycentric() -> CartesianOrbits:
     fixtures cannot drift; the origin shift is a pure translation, so the
     packed joint carries over unchanged.
     """
-    orbits = transform_orbits(_full_feature_orbit(), CartesianOrbits, origin=Origin.SSB)
+    orbits = transform_orbits(_full_feature_orbit(), CartesianOrbits, origin=Origin.SSB).orbits
     return orbits.set_column("orbit_id", pa.array(["PLAN_TEST"], type=pa.large_string()))
 
 
@@ -1415,6 +1495,7 @@ _PLAN_SUBTABLES: list[tuple[str, str]] = [
     ("metrics", "PlanMetrics"),
     ("candidates", "PlanCandidates"),
     ("ephemeris", "PlanEphemeris"),
+    ("warnings", "PropagationWarnings"),
 ]
 
 
@@ -1422,7 +1503,7 @@ def test_plan_subtables_coverage_is_complete() -> None:
     """Forcing function: every quivr table declared on ``PlanResult`` must
     be in :data:`_PLAN_SUBTABLES`, so the silent-drop walk can't miss one.
 
-    Static (reads ``PlanResult.__annotations__`` — no engine call). The
+    Static (reads ``PlanResult.__annotations__``, no engine call). The
     failure mode it guards is a new output table landing upstream without
     anyone extending the walk, leaving it silently unchecked.
     """
@@ -1434,7 +1515,28 @@ def test_plan_subtables_coverage_is_complete() -> None:
 
     # The scalar labels (orbit_id, active_width, log_det_gain, resolved_method)
     # are not tables.
-    scalars = {"orbit_id", "active_width", "log_det_gain", "resolved_method"}
+    # The survival statement, the triggers, the branches, the census, the
+    # conditioning window, the detection bound, the report method and the
+    # planning warnings are dataclass values, not quivr tables; their
+    # per-field decode is covered by test_plan_survival.
+    scalars = {
+        "orbit_id",
+        "active_width",
+        "log_det_gain",
+        "resolved_method",
+        "resolved_report_method",
+        "report_epoch",
+        "prior_epoch",
+        "prior_sigma_a2",
+        "posterior_sigma_a2",
+        "survival",
+        "escalation_triggers",
+        "conditioned_through",
+        "posterior_support_census",
+        "branch_gains",
+        "detection_information",
+        "planning_warnings",
+    }
     declared = {
         name: class_name(t)
         for name, t in _planmod.PlanResult.__annotations__.items()
@@ -1452,12 +1554,12 @@ def test_plan_subtables_coverage_is_complete() -> None:
     if missing:
         problems.append(
             f"PlanResult table(s) NOT walked by test_no_silent_drops: {sorted(missing)} "
-            "— add them to _PLAN_SUBTABLES so they're checked for silent drops."
+            "(add them to _PLAN_SUBTABLES so they're checked for silent drops)."
         )
     if extra:
         problems.append(
             f"_PLAN_SUBTABLES lists table(s) not on PlanResult: {sorted(extra)} "
-            "— remove the stale entries (renamed/removed upstream)."
+            "(remove the stale entries (renamed/removed upstream))."
         )
     if renamed:
         problems.append(f"_PLAN_SUBTABLES class-name mismatch vs PlanResult: {renamed}")
@@ -1478,7 +1580,7 @@ def test_plan_candidates_no_silent_drops() -> None:
     plan = evaluate_plan(_plan_orbit_barycentric(), _plan_candidates())
 
     # `_check_no_silent_drops` skips zero-row columns, so without this the
-    # whole walk passes vacuously on an empty table — and PlanCandidates
+    # whole walk passes vacuously on an empty table, and PlanCandidates
     # is the table the surface exists to produce.
     assert len(plan.candidates) == len(_plan_candidates()), (
         f"expected one row per submitted candidate, got {len(plan.candidates)}"
@@ -1487,6 +1589,40 @@ def test_plan_candidates_no_silent_drops() -> None:
     assert not (bad_null or bad_not_null), _format_failures(
         "PlanCandidates", bad_null, bad_not_null
     )
+
+
+def test_second_order_plan_measures_the_candidate_pairs() -> None:
+    """The two pairs the walk above allow-lists are present, per optical candidate and
+    per observed axis, under the second-order method, and null on the radar rows."""
+    from empyrean import PlanningConfig
+
+    plan = evaluate_plan(
+        _plan_orbit_barycentric(),
+        _plan_candidates(),
+        PlanningConfig(uncertainty_method=UncertaintyMethod.SECOND_ORDER),
+    )
+    kinds = plan.candidates.kind.to_pylist()
+    shifts = plan.candidates.sky_mean_shift_arcsec.to_pylist()
+    curv = plan.candidates.curvature_index.to_pylist()
+    assert len(shifts) == len(curv) == len(kinds)
+    for kind, shift, index in zip(kinds, shifts, curv, strict=True):
+        assert (index is not None) and len(index) == 2, "second order measures it for every row"
+        assert all(v >= 0.0 for v in index)
+        if kind == "optical":
+            assert shift is not None and len(shift) == 2
+        else:
+            assert shift is None, "a radar candidate has no sky mean shift"
+
+
+def test_plan_states_where_it_was_evaluated_and_has_no_a2_on_a_state_only_plan() -> None:
+    plan = evaluate_plan(_plan_orbit_barycentric(), _plan_candidates())
+    assert len(plan.report_epoch) == 1 and len(plan.prior_epoch) == 1
+    assert plan.report_epoch.scale == "tdb" and plan.prior_epoch.scale == "tdb"
+    # The orbit declares its Marsden coefficients, so the plan is over the state and
+    # every one of them (6 + 3); this entry used to plan the state alone (6).
+    assert plan.active_width == 9
+    # A2 is in the solve-for set, so its prior and posterior sigma are stated.
+    assert plan.prior_sigma_a2 is not None and plan.posterior_sigma_a2 is not None
 
 
 def test_plan_ephemeris_no_silent_drops() -> None:
@@ -1514,7 +1650,7 @@ def test_plan_radar_provenance_is_carried_not_summarized() -> None:
 
 
 # ══════════════════════════════════════════════════════════════════
-#  Photometric parameter covariance — the sigma_photo input slot
+#  Photometric parameter covariance: the sigma_photo input slot
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -1585,7 +1721,7 @@ def test_no_phot_covariance_leaves_mag_sigma_absent() -> None:
 
 
 def test_phot_covariance_survives_a_parquet_round_trip() -> None:
-    """The orbit-file write path carried NO photometry at all — the
+    """The orbit-file write path carried NO photometry at all; the
     Python batch dict emitted none of the ``phot_*`` keys its own read
     direction consumed, and ``batch_to_orbits`` never called
     ``set_photometric_params``. This fails at both ends on the pre-fix
@@ -1620,7 +1756,7 @@ def test_a_null_h_writes_no_photometry_at_all() -> None:
 
     ``extract_photometry`` used to ``nan_to_num`` a null H to 0.0 while
     still resolving the model tag, so this row was written as HG with
-    H = 0.0 mag — roughly 20 mag brighter than reality, a number the
+    H = 0.0 mag, roughly 20 mag brighter than reality, a number the
     caller never supplied and that ``generate_ephemeris`` then predicts
     from. Before the write direction carried photometry at all the file
     simply held NULL; the fix restores that.
@@ -1640,7 +1776,7 @@ def test_a_null_h_writes_no_photometry_at_all() -> None:
 
     d = orbits_to_orbit_batch_dict(orbits)
     assert d["phot_system"] == [None], (
-        "a row with no absolute magnitude must emit no phase function — a tag beside a "
+        "a row with no absolute magnitude must emit no phase function, a tag beside a "
         "fabricated H = 0 is what reached the file before"
     )
 
@@ -1709,8 +1845,8 @@ def test_an_asymmetric_photometric_covariance_is_refused_by_name() -> None:
 def test_a_covariance_with_no_photometry_to_attach_to_is_refused() -> None:
     """A photometric covariance on a row with no absolute magnitude (or
     no model tag) has nowhere to go: every downstream absence test is
-    ``!h.is_finite()``, so the whole PhotometricParams — covariance
-    included — is dropped at the engine boundary. The batch dict sent
+    ``!h.is_finite()``, so the whole PhotometricParams, covariance
+    included, is dropped at the engine boundary. The batch dict sent
     ``has_phot_covariance = True`` beside ``phot_system = None`` and the
     3x3 vanished between layers; refuse it by name instead.
     """
@@ -1739,7 +1875,7 @@ def test_a_covariance_with_no_photometry_to_attach_to_is_refused() -> None:
         extract_photometry(null_model)
 
     # A null H with NO covariance stays the quiet, legitimate "no
-    # photometry" path — this is about the covariance, not about null H.
+    # photometry" path; this is about the covariance, not about null H.
     d = orbits_to_orbit_batch_dict(
         _photometric_orbit(None).set_column(
             "photometric",
@@ -1770,7 +1906,7 @@ def test_photometry_with_a_zero_absolute_magnitude_is_refused() -> None:
 def test_extract_photometry_reads_the_slope_slot_the_model_names() -> None:
     """``extract_photometry`` read the ``g`` column unconditionally, so an
     ``hg12`` orbit reached the engine with ``slope1 = 0.0`` and an
-    ``hg1g2`` orbit lost G2 — a silently wrong phase function, not the
+    ``hg1g2`` orbit lost G2, a silently wrong phase function, not the
     one the caller asked for.
     """
     from empyrean._convert import extract_photometry

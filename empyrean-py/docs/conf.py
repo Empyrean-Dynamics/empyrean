@@ -35,7 +35,7 @@ extensions = [
     "agentdocs",  # regenerate SKILL.md + llms.txt from these pages
 ]
 
-# MyST extensions — `dollarmath` parses `$...$` (inline) and `$$...$$`
+# MyST extensions: `dollarmath` parses `$...$` (inline) and `$$...$$`
 # (display) in .md sources; sphinxcontrib-katex then renders them.
 # The previous `\\(...\\)` / `\\[...\\]` LaTeX-style delimiters survive
 # RST docstrings but get passed through verbatim by MyST without this.
@@ -67,7 +67,7 @@ napoleon_google_docstring = True
 napoleon_numpy_docstring = True
 napoleon_use_rtype = False
 
-# Intersphinx targets — let docstrings link out to the relevant ecosystem docs.
+# Intersphinx targets: let docstrings link out to the relevant ecosystem docs.
 intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "numpy": ("https://numpy.org/doc/stable/", None),
@@ -103,7 +103,7 @@ html_additional_pages = {"404": "404.html"}
 agentdocs_base_url = "https://docs.empyrean-dynamics.com"
 agentdocs_skill_dir = "../../plugins/empyrean/skills/empyrean"
 
-# ── KaTeX setup — matches the Rust /// docs convention ───────────────
+# ── KaTeX setup: matches the Rust /// docs convention ───────────────
 
 katex_prerender = True
 katex_options = r"""{

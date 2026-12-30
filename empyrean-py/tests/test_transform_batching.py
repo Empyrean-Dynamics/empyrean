@@ -9,16 +9,16 @@ Two things have to hold for that to be a scheduling change rather than a
 numerical one, and both are asserted here:
 
 * **Bit-identity.** Element ``i`` of an ``N``-row result must equal, bit
-  for bit, the same row transformed on its own — elements, covariance,
+  for bit, the same row transformed on its own: elements, covariance,
   epoch, and the representation / frame / origin tags.
-* **No mixing.** Distinct inputs must stay distinct — a batch that
+* **No mixing.** Distinct inputs must stay distinct: a batch that
   applies one row's Jacobian to its neighbours, or reuses a row, is the
   failure mode a single-row comparison catches and a summary statistic
   does not.
 
 Deliberately **not** asserted here: a wall-clock ceiling. Measured A/B
 against the per-row loop, the batched form is ~17% faster at N=1000 and
-above and indistinguishable at N=1 — the engine's gravitational-parameter
+above and indistinguishable at N=1: the engine's gravitational-parameter
 and origin-shift memos are scoped to the Context, so they already amortize
 across successive single-state calls and the saving is the per-call FFI
 crossing rather than the shift itself. A margin that size cannot carry a
@@ -70,7 +70,7 @@ def _state_joint(cov6: np.ndarray) -> PackedJoint:
 
 
 def _orbit_table(n: int) -> CartesianOrbits:
-    """An ``n``-row Cartesian orbit table carrying a per-row width-6 joint —
+    """An ``n``-row Cartesian orbit table carrying a per-row width-6 joint,
     the orbit-level analogue of :func:`_table` for ``transform_orbits``."""
     coords = _table(n, with_covariance=False)
     joints = [_state_joint(_covariance(_EPOCHS[i])) for i in range(n)]
@@ -139,7 +139,7 @@ def _columns(table) -> dict:
         (KeplerianCoordinates, None, None),
         # Frame only.
         (CartesianCoordinates, Frame.ECLIPTICJ2000, None),
-        # Origin only — forces the SPK origin shift, the memoized step.
+        # Origin only: forces the SPK origin shift, the memoized step.
         (CartesianCoordinates, None, Origin.SSB),
         # Every axis at once.
         (KeplerianCoordinates, Frame.ECLIPTICJ2000, Origin.SSB),
@@ -155,14 +155,14 @@ def test_batch_elements_are_bit_identical_to_single_rows(target, frame, origin):
     n = 4
     batch = empyrean.transform_coordinates(
         _table(n, with_covariance=False), target, frame=frame, origin=origin
-    )
+    ).coordinates
     assert len(batch) == n, "the batch must return exactly one row per input row"
 
     batch_cols = _columns(batch)
     for i in range(n):
         alone = empyrean.transform_coordinates(
             _table(n, with_covariance=False)[i : i + 1], target, frame=frame, origin=origin
-        )
+        ).coordinates
         alone_cols = _columns(alone)
         assert batch_cols["__frame__"] == alone_cols["__frame__"], (
             f"element {i}: frame attribute diverged"
@@ -193,13 +193,15 @@ def test_covariance_survives_the_batch_bit_identically():
     """
     n = 4
     orbits = _orbit_table(n)
-    batch = transform_orbits(orbits, KeplerianOrbits, frame=Frame.ECLIPTICJ2000, origin=Origin.SSB)
+    batch = transform_orbits(
+        orbits, KeplerianOrbits, frame=Frame.ECLIPTICJ2000, origin=Origin.SSB
+    ).orbits
     batch_blocks = [batch.covariance.joint(i).state_block() for i in range(n)]
 
     for i in range(n):
         alone = transform_orbits(
             orbits[i : i + 1], KeplerianOrbits, frame=Frame.ECLIPTICJ2000, origin=Origin.SSB
-        )
+        ).orbits
         np.testing.assert_array_equal(
             batch_blocks[i],
             alone.covariance.joint(0).state_block(),
@@ -208,7 +210,7 @@ def test_covariance_survives_the_batch_bit_identically():
             ),
         )
 
-    # Distinct inputs must stay distinct — a shared-Jacobian bug collapses
+    # Distinct inputs must stay distinct: a shared-Jacobian bug collapses
     # them and would otherwise pass the comparison above only by accident.
     assert not np.array_equal(batch_blocks[0], batch_blocks[1]), (
         "distinct input covariances must not come back identical"
@@ -218,5 +220,5 @@ def test_covariance_survives_the_batch_bit_identically():
 def test_empty_table_round_trips():
     """A zero-row table is a no-op, not a crash and not a null result."""
     empty = _table(4, with_covariance=False)[0:0]
-    out = empyrean.transform_coordinates(empty, KeplerianCoordinates)
+    out = empyrean.transform_coordinates(empty, KeplerianCoordinates).coordinates
     assert len(out) == 0

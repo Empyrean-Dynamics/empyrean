@@ -47,7 +47,7 @@ const APOPHIS: [f64; 6] = [
 const T0_MJD: f64 = 61000.0;
 const OBS_MJD: f64 = 61030.5;
 
-/// 1σ on H, in magnitudes — a realistic short-arc photometric fit.
+/// 1σ on H, in magnitudes; a realistic short-arc photometric fit.
 const SIGMA_H: f64 = 0.3;
 
 fn base_orbit() -> Orbit {
@@ -104,8 +104,7 @@ fn mag_sigma(ctx: &Context, orbit: Orbit) -> f64 {
 #[test]
 fn photometric_covariance_alone_reports_sigma_h_exactly() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping photometric_covariance_alone_...: no data dir");
-        return;
+        panic!("cannot run photometric_covariance_alone_...: no data dir");
     };
     let orbit = base_orbit().with_photometry_covariance(Some([
         [SIGMA_H * SIGMA_H, 0.0, 0.0],
@@ -122,12 +121,11 @@ fn photometric_covariance_alone_reports_sigma_h_exactly() {
 
 /// The quadrature sum. With BOTH a state covariance and a photometric
 /// one, σ_V must be sqrt(σ_state² + σ_H²) against the same row's
-/// state-only value — the two terms are summed as independent.
+/// state-only value; the two terms are summed as independent.
 #[test]
 fn photometric_and_state_terms_add_in_quadrature() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping photometric_and_state_terms_add_in_quadrature: no data dir");
-        return;
+        panic!("cannot run photometric_and_state_terms_add_in_quadrature: no data dir");
     };
     let state_only = mag_sigma(&ctx, with_state_covariance(base_orbit()));
     assert!(
@@ -161,8 +159,7 @@ fn photometric_and_state_terms_add_in_quadrature() {
 #[test]
 fn no_covariance_of_either_kind_reports_nan() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping no_covariance_of_either_kind_reports_nan: no data dir");
-        return;
+        panic!("cannot run no_covariance_of_either_kind_reports_nan: no data dir");
     };
     let sigma_v = mag_sigma(&ctx, base_orbit());
     assert!(
@@ -177,8 +174,7 @@ fn no_covariance_of_either_kind_reports_nan() {
 #[test]
 fn slope_variance_alone_still_contributes() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping slope_variance_alone_still_contributes: no data dir");
-        return;
+        panic!("cannot run slope_variance_alone_still_contributes: no data dir");
     };
     let orbit = base_orbit().with_photometry_covariance(Some([
         [0.0, 0.0, 0.0],
@@ -200,15 +196,14 @@ fn slope_variance_alone_still_contributes() {
 ///
 /// The docs said "an orbit with a photometric covariance and no state
 /// covariance reports σ_V = σ_H exactly" without that qualifier, which
-/// is false for every SBDB-queried orbit — SBDB publishes σ_H AND σ_G,
+/// is false for every SBDB-queried orbit; SBDB publishes σ_H AND σ_G,
 /// so the ingested 3×3 is diag(σ_H², σ_G², 0) and the slope term
 /// contracts against ∂V/∂slope. This pins the qualified claim from both
 /// sides.
 #[test]
 fn a_slope_variance_makes_sigma_v_exceed_sigma_h() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping a_slope_variance_makes_sigma_v_exceed_sigma_h: no data dir");
-        return;
+        panic!("cannot run a_slope_variance_makes_sigma_v_exceed_sigma_h: no data dir");
     };
     // The published SBDB Apophis photometric sigmas.
     const SIGMA_H_SBDB: f64 = 0.19;
@@ -238,19 +233,18 @@ fn a_slope_variance_makes_sigma_v_exceed_sigma_h() {
     assert!(
         with_slope > SIGMA_H_SBDB + 1e-9,
         "SBDB's published diag(sigma_H^2, sigma_G^2, 0) must report sigma_V strictly \
-         above sigma_H — the slope variance contracts against dV/dslope, it does not \
+         above sigma_H, the slope variance contracts against dV/dslope, it does not \
          drop out; got {with_slope} vs {SIGMA_H_SBDB}"
     );
 }
 
 /// A covariance that is present but contracts to zero variance still
-/// reports NaN — the "finite iff a covariance was carried" reading is
+/// reports NaN; the "finite iff a covariance was carried" reading is
 /// false in the reverse direction.
 #[test]
 fn a_zero_photometric_covariance_still_reports_nan() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping a_zero_photometric_covariance_still_reports_nan: no data dir");
-        return;
+        panic!("cannot run a_zero_photometric_covariance_still_reports_nan: no data dir");
     };
     let sigma_v = mag_sigma(
         &ctx,
@@ -263,15 +257,14 @@ fn a_zero_photometric_covariance_still_reports_nan() {
     );
 }
 
-/// The H–slope correlation is honored: the same diagonal with a strongly
+/// The H-slope correlation is honored: the same diagonal with a strongly
 /// negative off-diagonal (the shape a real HG fit produces) gives a
 /// different σ_V than the diagonal alone. A marshal that copied only the
 /// diagonal would give the same number twice.
 #[test]
 fn off_diagonal_terms_change_sigma_v() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping off_diagonal_terms_change_sigma_v: no data dir");
-        return;
+        panic!("cannot run off_diagonal_terms_change_sigma_v: no data dir");
     };
     let diag = [
         [SIGMA_H * SIGMA_H, 0.0, 0.0],
@@ -301,13 +294,12 @@ fn off_diagonal_terms_change_sigma_v() {
 /// `write_orbits_parquet`, read back, and re-fed to ephemeris generation
 /// still reports the same σ_V.
 ///
-/// FAILS on the pre-fix code at BOTH ends — the write marshal dropped
+/// FAILS on the pre-fix code at BOTH ends: the write marshal dropped
 /// photometry outright and the read marshal had no covariance slot.
 #[test]
 fn photometric_covariance_survives_a_parquet_round_trip_into_sigma_v() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping photometric_covariance_survives_a_parquet_round_trip: no data dir");
-        return;
+        panic!("cannot run photometric_covariance_survives_a_parquet_round_trip: no data dir");
     };
     let phot_cov = [
         [SIGMA_H * SIGMA_H, -0.9 * SIGMA_H * 0.05, 0.0],

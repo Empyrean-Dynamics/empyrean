@@ -6,6 +6,9 @@ from empyrean.io.ephemeris import (
     write_ephemeris_parquet,
 )
 from empyrean.io.events import (
+    read_events_csv,
+    read_events_json,
+    read_events_parquet,
     write_events_csv,
     write_events_json,
     write_events_parquet,
@@ -33,6 +36,9 @@ __all__ = [
     "query_observations",
     "query_radar",
     "query_sbdb",
+    "read_events_csv",
+    "read_events_json",
+    "read_events_parquet",
     "read_orbits_csv",
     "read_orbits_json",
     "read_orbits_parquet",

@@ -2,20 +2,20 @@
 //!
 //! Three file formats are supported per data type:
 //!
-//! - **Parquet** — round-trips covariance and is the canonical batch
+//! - **Parquet**: round-trips covariance and is the canonical batch
 //!   format. Recommended for data that flows back into the propagator
 //!   (parquet's nullable covariance columns are the only way to
 //!   round-trip uncertainty).
-//! - **JSON** — human-readable, retains structure (covariance arrays
+//! - **JSON**: human-readable, retains structure (covariance arrays
 //!   when present), good for small batches and config-style use.
-//! - **CSV** — flat row-per-record, easiest to feed into spreadsheets or
+//! - **CSV**: flat row-per-record, easiest to feed into spreadsheets or
 //!   shell pipelines. Carries the same columns as parquet, covariance
 //!   included; the two differ only in how a non-computable number is
 //!   spelled (CSV writes a literal `NaN`, JSON writes `null`, since
 //!   JSON has no NaN literal).
 //!
 //! Orbits support read + write in all three formats; ephemeris,
-//! events, residuals, and the per-object fit summary are write-only —
+//! events, residuals, and the per-object fit summary are write-only;
 //! the propagator / OD pipeline is the canonical producer.
 //!
 //! All conversion happens at the FFI boundary; the wrapper returns
@@ -45,7 +45,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 
 /// Path → CString helper shared across the I/O sub-modules.
-pub(super) fn path_to_cstring(path: &Path) -> Result<CString> {
+pub(crate) fn path_to_cstring(path: &Path) -> Result<CString> {
     let bytes = path
         .to_str()
         .ok_or_else(|| Error::invalid_input("path is not valid UTF-8"))?

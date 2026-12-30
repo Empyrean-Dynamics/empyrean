@@ -2,9 +2,9 @@
 
 ``compute_impact_probabilities`` / ``compute_b_planes`` used to collapse each
 method spec to a bare integer tag, and the Rust binding rebuilt every method
-from engine defaults. A ``SigmaPoint(n_sigma=2.0)`` /
-``MonteCarlo(n_samples=100_000, seed=...)`` / ``GaussianMixture(threshold=0.5,
-...)`` therefore ran with default parameters, silently. Only *non-default*
+from engine defaults. A ``MonteCarlo(n_samples=100_000, seed=...)`` /
+``GaussianMixture(threshold=0.5, ...)`` therefore ran with default
+parameters, silently. Only *non-default*
 specs were affected: a default-constructed dataclass lowers to the same seven
 values the engine already used, which is what the invariant test at the bottom
 of this file pins.
@@ -39,7 +39,7 @@ from empyrean.propagation.config import (
     _uncertainty_method_params,
 )
 
-# 2008 TC3 on its final approach to Earth — the same offline cometary
+# 2008 TC3 on its final approach to Earth, the same offline cometary
 # elements ``test_no_silent_drops`` uses. It is the cheapest fixture that
 # actually produces impact rows (one-day window, no network), which the
 # Monte-Carlo and Gaussian-mixture assertions below need: a method's
@@ -93,7 +93,7 @@ def _impactor_orbit() -> CartesianOrbits:
         frame="ecliptic_j2000",
         origin=[str(Origin.SUN)],
     )
-    cart = empyrean.transform_coordinates(com, CartesianCoordinates)
+    cart = empyrean.transform_coordinates(com, CartesianCoordinates).coordinates
     cov = np.diag([1e-12, 1e-12, 1e-12, 1e-16, 1e-16, 1e-16])[None, :, :]
     cart = cart.set_column("covariance", CartesianCovariance.from_matrix(cov))
     return CartesianOrbits.from_kwargs(
@@ -110,7 +110,7 @@ def impactor() -> CartesianOrbits:
 
 
 # ══════════════════════════════════════════════════════════════════
-#  SigmaPoint — threading surfaces the engine's loud rejection
+#  SigmaPoint: threading surfaces the engine's loud rejection
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -119,32 +119,30 @@ def impactor() -> CartesianOrbits:
     [compute_impact_probabilities, compute_b_planes],
     ids=["impact_probabilities", "b_planes"],
 )
-def test_non_default_sigma_point_is_rejected(compute) -> None:
+def test_sigma_point_takes_no_parameters_on_the_impact_path(compute) -> None:
     """PROVING.
 
-    The canonical 2N+1 unscented set is parameter-free, so villeneuve rejects
-    a non-default ``n_sigma`` loudly. Before the fix the impact path discarded
-    ``n_sigma=2.0`` and handed the engine ``SigmaPoint { n_sigma: 1.0 }``, so
-    the call succeeded and the user's request was silently reinterpreted —
-    verified against the binding: tag 2 with the default columns returns rows
-    without raising. Threading the parameter is what lets the rejection reach
-    the caller.
-
-    Runs on a covariance-free heliocentric fixture on purpose: the rejection
-    fires during force-model setup, before any integration.
+    The canonical 2N+1 unscented set is parameter-free, so a request for a
+    non-default ``n_sigma`` has nothing to land on: the spec refuses it at
+    construction, before any call, rather than handing the engine a
+    different set than the one asked for. (The impact path once discarded
+    ``n_sigma=2.0`` and ran the default set without a word.) The default
+    spec still reaches the engine and delivers.
     """
     empyrean.initialize()
-    with pytest.raises(Exception, match=r"[Ss]igma"):
-        compute(
-            _heliocentric_orbit(),
-            end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
-            methods=[SigmaPoint(n_sigma=2.0)],
-            body_filter=[Origin.EARTH],
-        )
+    with pytest.raises(TypeError):
+        SigmaPoint(n_sigma=2.0)  # type: ignore[call-arg]
+    out = compute(
+        _heliocentric_orbit(),
+        end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
+        methods=[SigmaPoint()],
+        body_filter=[Origin.EARTH],
+    )
+    assert out is not None
 
 
 # ══════════════════════════════════════════════════════════════════
-#  MonteCarlo — n_samples reaches the sampler
+#  MonteCarlo: n_samples reaches the sampler
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -165,7 +163,7 @@ def test_monte_carlo_n_samples_reaches_engine(impactor: CartesianOrbits) -> None
         end_epoch=Epochs.from_mjd([_TC3_END_MJD_TDB], scale="tdb"),
         methods=[MonteCarlo(n_samples=16, seed=11)],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     # Guard first: Monte-Carlo emits at most ONE row per body, while the
     # analytic methods emit one per close approach. An empty table would make
     # the set comparison below vacuously true.
@@ -175,7 +173,7 @@ def test_monte_carlo_n_samples_reaches_engine(impactor: CartesianOrbits) -> None
 
 
 # ══════════════════════════════════════════════════════════════════
-#  GaussianMixture — splitter knobs reach the AGM
+#  GaussianMixture: splitter knobs reach the AGM
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -186,7 +184,7 @@ def test_gaussian_mixture_params_reach_engine(impactor: CartesianOrbits) -> None
     fixes the component count, so ``agm_components`` reads back 5 and ``ip_agm``
     is finite. Before the fix the binding built the mixture with engine defaults
     (``threshold=1.0``), the splitter never fired on this fixture, and both
-    columns came back null — verified against the binding: tag 5 with the
+    columns came back null, verified against the binding: tag 5 with the
     default columns returns ``agm_components = 0`` / ``ip_agm = NaN``, which the
     wrapper nulls.
 
@@ -198,12 +196,12 @@ def test_gaussian_mixture_params_reach_engine(impactor: CartesianOrbits) -> None
         end_epoch=Epochs.from_mjd([_TC3_END_MJD_TDB], scale="tdb"),
         methods=[GaussianMixture(threshold=0.0, max_depth=1, components_per_split=5)],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     assert len(ips) > 0, "impactor fixture produced no Gaussian-mixture impact row"
     assert set(ips.method.to_pylist()) == {"gaussian_mixture"}
 
     components = [c for c in ips.agm_components.to_pylist() if c is not None]
-    assert components, "AGM splitter did not fire — components_per_split never reached it"
+    assert components, "AGM splitter did not fire: components_per_split never reached it"
     assert set(components) == {5}
 
     ip_agm = [p for p in ips.ip_agm.to_pylist() if p is not None]
@@ -220,7 +218,7 @@ def test_method_column_length_mismatch_raises() -> None:
     """PROVING (the validated channel did not exist before the fix).
 
     The seven parameter columns are consumed by index, never zipped. A short
-    column must be a typed error naming the column and both lengths — a bare
+    column must be a typed error naming the column and both lengths, a bare
     ``zip`` would truncate the method list and silently drop a requested
     method.
     """
@@ -288,22 +286,21 @@ def test_default_specs_lower_to_engine_defaults() -> None:
     assert params_dc == params_enum
 
 
-def test_tuned_auto_dataclass_is_accepted_and_lowers_its_thresholds() -> None:
-    """PROVING: a tuned ``Auto`` dataclass used to raise
-    ``TypeError: unsupported method spec: Auto`` from ``_method_to_tag`` on
-    the impact path, while the identical spec flowed through
-    ``propagate()`` — the two surfaces disagreed on the same method
-    vocabulary, and the message never said what the path accepted. ``Auto``
-    now lowers like every other dataclass: tag 4 plus its five threshold
-    columns, so a tuned kappa band reaches the engine instead of raising.
-    """
-    tags, params = _flatten_method_specs([Auto(threshold_first=0.05, threshold_mixture=5.0)])
+def test_auto_dataclass_lowers_to_its_tag_and_takes_no_thresholds() -> None:
+    """PROVING: ``Auto`` decides from the data, so it has no thresholds to
+    tune: the dataclass lowers like every other, to tag 4 and no threshold
+    columns, and a tuned spec is refused at construction rather than carried
+    to an engine that would ignore it."""
+    tags, params = _flatten_method_specs([Auto()])
     assert tags == [4]
-    assert params["method_auto_threshold_first"] == [0.05]
-    assert params["method_auto_threshold_mixture"] == [5.0]
+    assert not [k for k in params if k.startswith("method_auto_")], params
+    with pytest.raises(TypeError):
+        Auto(threshold_first=0.05)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        Auto(threshold_mixture=5.0)  # type: ignore[call-arg]
 
     # REGRESSION GUARD: a default-constructed Auto and its enum / wire-string
-    # shorthands lower to identical columns — the common case is unchanged.
+    # shorthands lower to identical columns; the common case is unchanged.
     tags_dc, params_dc = _flatten_method_specs([Auto()])
     tags_enum, params_enum = _flatten_method_specs([UncertaintyMethod.AUTO])
     tags_str, params_str = _flatten_method_specs(["auto"])

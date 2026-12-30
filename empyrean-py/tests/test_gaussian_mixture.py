@@ -11,7 +11,7 @@ It is HONORED on ``propagate``, where the mixture is born and retained.
 It is also DELIVERED on ``generate_ephemeris``: villeneuve 1.26.0's
 mixture generation seams fly the mixture through the optical generation
 pipeline (light time and all) and deliver its per-observation sky moment
-as the row covariance — ephemeris rows and a per-orbit ``DELIVERED``
+as the row covariance, ephemeris rows and a per-orbit ``DELIVERED``
 outcome, never a silent first-order sky covariance wearing the mixture's
 label. The ephemeris seam exposes the delivery, not the component
 breakdown: the per-component table lives on ``propagate``'s ``mixtures``;
@@ -21,13 +21,13 @@ So GaussianMixture and the sampling methods alike now deliver on the
 ephemeris path. Away from a close approach the mixture reduces to the
 linear ``Φ·Σ·Φᵀ`` mapping, so for a well-determined object the delivered
 sky covariance reads back very close to ``FIRST_ORDER`` while remaining a
-distinct engine path (not a bit-identical downgrade) — a distinction
+distinct engine path (not a bit-identical downgrade), a distinction
 these tests pin, because collapsing the two would hide a silent downgrade.
 
 Its distinctive product is the mixture-corrected impact probability at
 close approaches; away from encounters the output-state covariance is the
 linear ``Φ·Σ·Φᵀ`` mapping, so for a well-determined object it reads back
-very close to ``FIRST_ORDER`` (tagged ``linear``) — that is expected, not
+very close to ``FIRST_ORDER`` (tagged ``linear``); that is expected, not
 a bug. These tests therefore assert the call *runs*, returns a *finite*
 covariance, and *reaches a distinct engine path* (not a silent downgrade
 to the literal first-order code), rather than asserting a large numerical
@@ -66,7 +66,7 @@ def _mixture_tables_equal(a, b) -> bool:
     positive-definite component, and pyarrow's ``Table.equals`` treats
     ``NaN != NaN``, so it cannot express the bit-identity of a NaN-bearing
     column. This compares the whole table (nested joint sub-table included)
-    NaN-aware — a NaN matches a NaN — so it is strictly the faithful
+    NaN-aware (a NaN matches a NaN), so it is strictly the faithful
     round-trip check, not a looser one.
     """
     import math
@@ -85,7 +85,7 @@ def _mixture_tables_equal(a, b) -> bool:
 
 def _orbit_with_covariance() -> CartesianOrbits:
     """A self-contained, network-free heliocentric orbit with a finite
-    state covariance — enough to exercise the covariance-propagation path
+    state covariance, enough to exercise the covariance-propagation path
     without querying SBDB/MPC (mirrors ``test_uncertainty_methods.py``)."""
     cov = np.zeros((1, 6, 6))
     for k, d in enumerate([1e-12, 1e-12, 1e-12, 1e-16, 1e-16, 1e-16]):
@@ -132,7 +132,7 @@ def observers():
 
 
 # ══════════════════════════════════════════════════════════════════
-#  Static wiring — the maps every distribution channel shares
+#  Static wiring: the maps every distribution channel shares
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -177,14 +177,14 @@ def test_component_status_sky_linearization_refused_decodes_by_name() -> None:
 
     assert ComponentStatus("SkyLinearizationRefused") is ComponentStatus.SKY_LINEARIZATION_REFUSED
     # The side value ``rho`` carries the on-sky angular extent (radians) for
-    # this status — a distinct quantity from CurvatureRefused's ρ — so the two
-    # refusal members stay distinct, never collapsed onto one tag.
-    assert ComponentStatus.SKY_LINEARIZATION_REFUSED != ComponentStatus.CURVATURE_REFUSED
+    # this status; the curved-disc refusal carries none, so the two refusal
+    # members stay distinct, never collapsed onto one tag.
+    assert ComponentStatus.SKY_LINEARIZATION_REFUSED != ComponentStatus.CURVED_DISC_REFUSED
     assert ComponentStatus.SKY_LINEARIZATION_REFUSED.value == "SkyLinearizationRefused"
 
 
 # ══════════════════════════════════════════════════════════════════
-#  propagate — GaussianMixture runs and returns a finite covariance
+#  propagate: GaussianMixture runs and returns a finite covariance
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -215,9 +215,9 @@ def test_propagate_gaussian_mixture_reaches_engine(orbit: CartesianOrbits, times
     """Proof-of-reach: GaussianMixture must execute a distinct engine path,
     NOT be silently downgraded to the literal first-order code. Under a
     silent downgrade the covariance would be *bit-identical* to
-    ``FIRST_ORDER``; here it is deterministically distinct yet — as the
+    ``FIRST_ORDER``; here it is deterministically distinct yet, as the
     method's contract predicts for a well-determined object away from an
-    encounter — numerically very close to it (the linear ``Φ·Σ·Φᵀ``
+    encounter, numerically very close to it (the linear ``Φ·Σ·Φᵀ``
     mapping).
     """
     m_gmm = empyrean.propagate(
@@ -235,7 +235,7 @@ def test_propagate_gaussian_mixture_reaches_engine(orbit: CartesianOrbits, times
     np.testing.assert_array_equal(m_gmm, m_gmm2)
     # Distinct engine path: not a silent downgrade to the FIRST_ORDER code.
     assert not np.array_equal(m_gmm, m_fo), (
-        "GaussianMixture covariance is bit-identical to first-order — the method was ignored"
+        "GaussianMixture covariance is bit-identical to first-order, the method was ignored"
     )
     # Expected regime: for a well-determined object away from an encounter,
     # the mixture reduces to the linear mapping (reads back very close to FO).
@@ -245,7 +245,7 @@ def test_propagate_gaussian_mixture_reaches_engine(orbit: CartesianOrbits, times
 def test_propagate_gaussian_mixture_params_flow(orbit: CartesianOrbits, times: Epochs) -> None:
     """The AGM parameters flow to the engine rather than being clamped to
     defaults at the wrapper: a non-default ``components_per_split`` is
-    accepted (honored — on a benign arc the splitter never fires, so no
+    accepted (honored: on a benign arc the splitter never fires, so no
     odd-count table lookup occurs) and the call still returns a finite
     covariance. The wrapper must not silently rewrite the caller's params.
     """
@@ -262,7 +262,7 @@ def test_propagate_gaussian_mixture_wire_dict_path_consistent(
     orbit: CartesianOrbits, times: Epochs
 ) -> None:
     """The ``config=`` (wire-dict) path resolves ``GAUSSIAN_MIXTURE`` to the
-    real variant — not a silently-substituted first-order covariance —
+    real variant, not a silently-substituted first-order covariance,
     and agrees with the flat-arg ``uncertainty_method=`` path."""
     cfg = PropagationConfig(uncertainty_method=UncertaintyMethod.GAUSSIAN_MIXTURE)
     res_cfg = empyrean.propagate(orbit, times, config=cfg, tagged_covariance=True)
@@ -279,7 +279,7 @@ def test_propagate_gaussian_mixture_wire_dict_path_consistent(
 
 
 # ══════════════════════════════════════════════════════════════════
-#  generate_ephemeris — GaussianMixture DELIVERS the mixture sky moment
+#  generate_ephemeris: GaussianMixture DELIVERS the mixture sky moment
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -295,13 +295,13 @@ def test_generate_ephemeris_delivers_gaussian_mixture(
 
     One cause: villeneuve 1.26.0's mixture generation seams fly the
     mixture through the optical generation pipeline and deliver its
-    per-observation sky moment as the row covariance — so the seam no
+    per-observation sky moment as the row covariance, so the seam no
     longer refuses the method by name. Delivery is pinned here as the
     engine reports it: one row per observer, a per-orbit ``DELIVERED``
     outcome, a finite sky covariance on every row, and no warning (this
     well-determined prior disperses nowhere near the sky-chart bound).
     Both the enum and the dataclass request forms must deliver
-    identically — a knob that delivers one spelling and refuses the other
+    identically: a knob that delivers one spelling and refuses the other
     would be worse than either.
 
     What reaches Python at this seam is the delivery, not the component
@@ -324,8 +324,8 @@ def test_generate_ephemeris_delivers_gaussian_mixture(
     m = cov.to_matrix()
     assert np.isfinite(m).all(), f"the delivered mixture sky covariance must be finite: {m}"
     assert (np.diagonal(m, axis1=1, axis2=2) >= 0).all(), "negative variance on the diagonal"
-    assert eph.warnings == [], (
-        f"a well-determined prior delivers with no warning, got {eph.warnings!r}"
+    assert len(eph.warnings) == 0, (
+        f"a well-determined prior delivers with no warning, got {eph.warnings.kind.to_pylist()!r}"
     )
 
 
@@ -340,8 +340,8 @@ def test_generate_ephemeris_delivers_both_the_mixture_and_sampling(
 
     The mixture is a distinct engine path, not a silent downgrade to the
     first-order code: its delivered sky covariance is not bit-identical to
-    ``FIRST_ORDER``, yet — for this well-determined object away from an
-    encounter — reduces to the linear ``Φ·Σ·Φᵀ`` mapping, so it reads back
+    ``FIRST_ORDER``, yet, for this well-determined object away from an
+    encounter, reduces to the linear ``Φ·Σ·Φᵀ`` mapping, so it reads back
     very close to it. A bit-identical covariance here would mean the
     method was ignored.
     """
@@ -362,7 +362,7 @@ def test_generate_ephemeris_delivers_both_the_mixture_and_sampling(
         orbit, observers, uncertainty_method=UncertaintyMethod.FIRST_ORDER
     ).ephemeris.coordinates.covariance.to_matrix()
     assert not np.array_equal(m_gmm, m_fo), (
-        "the mixture sky covariance is bit-identical to first-order — the method was ignored"
+        "the mixture sky covariance is bit-identical to first-order, the method was ignored"
     )
     assert np.allclose(m_gmm, m_fo, rtol=1e-6, atol=1e-20), (
         "away from an encounter the mixture must reduce to the linear mapping"
@@ -370,7 +370,7 @@ def test_generate_ephemeris_delivers_both_the_mixture_and_sampling(
 
 
 # ══════════════════════════════════════════════════════════════════
-#  Mixture component readback — the surface the wrapper used to drop
+#  Mixture component readback: the surface the wrapper used to drop
 # ══════════════════════════════════════════════════════════════════
 #
 # The safe Rust wrapper's marshal copied states / object_ids / events off
@@ -392,7 +392,7 @@ _APOPHIS_EPOCH_MJD_TDB = 61000.0
 
 def _apophis_loose() -> CartesianOrbits:
     """Apophis with a covariance loose enough that the mapping through the
-    2029 Earth encounter is genuinely nonlinear — the regime AGM exists
+    2029 Earth encounter is genuinely nonlinear: the regime AGM exists
     for, and the only regime that produces retained components."""
     cov = np.zeros((1, 6, 6))
     for k in range(3):
@@ -440,7 +440,7 @@ def test_mixture_components_reach_python(encounter_result) -> None:
     and the values are honest: finite positive weights, finite means and
     covariances, decoded basis names.
 
-    This is the test that would have caught the wrapper drop — under it,
+    This is the test that would have caught the wrapper drop; under it,
     the table is empty and the first assertion fails.
     """
     table = encounter_result.mixtures
@@ -484,9 +484,9 @@ def test_mixture_components_reach_python(encounter_result) -> None:
 
 
 def test_mixture_weights_never_exceed_one(encounter_result) -> None:
-    """Retained weights may sum to LESS than 1 — a sub-Gaussian that
+    """Retained weights may sum to LESS than 1, a sub-Gaussian that
     missed the close approach contributes nothing and the deficit is not
-    recorded anywhere — but they must never sum to more."""
+    recorded anywhere, but they must never sum to more."""
     table = encounter_result.mixtures
     epochs = table.ca_epochs.mjd_tdb()
     weights = table.weight.to_numpy(zero_copy_only=False)
@@ -522,7 +522,7 @@ def test_mixture_chains_round_trip_through_a_directory(encounter_result, tmp_pat
 
 def test_first_order_yields_an_empty_mixture_table() -> None:
     """A FIRST_ORDER propagation retains nothing, and "nothing" is ZERO
-    ROWS — never zero-filled placeholder rows, which would read as
+    ROWS, never zero-filled placeholder rows, which would read as
     one-component mixtures of weight 0."""
     empyrean.initialize()
     result = empyrean.propagate(
@@ -547,7 +547,7 @@ def test_a_missing_mixtures_key_raises_rather_than_reading_as_nothing_split() ->
     can only mean a compiled extension older than this Python package.
 
     Returning an empty table there spelled that skew exactly like a
-    genuine "the splitter never fired" — a GAUSSIAN_MIXTURE run that did
+    genuine "the splitter never fired", a GAUSSIAN_MIXTURE run that did
     split would report no components, with no warning, and ``to_dir``
     would persist the wrong claim.
     """
@@ -559,7 +559,7 @@ def test_a_missing_mixtures_key_raises_rather_than_reading_as_nothing_split() ->
 
 def test_a_present_but_empty_mixtures_key_is_nothing_split() -> None:
     """Present-and-empty is the genuine "nothing split" shape and must
-    stay a quiet empty table — the two cases are distinguished, not
+    stay a quiet empty table; the two cases are distinguished, not
     merged."""
     from empyrean.propagation.mixtures import build_mixture_chains
 
@@ -578,5 +578,8 @@ def test_a_present_but_empty_mixtures_key_is_nothing_split() -> None:
         "mixture_rho": [],
         "mixture_frame": np.zeros(0, dtype=np.int64),
         "mixture_origin": np.zeros(0, dtype=np.int64),
+        "mixture_expansion_index": [],
+        "mixture_validity_index": [],
+        "mixture_disc_radius_km": [],
     }
     assert len(build_mixture_chains({"mixtures": empty}, "tdb")) == 0

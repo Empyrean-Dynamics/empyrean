@@ -25,7 +25,8 @@
 //!       "central_body": 10
 //!     }
 //!   ],
-//!   "dv_corrections": [[0.0, 0.0, 0.0]]
+//!   "dv_corrections": [[0.0, 0.0, 0.0]],
+//!   "dv_frame": "ecliptic_j2000"
 //! }
 //! ```
 //!
@@ -38,17 +39,22 @@
 //!   301 = Moon, …); it is the RTN / velocity-tangent frame reference.
 //! - `steering.type` is one of `constant_rtn` (with `alpha_rad`,
 //!   `beta_rad`), `velocity_tangent`, or `inertial_fixed` (with
-//!   `direction`).
+//!   `direction` and `frame`).
+//! - `frame` of an `inertial_fixed` arc and `dv_frame` of the file are
+//!   `"icrf"` or `"ecliptic_j2000"`. They are required, with no default:
+//!   the same components point two ways in the two frames. A file written
+//!   before frames were stated (an `inertial_fixed` arc without `frame`, or
+//!   `dv_corrections` without `dv_frame`) is refused with this instruction.
 //! - `dv_corrections` is positional with `arcs`. A per-correction burn
 //!   prior rides the orbit's packed joint (its thrust axes) now, not a
-//!   separate `correction_covariances` carrier — that removed field is
+//!   separate `correction_covariances` carrier; that removed field is
 //!   refused by name if a stale file still carries it, never silently
 //!   dropped.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use empyrean::{Epoch, Origin, SteeringLaw, ThrustArc, ThrustParams, TimeScale};
+use empyrean::{Epoch, Frame, Origin, SteeringLaw, ThrustArc, ThrustParams, TimeScale};
 use serde::Deserialize;
 
 /// One steering law, tagged by `type`. Field names match the engine
@@ -60,13 +66,31 @@ enum SteeringLawJson {
     ConstantRtn { alpha_rad: f64, beta_rad: f64 },
     /// Thrust aligned with the velocity vector relative to the central body.
     VelocityTangent,
-    /// Fixed direction in the inertial frame (normalized by the engine).
-    InertialFixed { direction: [f64; 3] },
+    /// Fixed direction in the inertial frame (normalized by the engine),
+    /// stated in `frame`. `frame` is parsed as an option only so that its
+    /// absence is refused with the instruction to state it.
+    InertialFixed {
+        direction: [f64; 3],
+        #[serde(default)]
+        frame: Option<String>,
+    },
 }
 
-impl From<SteeringLawJson> for SteeringLaw {
-    fn from(s: SteeringLawJson) -> Self {
-        match s {
+/// The frame a thrust file states a direction or its corrections in.
+fn thrust_frame(text: &str, what: &str) -> Result<Frame> {
+    match text.to_ascii_lowercase().replace('-', "_").as_str() {
+        "icrf" => Ok(Frame::ICRF),
+        "ecliptic_j2000" | "eclipticj2000" => Ok(Frame::EclipticJ2000),
+        other => bail!(
+            "thrust file {what} {other:?} is not a frame a thrust record can be stated in; \
+             use \"icrf\" or \"ecliptic_j2000\""
+        ),
+    }
+}
+
+impl SteeringLawJson {
+    fn into_law(self, arc: usize) -> Result<SteeringLaw> {
+        Ok(match self {
             SteeringLawJson::ConstantRtn {
                 alpha_rad,
                 beta_rad,
@@ -75,10 +99,21 @@ impl From<SteeringLawJson> for SteeringLaw {
                 beta_rad,
             },
             SteeringLawJson::VelocityTangent => SteeringLaw::VelocityTangent,
-            SteeringLawJson::InertialFixed { direction } => {
-                SteeringLaw::InertialFixed { direction }
+            SteeringLawJson::InertialFixed { direction, frame } => {
+                let Some(frame) = frame else {
+                    bail!(
+                        "thrust arc {arc}: an inertial_fixed direction has no \"frame\". A file \
+                         written before frames were stated is read in no frame: add \
+                         \"frame\": \"icrf\" or \"frame\": \"ecliptic_j2000\" to its steering \
+                         (the frame the direction was written in)"
+                    );
+                };
+                SteeringLaw::InertialFixed {
+                    direction,
+                    frame: thrust_frame(&frame, &format!("arc {arc} frame"))?,
+                }
             }
-        }
+        })
     }
 }
 
@@ -107,7 +142,7 @@ struct ThrustArcJson {
 }
 
 impl ThrustArcJson {
-    fn into_arc(self) -> Result<ThrustArc> {
+    fn into_arc(self, index: usize) -> Result<ThrustArc> {
         let central_body = Origin::from_naif_id(self.central_body).ok_or_else(|| {
             anyhow::anyhow!(
                 "thrust arc central_body = {} is not a supported NAIF body code \
@@ -123,7 +158,7 @@ impl ThrustArcJson {
             self.thrust_n,
             self.mass_kg,
             self.sharpness,
-            self.steering.into(),
+            self.steering.into_law(index)?,
             central_body,
         )
         .with_isp(self.isp_s))
@@ -136,9 +171,13 @@ impl ThrustArcJson {
 #[serde(deny_unknown_fields)]
 struct ThrustParamsJson {
     arcs: Vec<ThrustArcJson>,
-    /// Per-arc Δv corrections (AU/day), positional with `arcs`.
+    /// Per-arc Δv corrections (au/day), positional with `arcs`.
     #[serde(default)]
     dv_corrections: Vec<[f64; 3]>,
+    /// The frame `dv_corrections` are stated in: `"icrf"` or
+    /// `"ecliptic_j2000"`. Required beside any correction.
+    #[serde(default)]
+    dv_frame: Option<String>,
 }
 
 /// Load a thrust file and convert it into the wrapper's
@@ -149,7 +188,7 @@ struct ThrustParamsJson {
 /// file still naming that removed field is refused by name
 /// (`deny_unknown_fields`), never silently dropped. The `dv_corrections`
 /// length contract is enforced by the engine at propagation time and
-/// surfaces as a propagation error — never repaired here.
+/// surfaces as a propagation error, never repaired here.
 pub fn load_thrust_params(path: &Path) -> Result<ThrustParams> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read thrust file {}", path.display()))?;
@@ -167,10 +206,23 @@ pub fn load_thrust_params(path: &Path) -> Result<ThrustParams> {
     let arcs = parsed
         .arcs
         .into_iter()
-        .map(ThrustArcJson::into_arc)
+        .enumerate()
+        .map(|(i, a)| a.into_arc(i))
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(ThrustParams::new(arcs).with_dv_corrections(parsed.dv_corrections))
+    let mut params = ThrustParams::new(arcs).with_dv_corrections(parsed.dv_corrections);
+    match parsed.dv_frame {
+        Some(f) => params = params.with_dv_frame(thrust_frame(&f, "dv_frame")?),
+        None if !params.dv_corrections.is_empty() => bail!(
+            "thrust file {} states dv_corrections with no \"dv_frame\". A file written before \
+             frames were stated is read in no frame: add \"dv_frame\": \"icrf\" or \
+             \"dv_frame\": \"ecliptic_j2000\" (the frame the corrections were solved or \
+             chosen in)",
+            path.display()
+        ),
+        None => {}
+    }
+    Ok(params)
 }
 
 #[cfg(test)]
@@ -208,9 +260,11 @@ mod tests {
                 "sharpness": 100.0,
                 "central_body": 10
             }],
-            "dv_corrections": [[1e-6, 2e-6, 3e-6]]
+            "dv_corrections": [[1e-6, 2e-6, 3e-6]],
+            "dv_frame": "ecliptic_j2000"
         }"#;
         let tp = parse(json).expect("parse");
+        assert_eq!(tp.dv_frame, Some(Frame::EclipticJ2000));
         assert_eq!(tp.arcs.len(), 1);
         let arc = &tp.arcs[0];
         assert_eq!(arc.start.mjd(), 59000.0);
@@ -236,7 +290,7 @@ mod tests {
     fn rejects_removed_correction_covariances_field() {
         // The per-correction burn prior rides the orbit's packed joint now,
         // so a thrust file still carrying the removed `correction_covariances`
-        // field must be refused by name — never silently dropped.
+        // field must be refused by name, never silently dropped.
         let json = r#"{
             "arcs": [{
                 "start_mjd": 59000.0,
@@ -249,6 +303,7 @@ mod tests {
                 "central_body": 10
             }],
             "dv_corrections": [[0.0, 0.0, 0.0]],
+            "dv_frame": "icrf",
             "correction_covariances": [[[1e-20, 0, 0], [0, 1e-20, 0], [0, 0, 1e-20]]]
         }"#;
         let err = parse(json).expect_err("removed field must be refused");
@@ -291,7 +346,7 @@ mod tests {
                 "scale": "tdb",
                 "thrust_n": 1.0,
                 "mass_kg": 500.0,
-                "steering": {"type": "inertial_fixed", "direction": [1.0, 0.0, 0.0]},
+                "steering": {"type": "inertial_fixed", "direction": [1.0, 0.0, 0.0], "frame": "icrf"},
                 "sharpness": 50.0,
                 "central_body": 10
             }]
@@ -300,14 +355,55 @@ mod tests {
         assert_eq!(
             tp.arcs[0].steering,
             SteeringLaw::InertialFixed {
-                direction: [1.0, 0.0, 0.0]
+                direction: [1.0, 0.0, 0.0],
+                frame: Frame::ICRF
             }
         );
     }
 
+    /// A file written before frames were stated is refused with the way to
+    /// state them, never read in a default frame.
+    #[test]
+    fn a_direction_or_a_correction_without_its_frame_is_refused_with_the_fix() {
+        let direction = r#"{
+            "arcs": [{
+                "start_mjd": 59000.0, "end_mjd": 59010.0, "scale": "tdb",
+                "thrust_n": 1.0, "mass_kg": 500.0,
+                "steering": {"type": "inertial_fixed", "direction": [1.0, 0.0, 0.0]},
+                "sharpness": 50.0, "central_body": 10
+            }]
+        }"#;
+        let err = parse(direction).expect_err("no frame").to_string();
+        assert!(
+            err.contains("\"frame\"") && err.contains("ecliptic_j2000"),
+            "{err}"
+        );
+        let corrections = r#"{
+            "arcs": [{
+                "start_mjd": 59000.0, "end_mjd": 59010.0, "scale": "tdb",
+                "thrust_n": 1.0, "mass_kg": 500.0,
+                "steering": {"type": "velocity_tangent"},
+                "sharpness": 50.0, "central_body": 10
+            }],
+            "dv_corrections": [[1e-6, 0.0, 0.0]]
+        }"#;
+        let err = parse(corrections).expect_err("no dv_frame").to_string();
+        assert!(
+            err.contains("\"dv_frame\"") && err.contains("icrf"),
+            "{err}"
+        );
+        // A frame that is not one is refused by name, not read as another.
+        let bad = corrections.replace(
+            "\"dv_corrections\": [[1e-6, 0.0, 0.0]]",
+            "\"dv_corrections\": [[1e-6, 0.0, 0.0]], \"dv_frame\": \"galactic\"",
+        );
+        let err = parse(&bad).expect_err("galactic").to_string();
+        assert!(err.contains("galactic") && err.contains("icrf"), "{err}");
+    }
+
     #[test]
     fn rejects_unknown_naif_central_body() {
-        // Planet body-center 599 (Jupiter) is not a supported Origin —
+        // Planet body-center 599 (Jupiter) is not a supported Origin:
         // must surface loudly, not silently fall back to a default body.
         let json = r#"{
             "arcs": [{

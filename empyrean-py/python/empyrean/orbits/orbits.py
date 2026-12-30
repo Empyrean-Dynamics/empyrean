@@ -1,7 +1,7 @@
 """Orbit types: coordinates + orbit_id + object_id + optional non-grav and photometric params."""
 
 from collections.abc import Iterable
-from typing import Protocol, TypeVar
+from typing import Any, NoReturn, Protocol, TypeVar
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -48,7 +48,7 @@ def _select_by_string_column(table: T, column_name: str, values: Iterable[str]) 
 
     Order of returned rows matches the input table, NOT the order of
     ``values``. Empty ``values`` returns an empty table of the same
-    type. Missing IDs are silently skipped — caller validates if
+    type. Missing IDs are silently skipped; caller validates if
     membership is required.
     """
     wanted = list(values)
@@ -59,7 +59,29 @@ def _select_by_string_column(table: T, column_name: str, values: Iterable[str]) 
     return table.apply_mask(mask)
 
 
-class CartesianOrbits(qv.Table):
+class _OrbitsTable:
+    """What the four orbit tables share beyond their columns."""
+
+    def to_csv(self, *args: Any, **kwargs: Any) -> NoReturn:
+        """Refused: an orbit table carries its covariance as a packed list
+        column, which the table library's CSV writer cannot hold.
+
+        Use :func:`empyrean.io.orbits.write_orbits_parquet` or
+        :func:`empyrean.io.orbits.write_orbits_json`, which write the whole
+        packed covariance and read it back bit for bit, or
+        :func:`empyrean.io.orbits.write_orbits_csv`, whose file holds the
+        state and its 6x6 covariance only.
+        """
+        raise ValueError(
+            f"{type(self).__name__}.to_csv is not available: the orbit table carries its "
+            "covariance as a packed list column, which a CSV cell cannot hold. Write the "
+            "orbits with empyrean.io.orbits.write_orbits_parquet or write_orbits_json (both "
+            "keep the whole covariance), or with write_orbits_csv for a file of the state "
+            "and its 6x6 covariance only."
+        )
+
+
+class CartesianOrbits(_OrbitsTable, qv.Table):
     """Orbits in Cartesian coordinates."""
 
     orbit_id = qv.LargeStringColumn()
@@ -79,7 +101,7 @@ class CartesianOrbits(qv.Table):
         return _select_by_string_column(self, "object_id", object_ids)
 
 
-class KeplerianOrbits(qv.Table):
+class KeplerianOrbits(_OrbitsTable, qv.Table):
     """Orbits in Keplerian elements."""
 
     orbit_id = qv.LargeStringColumn()
@@ -99,7 +121,7 @@ class KeplerianOrbits(qv.Table):
         return _select_by_string_column(self, "object_id", object_ids)
 
 
-class CometaryOrbits(qv.Table):
+class CometaryOrbits(_OrbitsTable, qv.Table):
     """Orbits in cometary elements."""
 
     orbit_id = qv.LargeStringColumn()
@@ -119,7 +141,7 @@ class CometaryOrbits(qv.Table):
         return _select_by_string_column(self, "object_id", object_ids)
 
 
-class SphericalOrbits(qv.Table):
+class SphericalOrbits(_OrbitsTable, qv.Table):
     """Orbits in spherical coordinates."""
 
     orbit_id = qv.LargeStringColumn()

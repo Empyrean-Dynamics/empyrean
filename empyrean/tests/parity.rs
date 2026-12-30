@@ -10,13 +10,13 @@
 //! of the cross-channel parity design.
 //!
 //! Testing the wrapper directly (not only transitively via empyrean-py)
-//! gives attribution — a wrapper-layer drop fails here, localized — and
+//! gives attribution (a wrapper-layer drop fails here, localized) and
 //! covers the wrapper as the independent Rust distribution surface.
 //!
 //! The wrapper's flat `Event` struct is a reduced projection: it has no
 //! `shadow_fraction`/`illumination`, no periapsis relative state, and no
 //! possible-impact probability payload. Those are the known C-ABI drops on
-//! the manifest allow-list — absent here means "no column", which the diff
+//! the manifest allow-list: absent here means "no column", which the diff
 //! treats the same as the Python channel's NaN/0.0 sentinels.
 //!
 //! Needs kernels (EMPYREAN_DATA_DIR or the XDG default) and the
@@ -368,18 +368,6 @@ fn channel_fingerprint(ctx: &Context, s: &Scenario) -> BTreeMap<String, Option<f
     fp
 }
 
-// IGNORED, KNOWN RED (bd empyrean-t5k73): the committed core_parity_oracle
-// is kernel-lineage-sensitive at Apophis's 2029 chaotic flyby, where
-// separately-compiled binaries amplify ULP differences into event-stream
-// misalignment. A/B-proven: the same test binary passes against the
-// 250826 Earth-PCK lineage and fails against the repinned 260806 lineage
-// (chan epoch 62240.894373728195 is the recorded fingerprint). The CI
-// kernel repin switches CI to the new lineage, surfacing -- not causing --
-// the divergence. Resolution owned by the release train's validation
-// phase: regenerate the oracle on the frozen 260806 lineage and give the
-// apophis scenario the rtol override the manifest's own comment says it
-// needs. Un-ignore then.
-#[ignore = "known red, lineage-sensitive parity oracle tracked by empyrean-t5k73 -- see comment"]
 #[test]
 fn wrapper_core_parity_no_silent_value_drops() {
     let dir = data_dir();
@@ -398,8 +386,7 @@ fn wrapper_core_parity_no_silent_value_drops() {
     let ctx = match Context::from_data_dir(None) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("SKIP wrapper parity: context init failed (missing kernels?): {e}");
-            return;
+            panic!("cannot run: wrapper parity: context init failed (missing kernels?): {e}");
         }
     };
 
@@ -413,7 +400,7 @@ fn wrapper_core_parity_no_silent_value_drops() {
         manifest.tolerances.atol,
         manifest.tolerances.epoch_tol_days,
     );
-    // Per-scenario rtol override (the chaotic impactor needs a loose one —
+    // Per-scenario rtol override (the chaotic impactor needs a loose one;
     // oracle and dylib are separately compiled, ULP codegen differences
     // amplify through its near-surface encounter).
     let scenario_rtol: BTreeMap<String, f64> = manifest
@@ -470,7 +457,7 @@ fn wrapper_core_parity_no_silent_value_drops() {
         if in_oracle && !in_channel {
             // Core emitted a key the wrapper has no column for.
             if core.is_none() {
-                // Core has no value either (null) — not a drop.
+                // Core has no value either (null), not a drop.
             } else if is_drop {
                 drop_all_match
                     .entry((table, field))
@@ -525,7 +512,7 @@ fn wrapper_core_parity_no_silent_value_drops() {
     }
     if !stale.is_empty() {
         msgs.push(format!(
-            "STALE known_drops (every occurrence now matches core — remove from manifest):\n  {}",
+            "STALE known_drops (every occurrence now matches core; remove from manifest):\n  {}",
             stale.join("\n  ")
         ));
     }

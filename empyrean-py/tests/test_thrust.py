@@ -9,8 +9,8 @@ identical ballistic orbit.
 
 The burn INPUT is the deliverable here: a finite-burn arc reaches the
 engine dynamics and changes propagation. The burn-sensitivity segment
-count is no longer a tagged-covariance column — it rides the packed
-joint's thrust-axis layout — so the readback test pins that the output
+count is no longer a tagged-covariance column: it rides the packed
+joint's thrust-axis layout, so the readback test pins that the output
 path is wired (via ``solved_width``) rather than a specific count: the
 currently linked engine reports the marginalized 6x6 state block
 (``solved_width == 6``).
@@ -98,8 +98,9 @@ def test_public_thrust_types_expose_wrapper_field_names() -> None:
     rtn = ConstantRTN(alpha_rad=0.1, beta_rad=0.2)
     assert (rtn.alpha_rad, rtn.beta_rad) == (0.1, 0.2)
 
-    fixed = InertialFixed(direction=(1.0, 2.0, 3.0))
+    fixed = InertialFixed(direction=(1.0, 2.0, 3.0), frame="icrf")
     assert fixed.direction == (1.0, 2.0, 3.0)
+    assert fixed.frame == "icrf"
 
     # VelocityTangent carries no parameters.
     VelocityTangent()
@@ -143,7 +144,7 @@ def test_thrust_arcs_length_must_match_orbit_count() -> None:
 
 def test_thrust_perturbs_trajectory() -> None:
     """A ConstantRTN burn must measurably move the final state relative to
-    the identical ballistic orbit — the definitive proof the structured
+    the identical ballistic orbit, the definitive proof the structured
     thrust input reached and was honored by the engine dynamics."""
     thrust = ThrustParams(arcs=[_rtn_arc()])
 
@@ -197,7 +198,7 @@ def test_thrust_tagged_covariance_readback_is_wired() -> None:
     output path is wired).
 
     The burn-sensitivity segment count is no longer a tagged-covariance
-    column — it is encoded in the packed joint's thrust-axis layout — so
+    column; it is encoded in the packed joint's thrust-axis layout, so
     the remaining per-row wiring check is ``solved_width``: the currently
     linked engine reports the marginalized 6x6 block (``solved_width ==
     6``), so this asserts the plumbing rather than a specific solved width.
@@ -208,6 +209,7 @@ def test_thrust_tagged_covariance_readback_is_wired() -> None:
     thrust = ThrustParams(
         arcs=[_rtn_arc()],
         dv_corrections=[(0.0, 0.0, 0.0)],
+        dv_frame="icrf",
     )
     result = empyrean.propagate(
         _orbit("tagged"),
@@ -220,7 +222,7 @@ def test_thrust_tagged_covariance_readback_is_wired() -> None:
     assert tc is not None
     assert len(tc) == len(_EPOCHS)
     widths = tc.column("solved_width").to_numpy(zero_copy_only=False)
-    # The column is present, aligned 1:1 with states, and state-inclusive —
+    # The column is present, aligned 1:1 with states, and state-inclusive:
     # the readback path is wired end to end.
     assert len(widths) == len(_EPOCHS)
     assert (widths >= 6).all()

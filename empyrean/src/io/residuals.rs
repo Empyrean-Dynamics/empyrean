@@ -1,15 +1,15 @@
-//! Residual I/O — write across parquet, JSON, and CSV.
+//! Residual I/O: write across parquet, JSON, and CSV.
 //!
 //! Orbit determination produces residuals via
 //! [`DetermineResult`](crate::DetermineResult) /
 //! [`EvaluateResult`](crate::EvaluateResult); only a write surface is
 //! exposed here.
 //!
-//! The file carries the **whole** [`ObservationResidual`] surface — the
+//! The file carries the **whole** [`ObservationResidual`] surface, the
 //! join keys (`object_id`, `obs_id`), the epoch and catalog, the
 //! rejection attribution with its criterion and thresholds, the
 //! influence diagnostics, the along/cross-track decomposition, and the
-//! radar block — not a projection of it. All three formats emit the same
+//! radar block, not a projection of it. All three formats emit the same
 //! columns; they differ only in how a non-computable number is spelled
 //! (CSV a literal `NaN`, JSON `null`).
 
@@ -42,25 +42,6 @@ fn residuals_to_ffi_array(
             Err(_) => std::ptr::null_mut(),
         }
     }
-    let rejection_reason_to_int = |r: crate::od::RejectionReason| -> i32 {
-        use crate::od::RejectionReason as R;
-        match r {
-            R::Accepted => 0,
-            R::ChiSquared => 1,
-            R::SigmaClip => 2,
-            R::CooksDistance => 3,
-            R::Adaptive => 4,
-            R::UnsupportedObservatory => 5,
-            R::CMC2003 => 6,
-            R::Blunder => 16,
-            R::RadarObservationsUnsupported => 7,
-            R::OccultationObservationsUnsupported => 8,
-            R::OutsideArc => 9,
-            R::NonFiniteChi2 => 10,
-            R::MissingJacobian => 11,
-            R::NotEvaluated => -1,
-        }
-    };
     let sigma_source_to_int = |s: crate::od::SigmaSource| -> u8 {
         use crate::od::SigmaSource as S;
         (match s {
@@ -105,7 +86,7 @@ fn residuals_to_ffi_array(
                 residual_cov_ra: r.residual_cov_ra,
                 residual_cov_dec: r.residual_cov_dec,
                 residual_cov_corr: r.residual_cov_corr,
-                rejection_reason: rejection_reason_to_int(r.rejection_reason),
+                rejection_reason: r.rejection_reason.to_int(),
                 rejection_criterion: r.rejection_criterion,
                 rejection_threshold: r.rejection_threshold,
                 rejection_effective_threshold: r.rejection_effective_threshold,
@@ -137,7 +118,9 @@ fn residuals_to_ffi_array(
                     _ => empyrean_sys::EMPYREAN_RADAR_KIND_DELAY as u8,
                 },
                 noise_model: r.noise_model.to_ffi().tag,
-                noise_model_nu: r.noise_model.to_ffi().nu,
+                // NaN where the law carries no degrees of freedom (Gaussian):
+                // the writers leave the cell null, not a zero.
+                noise_model_nu: r.noise_model.nu(),
                 robust_weight: r.robust_weight,
                 sigma_ra_used_arcsec: r.sigma_ra_used_arcsec,
                 sigma_dec_used_arcsec: r.sigma_dec_used_arcsec,
@@ -145,6 +128,15 @@ fn residuals_to_ffi_array(
                 sigma_eff_dec_arcsec: r.sigma_eff_dec_arcsec,
                 sigma_source: sigma_source_to_int(r.sigma_source),
                 sigma_scale_applied: r.sigma_scale_applied,
+                type_reading: crate::od::TypeReading::to_int(r.type_reading),
+                radar_minimal_detectable_bias: r.radar_minimal_detectable_bias.unwrap_or(f64::NAN),
+                radar_set_statistic: r.radar_set_statistic.unwrap_or(f64::NAN),
+                not_debiased: crate::od::NotDebiased::to_int(r.not_debiased),
+                rms_time_s: r.rms_time_s.unwrap_or(f64::NAN),
+                stamp_resolution_s: r.stamp_resolution_s.unwrap_or(f64::NAN),
+                sigma_ra_pre_timing_arcsec: r.sigma_ra_pre_timing_arcsec,
+                sigma_dec_pre_timing_arcsec: r.sigma_dec_pre_timing_arcsec,
+                sigma_radar_pre_timing: r.sigma_radar_pre_timing.unwrap_or(f64::NAN),
             })
         })
         .collect()

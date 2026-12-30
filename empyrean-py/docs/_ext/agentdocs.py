@@ -55,6 +55,7 @@ _REFERENCE_PAGES = [
     ("sensitivity.md", "cookbook/sensitivity"),
     ("observability.md", "cookbook/observability"),
     ("data-setup.md", "cookbook/data-setup"),
+    ("command-line.md", "cookbook/command-line"),
     ("frames-units.md", "reference/frames-units"),
     ("glossary.md", "reference/glossary"),
     ("validation.md", "reference/validation"),

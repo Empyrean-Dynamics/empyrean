@@ -51,7 +51,7 @@ fn engine_loads() -> bool {
     run_cli(&["version"]).status.success()
 }
 
-/// The cached 433 Eros ADES fixture — a real arc that converges in a
+/// The cached 433 Eros ADES fixture, a real arc that converges in a
 /// fraction of a second, so the fit delivers an orbit to write.
 fn eros_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../empyrean-c/tests/fixtures/433_eros.psv")
@@ -68,17 +68,15 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// A converging fit writes `fitted_orbits.<fmt>` in all three formats and
-/// exits "all delivered" (0) for every one — the use-after-free aborted
+/// exits "all delivered" (0) for every one; the use-after-free aborted
 /// parquet and CSV with the state-block disagreement.
 #[test]
 fn a_converging_fit_writes_every_format_without_the_state_block_abort() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let fixture = eros_fixture();
@@ -124,12 +122,10 @@ fn a_converging_fit_writes_every_format_without_the_state_block_abort() {
 #[test]
 fn the_written_parquet_round_trips_the_packed_joint() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let dir = temp_dir("roundtrip");
@@ -166,7 +162,7 @@ fn the_written_parquet_round_trips_the_packed_joint() {
         let v = row[i];
         assert!(
             v.is_finite() && v > 0.0 && v < 1.0,
-            "state-block variance [{i}][{i}] = {v} is not a real posterior — the \
+            "state-block variance [{i}][{i}] = {v} is not a real posterior, the \
              freed-triangle garbage would be ~1e108",
         );
     }
@@ -176,19 +172,17 @@ fn the_written_parquet_round_trips_the_packed_joint() {
 /// 0.11.0: `--format json` carries the SAME packed joint `--format parquet`
 /// does. The fit is run once into each format; the JSON orbit read back
 /// carries a joint equal (within float noise) to the parquet joint from the
-/// same run — bit-for-bit for Cartesian, which `determine` emits (no angular
+/// same run, bit-for-bit for Cartesian, which `determine` emits (no angular
 /// scaling). And `empyrean show` reads the JSON back, printing the joint's
 /// atomic `cov_tri` column just as it does for parquet. Before 0.11.0 the JSON
 /// orbit carried only the state 6×6 (a wider joint was refused by name).
 #[test]
 fn determine_json_carries_the_joint_equal_to_parquet_and_show_reads_it() {
     let Some(data_dir) = resolve_data_dir() else {
-        eprintln!("skipping: no data dir with de440.bsp");
-        return;
+        panic!("cannot run: no data dir with de440.bsp");
     };
     if !engine_loads() {
-        eprintln!("skipping: libempyrean does not load for this build");
-        return;
+        panic!("cannot run: libempyrean does not load for this build");
     }
 
     let fixture = eros_fixture();
@@ -247,7 +241,7 @@ fn determine_json_carries_the_joint_equal_to_parquet_and_show_reads_it() {
         );
     }
 
-    // `show <file.json>` prints the joint — the atomic `cov_tri` column.
+    // `show <file.json>` prints the joint, the atomic `cov_tri` column.
     let out = run_cli(&[
         "show",
         &dj.join("fitted_orbits.json").display().to_string(),

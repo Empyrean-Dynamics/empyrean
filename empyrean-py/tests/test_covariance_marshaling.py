@@ -2,8 +2,8 @@
 
 ``coordinates_to_arrays`` and ``orbits_to_orbit_batch_dict`` each wrapped the
 covariance conversion in a bare ``except Exception`` and, on any failure,
-substituted a zero 6x6 with ``has_covariance = False``. Anything malformed —
-an unconvertible sub-table, a partially-populated row, an infinite entry —
+substituted a zero 6x6 with ``has_covariance = False``. Anything malformed,
+an unconvertible sub-table, a partially-populated row, an infinite entry,
 became a confidently-wrong covariance-free run instead of an error.
 
 Both sites now share one marshaling helper that raises. The rule it enforces
@@ -153,7 +153,7 @@ def test_null_diagonal_row_raises_at_coordinates_entry_point() -> None:
     """DISCRIMINATING.
 
     A row with a NaN variance on one state variable but real entries elsewhere
-    is not "absent" — it is incomplete. The pre-fix code took
+    is not "absent"; it is incomplete. The pre-fix code took
     ``has_covariance = ~isnan(cov[:, 0, 0])`` and ``nan_to_num(..., nan=0.0)``,
     so this row marshalled through as a covariance asserting *zero* variance on
     ``vy``. The error must name the entry point, the row, and the offending
@@ -175,7 +175,7 @@ def test_non_finite_entry_raises() -> None:
     """DISCRIMINATING.
 
     ``np.nan_to_num(x, nan=0.0)`` leaves ``posinf`` at its default, so the
-    pre-fix path converted ``+inf`` into 1.797e308 — a finite-looking variance
+    pre-fix path converted ``+inf`` into 1.797e308, a finite-looking variance
     the engine would happily use. An infinity must be rejected, not rescaled.
     """
     cov = _good_matrix()
@@ -278,7 +278,7 @@ def test_absent_covariance_marshals_as_has_covariance_false(coord_cls, cov_cls, 
 
     No covariance supplied at all: quivr materialises an all-null sub-table
     (never ``None``), which reads back as an all-NaN 6x6. That is genuinely
-    absent, not malformed — it must still marshal as zeros with
+    absent, not malformed; it must still marshal as zeros with
     ``has_covariance = False``, on every representation.
     """
     coords = _coords(coord_cls, cov_cls, elements)
@@ -298,7 +298,7 @@ def test_mixed_presence_batch(coord_cls, cov_cls, elements) -> None:
 
     A batch where some rows carry a covariance and others are fully absent
     (all-NaN, the ``from_matrix`` absent sentinel). Per-row presence must be
-    honoured — present rows keep their values, absent rows zero out — and the
+    honoured: present rows keep their values, absent rows zero out, and the
     absent rows must not be mistaken for malformed partial rows.
     """
     cov = np.full((3, 6, 6), np.nan)
@@ -319,7 +319,7 @@ def test_mixed_presence_batch(coord_cls, cov_cls, elements) -> None:
     ids=["cartesian", "keplerian", "cometary", "spherical"],
 )
 def test_diagonal_only_construction_still_works(coord_cls, cov_cls, elements) -> None:
-    """REGRESSION GUARD — the reason the rule is narrow, not all-or-nothing.
+    """REGRESSION GUARD: the reason the rule is narrow, not all-or-nothing.
 
     Building a covariance from only the six ``cov_<a>_<a>`` columns leaves all
     15 off-diagonals null. That is a legitimate, natural user pattern: it says
@@ -352,7 +352,7 @@ def test_diagonal_only_construction_still_works(coord_cls, cov_cls, elements) ->
 )
 def test_empty_table(coord_cls, cov_cls, elements) -> None:
     """REGRESSION GUARD. A zero-row table marshals to empty arrays without
-    raising — the validation must not treat "no rows" as "no diagonal"."""
+    raising; the validation must not treat "no rows" as "no diagonal"."""
     kwargs = {k: [] for k in elements}
     kwargs["epochs"] = Epochs.from_kwargs(mjd=[], scale="tdb")
     kwargs["frame"] = "ecliptic_j2000"
@@ -399,8 +399,8 @@ def test_partial_off_diagonal_is_accepted() -> None:
 # Keplerian/cometary basis at an exactly-degenerate geometry emits a
 # covariance whose angular-element variance is NaN, because the element
 # has no definition there. Zero-filling it claimed zero variance on an
-# undefined element — the fabricated delta function this fix exists to
-# stop — so the marshal now raises. The blast radius is measure-zero
+# undefined element, the fabricated delta function this fix exists to
+# stop, so the marshal now raises. The blast radius is measure-zero
 # geometry only, which the control test below pins.
 
 
@@ -448,7 +448,7 @@ def test_degenerate_transform_surfaces_undefined_element(target) -> None:
     # Position on +x with velocity purely transverse: exactly at periapsis
     # and exactly in-plane, so an angular element is undefined.
     orb = _cartesian_orbit_at(r, 0.0, 0.0, 0.0, v, 0.0)
-    out = transform_orbits(orb, target)
+    out = transform_orbits(orb, target).orbits
 
     state_block = out.covariance.joint(0).state_block()
     assert np.isnan(np.diagonal(state_block)).any(), "expected a NaN angular-element variance"
@@ -461,7 +461,7 @@ def test_degenerate_transform_surfaces_undefined_element(target) -> None:
 
 @pytest.mark.parametrize("target", ["keplerian", "cometary", "cartesian"])
 def test_ordinary_orbits_still_transform_and_marshal(target) -> None:
-    """REGRESSION GUARD — the important half. The narrowed rule must not
+    """REGRESSION GUARD: the important half. The narrowed rule must not
     reject ordinary science input. Generic (non-degenerate) states
     round-trip through every representation untouched, their joints
     transported by :func:`transform_orbits`."""
@@ -481,10 +481,10 @@ def test_ordinary_orbits_still_transform_and_marshal(target) -> None:
         # for an unbound draw and skipped.
         if 0.5 * float(vel @ vel) - mu / float(np.linalg.norm(pos)) >= 0.0:
             continue
-        out = transform_orbits(_cartesian_orbit_at(*pos, *vel), target)
+        out = transform_orbits(_cartesian_orbit_at(*pos, *vel), target).orbits
         assert np.isfinite(np.diagonal(out.covariance.joint(0).state_block())).all()
         coordinates_to_arrays(out.coordinates)
         checked += 1
     # Without this the screen could reject every draw and the guard would
-    # pass by testing nothing — the exact failure mode this file exists for.
+    # pass by testing nothing, the exact failure mode this file exists for.
     assert checked > 0, "no bound draws survived the energy screen"

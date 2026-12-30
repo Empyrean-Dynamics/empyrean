@@ -4,7 +4,7 @@
 //! scott's session module). A [`Session`] owns observations, a mask of
 //! currently-disabled observations, and a fit history. The typical
 //! workflow is *fit → look at residuals → mask one bad night → re-fit
-//! → compare χ²* — see the upstream Session docs for the rationale.
+//! → compare χ²*; see the upstream Session docs for the rationale.
 //!
 //! ```no_run
 //! use empyrean::{Context, ODConfig, Session};
@@ -31,14 +31,14 @@ pub struct SessionDiff {
     /// Δ reduced χ² (positive ⇒ current fit is worse than prior).
     pub reduced_chi2_delta: f64,
     /// Δ iteration count, over
-    /// [`DetermineResult::iterations`] — a TOTAL across each fit's
+    /// [`DetermineResult::iterations`], a TOTAL across each fit's
     /// solves. Two fits that reached the same orbit by different ladders
     /// differ here without either being worse.
     pub iterations_delta: i64,
     /// Δ number of observations used (negative ⇒ observations were
     /// masked between prior and current).
     pub n_observations_delta: i64,
-    /// [`DetermineResult::update_norm`] on the current fit — the
+    /// [`DetermineResult::update_norm`] on the current fit, the
     /// μ-DAMPED last accepted step, **not** a convergence metric and
     /// **not** comparable to
     /// [`ODConfig::convergence_tol`](crate::ODConfig::convergence_tol).
@@ -73,7 +73,7 @@ pub struct Session {
 }
 
 // Session is Send: the underlying scott::session::Session uses
-// thread-local-free state. Not Sync — concurrent mutation is not
+// thread-local-free state. Not Sync: concurrent mutation is not
 // safe; share via `Arc<Mutex<Session>>` if multiple threads need to
 // touch one session.
 unsafe impl Send for Session {}
@@ -86,11 +86,19 @@ impl Session {
     /// `evaluate` / `refine` calls use, so a session fit and a one-shot
     /// fit of the same observations under the same [`ODConfig`] agree.
     /// A malformed weighting layer is an error here, at construction.
+    ///
+    /// The radar rows of `observations` ride the session beside the optical
+    /// ones: indices count the optical rows first, then the radar rows, as one
+    /// list ([`n_observations`](Self::n_observations)). Radar rows with no
+    /// optical row are refused.
     pub fn new(observations: Observations, config: ODConfig) -> Result<Self> {
         crate::context::ensure_engine_loaded()?;
         let (obs_ptr, obs_len) = observations.as_ffi_slice();
+        let (radar_ptr, radar_len) = observations.as_radar_ffi_slice();
         let (ffi_config, _perturbers_keep) = config.to_ffi_with()?;
-        let raw = unsafe { empyrean_sys::empyrean_session_new(obs_ptr, obs_len, &ffi_config) };
+        let raw = unsafe {
+            empyrean_sys::empyrean_session_new(obs_ptr, obs_len, radar_ptr, radar_len, &ffi_config)
+        };
         // Session takes ownership of a copy of the observation array's
         // contents (via c_observations_to_optical → Vec<OpticalObservation>).
         // The original `Observations` lifetime is unchanged.

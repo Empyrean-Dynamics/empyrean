@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(got, vec![0, 1, 2]);
     }
 
-    /// `--columns` both subsets *and* reorders — the order given is the
+    /// `--columns` both subsets *and* reorders; the order given is the
     /// order shown.
     #[test]
     fn selection_subsets_and_reorders() {

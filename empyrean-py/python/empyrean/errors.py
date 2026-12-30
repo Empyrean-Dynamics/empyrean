@@ -1,8 +1,8 @@
 """Packed-joint wire refusals.
 
-The engine refuses a covariance push it cannot honour — a malformed axis
+The engine refuses a covariance push it cannot honour (a malformed axis
 layout, a triangle of the wrong length, a retired discriminant, a
-covariance handed to the state-level transform — rather than accepting it
+covariance handed to the state-level transform) rather than accepting it
 and quietly producing a wrong answer. Each refusal reaches Python as one
 :class:`PushError` carrying the :class:`PushErrorVariant` that names the
 cause and the engine's own message.
@@ -20,7 +20,9 @@ import enum
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-__all__ = ["PushError", "PushErrorVariant", "translate_push_errors"]
+from empyrean._empyrean_rs import AdesParseError
+
+__all__ = ["AdesParseError", "PushError", "PushErrorVariant", "translate_push_errors"]
 
 
 class PushErrorVariant(str, enum.Enum):
@@ -28,7 +30,7 @@ class PushErrorVariant(str, enum.Enum):
 
     Subclasses ``str`` so the variant serializes directly. The members
     mirror the wrapper's ``empyrean::PushError`` variants by name, one per
-    failure axis — the engine never collapses two distinct refusals onto
+    failure axis; the engine never collapses two distinct refusals onto
     one tag.
     """
 
@@ -52,6 +54,13 @@ class PushErrorVariant(str, enum.Enum):
     """The covariance kind is not accepted at this input."""
     UNKNOWN_ASSERTED_SOURCE = "UnknownAssertedSource"
     """An asserted joint named an unknown source."""
+    COMPONENT_WITHOUT_VALIDITY_INDEX = "ComponentWithoutValidityIndex"
+    """A mixture component the engine formed no validity index for has no
+    self-describing covariance to export."""
+    ROW_PAST_STRUCK_COMPONENT = "RowPastStruckComponent"
+    """The row lies past a mixture split whose captured component struck the
+    body, so the mixture cannot represent the probability it carried and no
+    covariance describes the row."""
     TRANSFORM_COVARIANCE_UNSUPPORTED = "TransformCovarianceUnsupported"
     """A covariance-bearing state was handed to the state-level transform;
     use :func:`empyrean.transform_orbits` to move a covariance between
@@ -59,6 +68,25 @@ class PushErrorVariant(str, enum.Enum):
 
 
 _VARIANT_BY_NAME = {v.value: v for v in PushErrorVariant}
+
+# ``AdesParseError`` is raised by the extension and re-exported here so one
+# module names every error a caller catches. It subclasses ``ValueError``
+# (the file is the wrong input) and carries the typed cause as attributes:
+#
+# ``kind``
+#     The refusal's snake_case name, e.g. ``"parse_float"``,
+#     ``"unknown_column"``, ``"data_row_without_header"``,
+#     ``"mpc80_parse_error"``.
+# ``line``
+#     The one-based line of the refused record, or ``None`` when the
+#     refusal names none.
+# ``column``
+#     The ADES column the refusal names (the field of a bad value, the
+#     name an unknown header states), or ``None``.
+# ``value``
+#     The text that could not be read, or ``None``.
+# ``reader_message``
+#     The reader's own text.
 
 
 class PushError(ValueError):
@@ -96,6 +124,6 @@ def translate_push_errors() -> Iterator[None]:
             raise RuntimeError(
                 f"the compiled empyrean extension raised an unknown push-error "
                 f"variant {variant_name!r}; it disagrees with this Python package "
-                "about the refusal set — rebuild the wheel"
+                "about the refusal set; rebuild the wheel"
             ) from exc
         raise PushError(variant, message) from None

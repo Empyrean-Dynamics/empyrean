@@ -4,7 +4,7 @@ The engine returns a ``[6][n_params]`` observation Jacobian whose six rows are
 ``[range, RA, Dec, range-rate, RA-rate, Dec-rate]``, and every distribution
 layer marshals it through unreordered. None of them used to say so, and a
 consumer that read row 0 as RA got a range partial in AU instead of an RA
-partial in degrees — finite, plausible, and wrong in both observable and unit.
+partial in degrees: finite, plausible, and wrong in both observable and unit.
 
 The ``SENSITIVITY_ROW_*`` constants exist so nobody hand-indexes it. These
 tests pin their values (a rotation is a breaking change for every consumer and

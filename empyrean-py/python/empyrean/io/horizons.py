@@ -92,7 +92,7 @@ def query_horizons(
         origin=result["obs_code"],
     )
 
-    # Horizons doesn't return aberrated states — fill with NaN but set
+    # Horizons doesn't return aberrated states; fill with NaN but set
     # the frame attribute so the quivr nested validation passes.
     aberrated_state = CartesianCoordinates.from_kwargs(
         epochs=out_epochs,
@@ -110,7 +110,7 @@ def query_horizons(
         arr = np.asarray(result[key])
         mask = np.isnan(arr)
         if mask.any():
-            return pa.array(arr.tolist(), type=pa.float64(), mask=mask)
+            return pa.array(arr, type=pa.float64(), mask=mask)
         return arr
 
     from empyrean.orbits.joint import CovarianceKind, PackedJoints
@@ -139,7 +139,7 @@ def query_horizons(
         position_angle=nans,
         sky_rate=nans,
         # A Horizons observer-table row has no covariance and no mixture
-        # accounting — the six tallies are absent (null).
+        # accounting; the six tallies are absent (null).
         mix_n_components_total=[None] * m,
         mix_weight_delivered=[None] * m,
         mix_n_failed=[None] * m,
@@ -179,7 +179,7 @@ def query_horizons_vectors(
     Returns
     -------
     tuple[np.ndarray, np.ndarray]
-        ``(position, velocity)`` — length-3 arrays in AU and AU/day,
+        ``(position, velocity)``, length-3 arrays in au and au/day,
         SSB-centered, ICRF.
     """
     from empyrean._empyrean_rs import _query_horizons_vectors

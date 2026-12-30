@@ -29,14 +29,14 @@ impl Artifact {
 /// What each artifact the pipeline commands write actually contains.
 ///
 /// Keyed on the file stem the writers use. Anything else gets a generic
-/// label — `show` browses any table, not only the ones this CLI wrote.
+/// label; `show` browses any table, not only the ones this CLI wrote.
 fn describe(stem: &str) -> &'static str {
     match stem {
-        "states" => "Propagated states — position, velocity, covariance at the target epoch",
-        "events" => "Detected events — close approaches, impacts, and their geometry",
-        "ephemeris" => "Predicted ephemeris — RA/Dec per observer and epoch",
-        "fitted_orbit" => "Fitted orbit — solved state, covariance, and non-gravitational terms",
-        "residuals" => "Per-observation residuals — RA/Dec, χ², and rejection outcome",
+        "states" => "Propagated states: position, velocity, covariance at the target epoch",
+        "events" => "Detected events: close approaches, impacts, and their geometry",
+        "ephemeris" => "Predicted ephemeris: RA/Dec per observer and epoch",
+        "fitted_orbit" => "Fitted orbit: solved state, covariance, and non-gravitational terms",
+        "residuals" => "Per-observation residuals: RA/Dec, χ², and rejection outcome",
         _ => "Table",
     }
 }
@@ -44,7 +44,7 @@ fn describe(stem: &str) -> &'static str {
 /// Every readable artifact in `dir`, sorted by filename.
 ///
 /// Files whose format cannot be established are skipped here rather than
-/// failing the listing — a stray `README.md` in an output directory should
+/// failing the listing; a stray `README.md` in an output directory should
 /// not stop you browsing the Parquet next to it. Naming an unreadable
 /// file *directly* is still a hard error.
 pub fn list(dir: &Path) -> Result<Vec<Artifact>, ShowError> {
@@ -112,7 +112,7 @@ pub fn human_bytes(n: u64) -> String {
 
 /// Render the listing as aligned text.
 ///
-/// The same text goes to a terminal and to a pipe — the listing is useful
+/// The same text goes to a terminal and to a pipe; the listing is useful
 /// output in its own right, so `empyrean show ./out | grep residuals`
 /// works.
 pub fn render_listing(dir: &Path, artifacts: &[Artifact], numbered: bool) -> String {
@@ -168,7 +168,7 @@ pub fn render_listing(dir: &Path, artifacts: &[Artifact], numbered: bool) -> Str
 
 /// Ask which artifact to open.
 ///
-/// Number entry plus enter — the baseline that works on every terminal,
+/// Number entry plus enter, the baseline that works on every terminal,
 /// over ssh, and inside a `screen` session. Returns `None` if the user
 /// declined.
 pub fn prompt_choice(artifacts: &[Artifact]) -> Result<Option<usize>, ShowError> {
@@ -216,9 +216,9 @@ pub fn parse_choice(input: &str, count: usize) -> Choice {
     }
     match trimmed.parse::<usize>() {
         Ok(n) if n >= 1 && n <= count => Choice::Pick(n - 1),
-        Ok(n) => Choice::Retry(format!("{n} is out of range — pick 1 to {count}.")),
+        Ok(n) => Choice::Retry(format!("{n} is out of range; pick 1 to {count}.")),
         Err(_) => Choice::Retry(format!(
-            "`{trimmed}` is not a number — pick 1 to {count}, or q."
+            "`{trimmed}` is not a number; pick 1 to {count}, or q."
         )),
     }
 }
@@ -302,15 +302,15 @@ mod tests {
         );
         assert_eq!(
             lines[3],
-            " 1. residuals.parquet  128   4.0 KiB   Per-observation residuals — RA/Dec, χ², and rejection outcome"
+            " 1. residuals.parquet  128   4.0 KiB   Per-observation residuals: RA/Dec, χ², and rejection outcome"
         );
         assert_eq!(
             lines[4],
-            " 2. states.parquet     1     20.1 KiB  Propagated states — position, velocity, covariance at the target epoch"
+            " 2. states.parquet     1     20.1 KiB  Propagated states: position, velocity, covariance at the target epoch"
         );
     }
 
-    /// Piped, the listing drops the picker numbers — there is nothing to
+    /// Piped, the listing drops the picker numbers; there is nothing to
     /// pick with.
     #[test]
     fn listing_without_numbers_starts_at_the_filename() {

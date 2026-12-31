@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.12.0-rc.0] - 2027-01-01
+
 Changes since 0.11.0, breaking changes first. The C ABI version is `1200`
 (0.11.0 reported `1100`); a program built against the 0.11.0 header must be
 recompiled. Every struct size below was read from `include/empyrean.h`.

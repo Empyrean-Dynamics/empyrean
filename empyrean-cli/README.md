@@ -33,7 +33,7 @@ DuckDB, and pages through what it wrote without leaving the terminal.
 
 ## Install
 
-Current release: **0.11.0**.
+Current release: **0.12.0-rc.0**.
 
 ```sh
 cargo install empyrean-cli

@@ -13,6 +13,15 @@ delivers:
 
 A value the engine did not form is null, never zero. A run that did not use
 ``Auto`` has empty tables.
+
+An impact-probability or B-plane call (:func:`empyrean.compute_impact_probabilities`,
+:func:`empyrean.compute_b_planes`) delivers the same three tables, one set of
+rows for each of its methods that was ``Auto``: the ``method`` column names the
+method of each row (``"auto"``), and the rows of one method run in input-orbit
+order. In a propagation result ``method`` is null, since the run has one method,
+and ``AutoRowBases.row_index`` is the row's position in ``states``; in an impact
+or B-plane result there is no ``states`` table, so it is null and the one row of
+each orbit is its row.
 """
 
 from __future__ import annotations
@@ -31,6 +40,9 @@ class AutoDecisions(qv.Table):
 
     orbit_id = qv.LargeStringColumn()
     orbit_index = qv.Int64Column()
+    # The method whose run made the decision (``"auto"``) in an impact or B-plane
+    # result; null in a propagation result.
+    method = qv.LargeStringColumn(nullable=True)
     # The gate. Null on a generation seam without the close-approach ladder.
     gate_threshold = qv.Float64Column(nullable=True)
     gate_max_ip_linear = qv.Float64Column(nullable=True)
@@ -59,6 +71,8 @@ class AutoWindows(qv.Table):
 
     orbit_id = qv.LargeStringColumn()
     orbit_index = qv.Int64Column()
+    # As :attr:`AutoDecisions.method`.
+    method = qv.LargeStringColumn(nullable=True)
     window_index = qv.Int64Column()
     body = qv.LargeStringColumn(nullable=True)
     start_mjd_tdb = qv.Float64Column()
@@ -79,8 +93,11 @@ class AutoRowBases(qv.Table):
 
     orbit_id = qv.LargeStringColumn()
     orbit_index = qv.Int64Column()
-    # The row's position in the result's ``states`` table.
-    row_index = qv.Int64Column()
+    # As :attr:`AutoDecisions.method`.
+    method = qv.LargeStringColumn(nullable=True)
+    # The row's position in a propagation result's ``states`` table; null in an
+    # impact or B-plane result, which has none.
+    row_index = qv.Int64Column(nullable=True)
     # ``"gate_closed"``, ``"outside_every_window"``, ``"inside_window"``,
     # ``"after_split"`` or ``"seam_without_ladder"``.
     base = qv.LargeStringColumn()

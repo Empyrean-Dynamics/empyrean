@@ -39,6 +39,7 @@ from empyrean._convert import (
 )
 from empyrean.coordinates.enums import Origin
 from empyrean.coordinates.epoch import Epochs, _require_single_epoch
+from empyrean.propagation.auto import AutoDecisions, AutoRowBases, AutoWindows, build_auto
 from empyrean.propagation.config import (
     _DATACLASS_TO_INT,
     _UNCERTAINTY_METHOD_TO_INT,
@@ -361,10 +362,26 @@ class ImpactProbabilityResult:
         the same table :func:`empyrean.propagate` returns. ``raised_by_method``
         names the method whose run raised each. Zero rows is a run that
         raised none.
+    auto_decisions : AutoDecisions
+        What ``Auto`` decided, one row per orbit for each method that was
+        ``"auto"`` (``method`` names it; rows run in input-orbit order), the
+        table :func:`empyrean.propagate` returns. Where ``Auto`` states the
+        destruction probability, it is in ``auto_row_bases``, not in
+        ``warnings``. Empty under any other method.
+    auto_windows : AutoWindows
+        The close-approach windows of those decisions.
+    auto_row_bases : AutoRowBases
+        Why the row of each orbit carries the rung it does, one row per orbit
+        for each ``"auto"`` method, in the order of ``auto_decisions``
+        (``orbit_index`` and ``method`` attribute each row; ``row_index`` is
+        null, since there is no ``states`` table).
     """
 
     probabilities: ImpactProbabilities
     warnings: PropagationWarnings = field(default_factory=PropagationWarnings.empty)
+    auto_decisions: AutoDecisions = field(default_factory=AutoDecisions.empty)
+    auto_windows: AutoWindows = field(default_factory=AutoWindows.empty)
+    auto_row_bases: AutoRowBases = field(default_factory=AutoRowBases.empty)
 
 
 @dataclass
@@ -378,10 +395,19 @@ class BPlaneResult:
         One row per (method x orbit x body) encounter.
     warnings : PropagationWarnings
         As :attr:`ImpactProbabilityResult.warnings`.
+    auto_decisions : AutoDecisions
+        As :attr:`ImpactProbabilityResult.auto_decisions`.
+    auto_windows : AutoWindows
+        As :attr:`ImpactProbabilityResult.auto_windows`.
+    auto_row_bases : AutoRowBases
+        As :attr:`ImpactProbabilityResult.auto_row_bases`.
     """
 
     b_planes: BPlanes
     warnings: PropagationWarnings = field(default_factory=PropagationWarnings.empty)
+    auto_decisions: AutoDecisions = field(default_factory=AutoDecisions.empty)
+    auto_windows: AutoWindows = field(default_factory=AutoWindows.empty)
+    auto_row_bases: AutoRowBases = field(default_factory=AutoRowBases.empty)
 
 
 def _method_warnings(
@@ -400,6 +426,24 @@ def _method_warnings(
             row["orbit_id"] = fixed[0]
         rows.append(row)
     return build_propagation_warnings(rows)
+
+
+def _method_auto(
+    raw: dict[str, list[dict[str, Any]]], user_orbit_ids: Sequence[str]
+) -> tuple[AutoDecisions, AutoWindows, AutoRowBases]:
+    """What ``Auto`` decided in an impact or B-plane run: the extension's
+    records with the method named and the caller's own orbit id on each."""
+    named: dict[str, list[dict[str, Any]]] = {}
+    for key, records in raw.items():
+        rows = []
+        for r in records:
+            row = dict(r)
+            tag = row.pop("method_tag")
+            row["method"] = _TAG_TO_METHOD.get(int(tag), f"unknown_{int(tag)}")
+            row["orbit_id"] = user_orbit_ids[row["orbit_index"]]
+            rows.append(row)
+        named[key] = rows
+    return build_auto(named)
 
 
 def _method_to_tag(m: UncertaintyMethodLike) -> int:
@@ -695,7 +739,10 @@ def compute_impact_probabilities(
         ``probabilities`` is the quivr table: one row per
         (method × orbit × body) encounter, with the full column list of
         :class:`ImpactProbabilities`; ``warnings`` is the typed warnings the
-        runs raised. ``method`` takes
+        runs raised; ``auto_decisions``, ``auto_windows`` and ``auto_row_bases``
+        say what ``"auto"`` decided, as :func:`empyrean.propagate` does, one row
+        per orbit for each ``"auto"`` method with the method on each row (empty
+        under any other method). ``method`` takes
         ``"first_order"`` / ``"second_order"`` / ``"sigma_point"`` /
         ``"monte_carlo"`` / ``"auto"`` / ``"gaussian_mixture"``.
 
@@ -708,10 +755,37 @@ def compute_impact_probabilities(
         none. The message names every failed orbit by its ``orbit_id`` with
         the engine's reason; ``orbit_index`` and ``orbit_id`` on the exception
         place the first of them. An orbit that propagated and met no
-        encounter is not a failure: it has no row.
+        encounter is not a failure: it has no row, and that absence means no
+        qualifying close approach.
+
+        Also when any orbit declares no covariance: an impact probability is
+        the share of an orbit's uncertainty that meets the body, so such an
+        orbit has none, and the other orbits' rows beside its absence would
+        read as "no impact risk" for it. The batch is refused before anything
+        flies, under every method; the message names every such orbit by its
+        ``orbit_id`` and ``orbit_index`` and ``orbit_id`` on the exception
+        place the first. :func:`compute_b_planes` gives such an orbit its
+        nominal close approach.
+
+        Also when a close approach or an impact of any orbit has no record:
+        it would read as "no close approach", so no row is returned and the
+        message names every such encounter by its ``orbit_id``, body, epoch
+        and event. Under ``"monte_carlo"`` an orbit whose declared covariance
+        the engine refuses as the source of its draws (a coordinate declared
+        exactly known, say) has no member and no record: the call refuses it
+        first, naming every such orbit with the engine's reason, even when it
+        meets no body. Under ``"first_order"`` the same orbit answers. Also
+        for a failure of the call itself (an empty request, data the context does not carry). Every
+        refusal is a ``RuntimeError``; the message carries the engine's
+        category, ``(code -1)`` for a refused input, ``-2`` for data the
+        context does not carry, ``-4`` for a flight that did not converge.
 
     Notes
     -----
+    The call takes no integrator settings: it flies the engine's own
+    tolerance, ``1e-9``, not the ``1e-7`` an unset ``epsilon`` means in
+    :func:`empyrean.propagate`.
+
     Each method's result is computed with a separate propagation run;
     different uncertainty backings (linear, second-order, sample cloud)
     don't yet share an integration step. The cost scales linearly with
@@ -804,8 +878,13 @@ def compute_impact_probabilities(
         agm_components=_zero_to_null(out["agm_components"]),
         ip_sigma_point=_nan_to_null(out["ip_sigma_point"]),
     )
+    decisions, windows, row_bases = _method_auto(out["auto"], user_orbit_ids)
     return ImpactProbabilityResult(
-        probabilities=table, warnings=_method_warnings(out["warnings"], user_orbit_ids)
+        probabilities=table,
+        warnings=_method_warnings(out["warnings"], user_orbit_ids),
+        auto_decisions=decisions,
+        auto_windows=windows,
+        auto_row_bases=row_bases,
     )
 
 
@@ -840,7 +919,9 @@ def compute_b_planes(
         orbit that declares no covariance delivers its nominal plane with every
         uncertainty column null (``uncertainty_status`` is
         ``"no_covariance_declared"``); it is not refused. ``warnings`` is the
-        typed warnings the runs raised. ``method`` takes
+        typed warnings the runs raised; ``auto_decisions``, ``auto_windows`` and
+        ``auto_row_bases`` are as in :func:`compute_impact_probabilities`.
+        ``method`` takes
         ``"first_order"`` / ``"second_order"`` / ``"sigma_point"`` /
         ``"monte_carlo"`` / ``"auto"`` / ``"gaussian_mixture"``.
 
@@ -851,7 +932,20 @@ def compute_b_planes(
         :func:`compute_impact_probabilities`: no row is returned and the
         message names every failed orbit by its ``orbit_id`` with the
         engine's reason. An orbit that propagated and met no close approach
-        is not a failure: it has no row.
+        is not a failure: it has no row, and that absence means no close
+        approach. A close approach whose record withholds its plane raises
+        too, rather than returning a row without a plane, and so does a
+        periapsis or an impact the run formed no record for (the message names
+        every such encounter by its ``orbit_id``, body, epoch and event). Every refusal is a
+        ``RuntimeError`` whose message carries the engine's category,
+        ``(code -1)`` for a refused input, ``-2`` for data the context does
+        not carry, ``-4`` for a flight that did not converge.
+
+    Notes
+    -----
+    The call takes no integrator settings: it flies the engine's own
+    tolerance, ``1e-9``, not the ``1e-7`` an unset ``epsilon`` means in
+    :func:`empyrean.propagate`.
     """
     from empyrean._convert import origin_to_naif
     from empyrean._empyrean_rs import _compute_b_planes
@@ -921,4 +1015,11 @@ def compute_b_planes(
         plane_disc_refusal=out["plane_disc_refusal"],
         plane_refusal_message=out["plane_refusal_message"],
     )
-    return BPlaneResult(b_planes=table, warnings=_method_warnings(out["warnings"], user_orbit_ids))
+    decisions, windows, row_bases = _method_auto(out["auto"], user_orbit_ids)
+    return BPlaneResult(
+        b_planes=table,
+        warnings=_method_warnings(out["warnings"], user_orbit_ids),
+        auto_decisions=decisions,
+        auto_windows=windows,
+        auto_row_bases=row_bases,
+    )

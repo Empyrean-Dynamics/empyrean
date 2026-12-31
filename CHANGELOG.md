@@ -21,7 +21,10 @@ recompiled. Every struct size below was read from `include/empyrean.h`.
   (the fit is refused: the barycentre has no gravitational parameter); move the
   fitted orbit with `transform_orbits(orbit, CartesianOrbits, origin="SSB")`.
 - The default integration tolerance of the GR15 integrator is `1e-7` on every
-  channel (Rust, C, Python, command line), where 0.11.0 used `1e-9`:
+  channel (Rust, C, Python, command line) for a propagation, an ephemeris, an
+  orbit determination and a plan, where 0.11.0 used `1e-9`; the
+  impact-probability and B-plane calls take no integrator settings and fly the
+  engine's `1e-9`:
   `EMPYREAN_DEFAULT_GR15_EPSILON`, `empyrean::GR15_DEFAULT_EPSILON`, and the
   unset `epsilon` of a propagation, ephemeris, orbit determination or planning
   configuration. DOP853 keeps `1e-9` (`EMPYREAN_DEFAULT_DOP853_EPSILON`).
@@ -437,6 +440,77 @@ recompiled. Every struct size below was read from `include/empyrean.h`.
   and the `EMPYREAN_SPLIT_ERROR_*` codes (a `k` of zero, a `k` above the library
   with the widest split, a non-finite input, a direction with no usable
   variance), `GaussianSplitRefusal` in Rust and in Python.
+- `compute_impact_probabilities` refuses a batch that holds an orbit declaring no
+  covariance, for every method and before anything flies, and returns no record.
+  An impact probability is the share of an orbit's uncertainty that meets the
+  body, and the engine forms no possible-impact record for such an orbit, so the
+  call used to return success with no record for it, which reads as "no impact
+  risk"; an orbit with a covariance and no record met no qualifying close
+  approach. The message names each such orbit by the caller's `orbit_id` and
+  index. In C the code is `-1` and `empyrean_error_location` places the first;
+  Python raises `RuntimeError` with `orbit_index` and `orbit_id` set; the command
+  line `impacts` exits nonzero and writes no table. `compute_b_planes` still
+  answers for such an orbit with its nominal plane
+  (`uncertainty_status == "no_covariance_declared"`). A B-plane whose record
+  withholds its plane refuses the call with a typed cause (the code of the
+  engine's refusal) where it was text.
+- `compute_impact_probabilities` and `compute_b_planes` refuse a call in which a
+  close approach or an impact of any orbit has no record, for every method, and
+  return no record: its absence read as "no close approach". Monte Carlo forms
+  none for an orbit whose declared covariance it refuses as the source of its
+  draws (a coordinate declared exactly known, say), and a captured object's
+  impact is stated under its capture, which `propagate` delivers. The message
+  names every such encounter by the caller's `orbit_id`, body, epoch and event.
+  Under Monte Carlo `compute_impact_probabilities` refuses such an orbit first,
+  naming it with the engine's reason, even when it meets no body; first order
+  answers for the same orbit. The code is the cause's category: `-1` for a
+  covariance refused as an input or an impact stated under a capture, `-4` when
+  the flight or the ensemble failed. In C `empyrean_error_location` places the
+  first encounter; Python raises `RuntimeError`; the command line exits nonzero
+  and writes no table. A captured object that does not hit the body is still
+  answered.
+- A failure of a whole call takes its own category in C `empyrean_propagate`,
+  `empyrean_generate_ephemeris`,
+  `empyrean_compute_impact_probabilities` and `empyrean_compute_b_planes`: a
+  refused input (an orbit id used twice, an empty time grid, a frame or a system
+  key the call does not take) is `-1`, data the context does not carry (a
+  kernel) is `-2`, and a flight that did not converge is `-4`. `empyrean_propagate`
+  returned `-2` for every such failure and `empyrean_generate_ephemeris` `-4`;
+  a program that read `-2` from `empyrean_propagate` as "missing data" or `-4`
+  from `empyrean_generate_ephemeris` as "propagation failed" must read the
+  category instead. Where the engine itself refuses an orbit id used twice (C,
+  Rust and command-line `propagate`, which hand it your ids) the code is `-1`;
+  the impact and B-plane calls and Python fly positional ids and answer such a
+  batch as before. The message is unchanged. Python raises `RuntimeError`
+  for each, as before (`FileNotFoundError` where the engine names missing data
+  files).
+- The impact-probability and B-plane calls take no integrator settings and fly
+  the engine's own tolerance, `1e-9`, not the `1e-7` an unset `epsilon` means in
+  `propagate`, an ephemeris, an orbit determination or a plan. Run
+  `propagate` with `epsilon=1e-9` to compare its output with theirs.
+- Under `Auto`, `compute_impact_probabilities` and `compute_b_planes` deliver what
+  `Auto` decided, as `propagate` does: each orbit's decision and the basis of
+  its row, where `Auto` states the destruction probability (the probability
+  that the object was destroyed at an earlier encounter) as the climb of a row.
+  In C, `EmpyreanImpactProbabilitiesResult` and `EmpyreanBPlanesResult` gain
+  `auto_decisions`, `auto_row_bases` and their lengths, with
+  `auto_decision_method_tags` and `auto_row_basis_method_tags`, in method order
+  then input order (entry `k` is input orbit `k % num_orbits`); in Rust,
+  `ImpactProbabilities::auto` and `BPlanes::auto` (`Vec<MethodAuto>`); in Python,
+  `auto_decisions`, `auto_windows` and `auto_row_bases` on
+  `ImpactProbabilityResult` and `BPlaneResult`, with a `method` column on each
+  table (null in a `propagate` result) and a nullable `AutoRowBases.row_index`;
+  on the command line, `impacts` and `b-planes` write `auto.json` as `propagate`
+  does, each record with its `method`. Under an explicit method all are empty.
+- The planner's refusals of the caller's own input (the survey window, a station
+  code, an empty plan, the prior's covariance and basis, a report epoch, a
+  method's settings, a reused handle, an encounter request, a candidate on the
+  surface) return the invalid-argument code `-1`, and data the loaded kernels do
+  not hold (Earth orientation, a body's state, a prior about an origin with no
+  path) returns the missing-data code, where each was reported as a failed
+  propagation. An observer a plan cannot build takes the code of its cause: an
+  unknown station is `-1`, an epoch outside the loaded data the missing-data
+  code.
 - `compute_impact_probabilities` and `compute_b_planes` refuse a call in which
   any orbit failed to propagate, for every method, and return no record: the
   message names each failed orbit by the caller's `orbit_id`, with its index

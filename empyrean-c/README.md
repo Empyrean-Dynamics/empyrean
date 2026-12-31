@@ -1035,6 +1035,41 @@ the canonical parameter-free set. `_MIXTURE` reads its own
 `mixture_threshold`, `mixture_max_depth` and
 `mixture_components_per_split` fields; `tag` disambiguates.
 
+An impact probability is the share of an orbit's uncertainty that meets the
+body, so `empyrean_compute_impact_probabilities` refuses a batch holding an
+orbit with `has_covariance == 0`: code `-1`, no record, a message naming each
+such orbit by the caller's `orbit_id`, and `empyrean_error_location` placing the
+first. `empyrean_compute_b_planes` answers for it with its nominal close
+approach. An orbit with a covariance and no record met no qualifying close
+approach.
+
+Both calls also refuse a close approach or an impact the run formed no record
+for, because its absence would read as "no close approach": no record, a message
+naming each such encounter by the caller's `orbit_id`, body, epoch and event,
+and `empyrean_error_location` placing the first. Under `_MONTE_CARLO` an orbit
+whose declared covariance the engine refuses as the source of its draws (a
+coordinate declared exactly known, say) has no member and no record, and
+`empyrean_compute_impact_probabilities` refuses it first, even when it meets no
+body; the same orbit answers under `_FIRST`. The code is the cause's category:
+`-1` for a covariance refused as an input or an impact stated under a capture,
+`-4` when the flight or the ensemble failed. A failure of a whole call (`empyrean_propagate`,
+`empyrean_generate_ephemeris` and these two) takes its own category: `-1` for a
+refused input (a repeated orbit id, an empty time grid), `-2` for data the
+context does not carry (a kernel), `-4` for a flight that did not converge. The
+two impact calls take no integrator settings and fly the engine's own
+tolerance, `1e-9`, not the `1e-7` an unset `epsilon` means in
+`empyrean_propagate`.
+
+For every method of the call that was `_AUTO`, both results carry the decision
+of each input orbit (`auto_decisions`, the record `empyrean_propagate`
+delivers) and the basis of its row (`auto_row_bases`), with the method tag of
+each in `auto_decision_method_tags` and `auto_row_basis_method_tags`. The arrays
+run method by method in the order of `methods`, skipping a method that was not
+`_AUTO`, and within a method in input order: entry `k` is input orbit
+`k % num_orbits`. The destruction probability, where `_AUTO` states it, is the
+climb of a row basis (`EMPYREAN_AUTO_CLIMB_ROWS_PAST_POSSIBLE_DESTRUCTION`), not
+a warning. All four are null with length 0 when no method was `_AUTO`.
+
 ## Plan evaluation
 
 The same cdylib scores a planned follow-up campaign through

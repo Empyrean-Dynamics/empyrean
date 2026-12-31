@@ -135,8 +135,16 @@ the files `determine` writes under `determine`'s fit options; `impacts` and
 `b-planes` fly an orbit file to `--end-epoch` and write
 `impact_probabilities.<format>` and `b_planes.<format>` for one or several
 comma-separated `--uncertainty-method`s, with `--body`, `--samples` and
-`--seed`, and a `warnings.json` that names the method that raised each warning.
-All three always run in their own process, never through the daemon.
+`--seed`, a `warnings.json` that names the method that raised each warning and
+an `auto.json` (the file `propagate` writes, each record carrying its `method`)
+of what `auto` decided. `impacts` refuses a file that holds an orbit with no
+covariance, naming it, since such an orbit has no impact probability; `b-planes`
+still writes its nominal plane. Both refuse a close approach or an impact the
+run formed no record for (under `monte-carlo`, an orbit whose declared
+covariance cannot be drawn from), naming each by its `orbit_id`, body, epoch
+and event; neither writes a table. They take no `--epsilon` and fly the engine's own tolerance, `1e-9`, not
+the `1e-7` an unset `--epsilon` means in `propagate`. All three always run in
+their own process, never through the daemon.
 
 `visibility --input ORBITS --sites sites.json --start MJD --end MJD --scale
 utc|tdb --step-minutes M` surveys when each orbit is observable from the sites

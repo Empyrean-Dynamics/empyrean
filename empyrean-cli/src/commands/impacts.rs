@@ -16,7 +16,7 @@ use empyrean::{Origin, UncertaintyMethod};
 use super::engine_args::{SampleArgs, SpkArgs};
 use super::{DataOptions, load_context_with_spk};
 use crate::io::output::OutputFormat;
-use crate::io::{orbit_input, rows, warnings};
+use crate::io::{auto, orbit_input, rows, warnings};
 use crate::{TimeScaleArg, UncertaintyMethodArg};
 
 /// The options `impacts` and `b-planes` share.
@@ -79,8 +79,9 @@ pub struct EncounterArgs {
 /// Compute the impact probabilities of an orbit file.
 ///
 /// Writes `impact_probabilities.<format>`, one row per method, orbit and
-/// body, and `warnings.json` (every warning with the method that raised it).
-/// Runs in this process.
+/// body, `warnings.json` (every warning with the method that raised it) and
+/// `auto.json` (what `auto` decided, with its method; empty lists under any
+/// other method). Runs in this process.
 #[derive(clap::Args)]
 pub struct ImpactsArgs {
     #[command(flatten)]
@@ -90,8 +91,8 @@ pub struct ImpactsArgs {
 /// Compute the B-planes of an orbit file.
 ///
 /// Writes `b_planes.<format>`, one row per method, orbit and body, and
-/// `warnings.json` (every warning with the method that raised it). Runs in
-/// this process.
+/// `warnings.json` (every warning with the method that raised it) and
+/// `auto.json` (as `impacts` writes it). Runs in this process.
 #[derive(clap::Args)]
 pub struct BPlanesArgs {
     #[command(flatten)]
@@ -172,6 +173,7 @@ pub fn run_impacts(data: &DataOptions, args: ImpactsArgs) -> Result<()> {
     }
     eprintln!("\n  {} impact probability row(s)", table_rows.len());
     warnings::report_method_warnings(&result.warnings);
+    auto::report_method_auto(&result.auto, &batch.orbit_ids);
     let mut writes = crate::io::output::WriteSet::default();
     writes.attempt(rows::impact_table(&table_rows).write(
         &args.out_dir,
@@ -182,6 +184,14 @@ pub fn run_impacts(data: &DataOptions, args: ImpactsArgs) -> Result<()> {
         &args.out_dir,
         "warnings",
         &result.warnings,
+    ));
+    // What `Auto` decided, written with its empty lists under any other
+    // method so a reused directory never keeps an earlier run's decision.
+    writes.attempt(auto::write_method_auto(
+        &args.out_dir,
+        "auto",
+        &result.auto,
+        &batch.orbit_ids,
     ));
     writes.finish()
 }
@@ -206,12 +216,21 @@ pub fn run_b_planes(data: &DataOptions, args: BPlanesArgs) -> Result<()> {
     }
     eprintln!("\n  {} B-plane row(s)", table_rows.len());
     warnings::report_method_warnings(&result.warnings);
+    auto::report_method_auto(&result.auto, &batch.orbit_ids);
     let mut writes = crate::io::output::WriteSet::default();
     writes.attempt(rows::b_plane_table(&table_rows).write(&args.out_dir, "b_planes", args.format));
     writes.attempt(warnings::write_method_warnings(
         &args.out_dir,
         "warnings",
         &result.warnings,
+    ));
+    // What `Auto` decided, written with its empty lists under any other
+    // method so a reused directory never keeps an earlier run's decision.
+    writes.attempt(auto::write_method_auto(
+        &args.out_dir,
+        "auto",
+        &result.auto,
+        &batch.orbit_ids,
     ));
     writes.finish()
 }

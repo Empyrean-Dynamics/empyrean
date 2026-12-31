@@ -119,8 +119,18 @@ methods, comma separated, and each row names the method that made it; row
 counts are not comparable across methods. `--body` keeps the bodies it names
 (`Earth`, `Moon`, `asteroid_99942`), and `--samples` and `--seed` belong to
 `monte-carlo` alone. A warning is printed with the method that raised it and
-written to `warnings.json` with a `raised_by_method` field. Both commands
-always run in their own process.
+written to `warnings.json` with a `raised_by_method` field. Under
+`--uncertainty-method auto` both commands also print what `Auto` decided and
+write `auto.json`, the file `propagate` writes: `decisions`, `windows` and
+`row_bases`, one record per orbit for each `auto` method, each carrying
+`method` (and no `row_index`, since there is no states file); under any other
+method the lists are empty. `impacts` refuses a file that holds an orbit
+declaring no covariance, naming it by its `orbit_id`, and writes no table;
+`b-planes` still writes that orbit's nominal plane. Both commands refuse a
+close approach or an impact the run formed no record for, naming each by its
+`orbit_id`, body, epoch and event; they write no table. Neither takes `--epsilon`: they fly the
+engine's own tolerance, `1e-9`, not the `1e-7` an unset `--epsilon` means in
+`propagate`. Both commands always run in their own process.
 
 ```sh
 empyrean impacts --input fit/fitted_orbits.parquet --end-epoch 62300 --scale tdb \

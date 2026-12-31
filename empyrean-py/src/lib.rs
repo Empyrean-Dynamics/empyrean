@@ -3219,27 +3219,62 @@ fn with_caller_orbit_id(mut e: empyrean::Error, caller_orbit_ids: &[String]) -> 
     e
 }
 
-/// What `Auto` chose, as three lists of flat dicts (decisions, windows and row
-/// bases); empty lists when no orbit ran `Auto`. A field the engine did not
-/// form is omitted (a null in the table).
-fn auto_to_pydict<'py>(
-    py: Python<'py>,
-    prop_result: &empyrean::PropagationResult,
-    orbit_ids: &[String],
-    row_to_orbit: &[usize],
-) -> PyResult<Bound<'py, PyDict>> {
-    let decisions = PyList::empty(py);
-    let windows = PyList::empty(py);
-    let row_bases = PyList::empty(py);
-    for (k, decision) in prop_result.auto_decisions.iter().enumerate() {
-        let Some(a) = decision else { continue };
-        let orbit_id = orbit_ids
-            .get(k)
-            .cloned()
-            .unwrap_or_else(|| format!("orbit_{k}"));
+/// The three lists of flat dicts `Auto`'s decisions come back as: decisions,
+/// windows and row bases.
+struct AutoLists<'py> {
+    decisions: Bound<'py, PyList>,
+    windows: Bound<'py, PyList>,
+    row_bases: Bound<'py, PyList>,
+}
+
+impl<'py> AutoLists<'py> {
+    fn new(py: Python<'py>) -> Self {
+        Self {
+            decisions: PyList::empty(py),
+            windows: PyList::empty(py),
+            row_bases: PyList::empty(py),
+        }
+    }
+
+    fn into_dict(self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("decisions", self.decisions)?;
+        out.set_item("windows", self.windows)?;
+        out.set_item("row_bases", self.row_bases)?;
+        Ok(out)
+    }
+
+    /// The identity every record of one orbit carries: the orbit's id when the
+    /// caller knows it here (else the Python layer sets it from the index),
+    /// its input index and, in an impact or B-plane result, the method whose
+    /// run made it.
+    fn who(
+        py: Python<'py>,
+        orbit_id: Option<&str>,
+        k: usize,
+        method_tag: Option<i32>,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        d.set_item("orbit_id", &orbit_id)?;
+        if let Some(id) = orbit_id {
+            d.set_item("orbit_id", id)?;
+        }
         d.set_item("orbit_index", k)?;
+        if let Some(tag) = method_tag {
+            d.set_item("method_tag", tag)?;
+        }
+        Ok(d)
+    }
+
+    /// One orbit's decision and its windows.
+    fn push_decision(
+        &self,
+        py: Python<'py>,
+        orbit_id: Option<&str>,
+        k: usize,
+        method_tag: Option<i32>,
+        a: &empyrean::AutoDecision,
+    ) -> PyResult<()> {
+        let d = Self::who(py, orbit_id, k, method_tag)?;
         d.set_item("n_rows_condemned", a.n_rows_condemned)?;
         if let Some(g) = &a.gate {
             d.set_item("gate_threshold", g.threshold)?;
@@ -3268,11 +3303,9 @@ fn auto_to_pydict<'py>(
             d.set_item("mc_converged", m.converged)?;
             d.set_item("mc_legs", m.legs.name())?;
         }
-        decisions.append(d)?;
+        self.decisions.append(d)?;
         for (w_index, w) in a.windows.iter().enumerate() {
-            let wd = PyDict::new(py);
-            wd.set_item("orbit_id", &orbit_id)?;
-            wd.set_item("orbit_index", k)?;
+            let wd = Self::who(py, orbit_id, k, method_tag)?;
             wd.set_item("window_index", w_index)?;
             wd.set_item("body", w.body.to_string())?;
             wd.set_item("start_mjd_tdb", w.start.mjd_tdb().map_err(to_pyerr)?)?;
@@ -3286,30 +3319,80 @@ fn auto_to_pydict<'py>(
             wd.set_item("kappa_source", w.kappa_source.name())?;
             wd.set_item("resolved", w.resolved.name())?;
             wd.set_item("delivered", w.delivered.name())?;
-            windows.append(wd)?;
+            self.windows.append(wd)?;
         }
+        Ok(())
+    }
+
+    /// One row's basis; `row_index` is its position in a propagation result's
+    /// `states`, and `None` for an impact or B-plane result, which has none.
+    fn push_row_basis(
+        &self,
+        py: Python<'py>,
+        orbit_id: Option<&str>,
+        k: usize,
+        method_tag: Option<i32>,
+        row_index: Option<usize>,
+        b: &empyrean::AutoRowBasis,
+    ) -> PyResult<()> {
+        let rd = Self::who(py, orbit_id, k, method_tag)?;
+        if let Some(i) = row_index {
+            rd.set_item("row_index", i)?;
+        }
+        fill_auto_basis_dict(py, &rd, b)?;
+        self.row_bases.append(rd)?;
+        Ok(())
+    }
+}
+
+/// What `Auto` chose, as three lists of flat dicts (decisions, windows and row
+/// bases); empty lists when no orbit ran `Auto`. A field the engine did not
+/// form is omitted (a null in the table).
+fn auto_to_pydict<'py>(
+    py: Python<'py>,
+    prop_result: &empyrean::PropagationResult,
+    orbit_ids: &[String],
+    row_to_orbit: &[usize],
+) -> PyResult<Bound<'py, PyDict>> {
+    let lists = AutoLists::new(py);
+    let id_of = |k: usize| {
+        orbit_ids
+            .get(k)
+            .cloned()
+            .unwrap_or_else(|| format!("orbit_{k}"))
+    };
+    for (k, decision) in prop_result.auto_decisions.iter().enumerate() {
+        let Some(a) = decision else { continue };
+        lists.push_decision(py, Some(&id_of(k)), k, None, a)?;
     }
     for (row_index, state) in prop_result.states.iter().enumerate() {
         let Some(b) = &state.auto_basis else { continue };
         let k = row_to_orbit[row_index];
-        let rd = PyDict::new(py);
-        rd.set_item(
-            "orbit_id",
-            orbit_ids
-                .get(k)
-                .cloned()
-                .unwrap_or_else(|| format!("orbit_{k}")),
-        )?;
-        rd.set_item("orbit_index", k)?;
-        rd.set_item("row_index", row_index)?;
-        fill_auto_basis_dict(py, &rd, b)?;
-        row_bases.append(rd)?;
+        lists.push_row_basis(py, Some(&id_of(k)), k, None, Some(row_index), b)?;
     }
-    let out = PyDict::new(py);
-    out.set_item("decisions", decisions)?;
-    out.set_item("windows", windows)?;
-    out.set_item("row_bases", row_bases)?;
-    Ok(out)
+    lists.into_dict(py)
+}
+
+/// What `Auto` chose in an impact or B-plane call, in the same three lists as
+/// [`auto_to_pydict`], one record per input orbit of each `Auto` method with
+/// that method's tag under `method_tag` and no `row_index`.
+fn method_auto_to_pydict<'py>(
+    py: Python<'py>,
+    auto: &[empyrean::MethodAuto],
+) -> PyResult<Bound<'py, PyDict>> {
+    let lists = AutoLists::new(py);
+    for m in auto {
+        let tag = Some(uncertainty_method_tag(&m.method));
+        for (k, decision) in m.decisions.iter().enumerate() {
+            let Some(a) = decision else { continue };
+            lists.push_decision(py, None, k, tag, a)?;
+        }
+        for (k, basis) in m.row_bases.iter().enumerate() {
+            let Some(b) = basis else { continue };
+            lists.push_row_basis(py, None, k, tag, None, b)?;
+        }
+    }
+    lists.into_dict(py)
 }
 
 /// Parse an index out of the fabricated `"orbit_N"` strings that the
@@ -3980,6 +4063,7 @@ fn _compute_impact_probabilities<'py>(
         "warnings",
         method_warnings_to_pylist(py, &records.warnings)?,
     )?;
+    dict.set_item("auto", method_auto_to_pydict(py, &records.auto)?)?;
     dict.set_item("ip_linear", out_ip_linear.into_pyarray(py))?;
     dict.set_item("relative_velocity_au_day", out_v_rel.into_pyarray(py))?;
     dict.set_item("ip_second_order", out_ip_second.into_pyarray(py))?;
@@ -4209,6 +4293,7 @@ fn _compute_b_planes<'py>(
         "warnings",
         method_warnings_to_pylist(py, &records.warnings)?,
     )?;
+    dict.set_item("auto", method_auto_to_pydict(py, &records.auto)?)?;
     Ok(dict)
 }
 

@@ -7222,11 +7222,23 @@ pub struct EmpyreanImpactProbabilitiesResult {
     pub num_warnings: usize,
     #[doc = " The `EMPYREAN_UNCERTAINTY_*` tag of the method whose run raised each\n warning, parallel to `warnings` (same length). Null when there are\n none."]
     pub warning_method_tags: *mut u8,
+    #[doc = " What `Auto` decided, one record per input orbit for each method whose\n run was `Auto`, as `empyrean_propagate` delivers it in\n `auto_decisions` (the same record, with its windows). The records run\n method by method in the order of the call's `methods`, skipping every\n method that was not `Auto`, and within one method in input order:\n record `k` is the decision for input orbit `k % num_orbits`, and\n `auto_decision_method_tags[k]` is the method that made it.\n `num_auto_decisions` is `num_orbits` times the number of `Auto`\n methods. Null and 0 when no method was `Auto`. Owned by the result;\n freed with it."]
+    pub auto_decisions: *mut EmpyreanAutoDecision,
+    #[doc = " Length of `auto_decisions`."]
+    pub num_auto_decisions: usize,
+    #[doc = " The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,\n parallel to `auto_decisions` (same length). Null when there are none."]
+    pub auto_decision_method_tags: *mut u8,
+    #[doc = " Why the rows of each `Auto` run carry the rung they do: one\n [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input\n orbit for each `Auto` method (the call asks one epoch, so an orbit has\n one row), in exactly the order of `auto_decisions`: basis `k` is the\n row basis of decision `k`, so of input orbit `k % num_orbits` under\n `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals\n `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by\n the result; freed with it."]
+    pub auto_row_bases: *mut EmpyreanAutoRowBasis,
+    #[doc = " Length of `auto_row_bases`."]
+    pub num_auto_row_bases: usize,
+    #[doc = " The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,\n parallel to `auto_row_bases` (same length). Null when there are none."]
+    pub auto_row_basis_method_tags: *mut u8,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of EmpyreanImpactProbabilitiesResult"]
-        [::std::mem::size_of::<EmpyreanImpactProbabilitiesResult>() - 40usize];
+        [::std::mem::size_of::<EmpyreanImpactProbabilitiesResult>() - 88usize];
     ["Alignment of EmpyreanImpactProbabilitiesResult"]
         [::std::mem::align_of::<EmpyreanImpactProbabilitiesResult>() - 8usize];
     ["Offset of field: EmpyreanImpactProbabilitiesResult::records"]
@@ -7239,6 +7251,22 @@ const _: () = {
         [::std::mem::offset_of!(EmpyreanImpactProbabilitiesResult, num_warnings) - 24usize];
     ["Offset of field: EmpyreanImpactProbabilitiesResult::warning_method_tags"]
         [::std::mem::offset_of!(EmpyreanImpactProbabilitiesResult, warning_method_tags) - 32usize];
+    ["Offset of field: EmpyreanImpactProbabilitiesResult::auto_decisions"]
+        [::std::mem::offset_of!(EmpyreanImpactProbabilitiesResult, auto_decisions) - 40usize];
+    ["Offset of field: EmpyreanImpactProbabilitiesResult::num_auto_decisions"]
+        [::std::mem::offset_of!(EmpyreanImpactProbabilitiesResult, num_auto_decisions) - 48usize];
+    ["Offset of field: EmpyreanImpactProbabilitiesResult::auto_decision_method_tags"][::std::mem::offset_of!(
+        EmpyreanImpactProbabilitiesResult,
+        auto_decision_method_tags
+    ) - 56usize];
+    ["Offset of field: EmpyreanImpactProbabilitiesResult::auto_row_bases"]
+        [::std::mem::offset_of!(EmpyreanImpactProbabilitiesResult, auto_row_bases) - 64usize];
+    ["Offset of field: EmpyreanImpactProbabilitiesResult::num_auto_row_bases"]
+        [::std::mem::offset_of!(EmpyreanImpactProbabilitiesResult, num_auto_row_bases) - 72usize];
+    ["Offset of field: EmpyreanImpactProbabilitiesResult::auto_row_basis_method_tags"][::std::mem::offset_of!(
+        EmpyreanImpactProbabilitiesResult,
+        auto_row_basis_method_tags
+    ) - 80usize];
 };
 impl Default for EmpyreanImpactProbabilitiesResult {
     fn default() -> Self {
@@ -7345,10 +7373,22 @@ pub struct EmpyreanBPlanesResult {
     pub num_warnings: usize,
     #[doc = " The `EMPYREAN_UNCERTAINTY_*` tag of the method whose run raised each\n warning, parallel to `warnings` (same length). Null when there are\n none."]
     pub warning_method_tags: *mut u8,
+    #[doc = " What `Auto` decided, one record per input orbit for each method whose\n run was `Auto`, as `empyrean_propagate` delivers it in\n `auto_decisions` (the same record, with its windows). The records run\n method by method in the order of the call's `methods`, skipping every\n method that was not `Auto`, and within one method in input order:\n record `k` is the decision for input orbit `k % num_orbits`, and\n `auto_decision_method_tags[k]` is the method that made it.\n `num_auto_decisions` is `num_orbits` times the number of `Auto`\n methods. Null and 0 when no method was `Auto`. Owned by the result;\n freed with it."]
+    pub auto_decisions: *mut EmpyreanAutoDecision,
+    #[doc = " Length of `auto_decisions`."]
+    pub num_auto_decisions: usize,
+    #[doc = " The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,\n parallel to `auto_decisions` (same length). Null when there are none."]
+    pub auto_decision_method_tags: *mut u8,
+    #[doc = " Why the rows of each `Auto` run carry the rung they do: one\n [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input\n orbit for each `Auto` method (the call asks one epoch, so an orbit has\n one row), in exactly the order of `auto_decisions`: basis `k` is the\n row basis of decision `k`, so of input orbit `k % num_orbits` under\n `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals\n `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by\n the result; freed with it."]
+    pub auto_row_bases: *mut EmpyreanAutoRowBasis,
+    #[doc = " Length of `auto_row_bases`."]
+    pub num_auto_row_bases: usize,
+    #[doc = " The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,\n parallel to `auto_row_bases` (same length). Null when there are none."]
+    pub auto_row_basis_method_tags: *mut u8,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of EmpyreanBPlanesResult"][::std::mem::size_of::<EmpyreanBPlanesResult>() - 40usize];
+    ["Size of EmpyreanBPlanesResult"][::std::mem::size_of::<EmpyreanBPlanesResult>() - 88usize];
     ["Alignment of EmpyreanBPlanesResult"]
         [::std::mem::align_of::<EmpyreanBPlanesResult>() - 8usize];
     ["Offset of field: EmpyreanBPlanesResult::records"]
@@ -7361,6 +7401,18 @@ const _: () = {
         [::std::mem::offset_of!(EmpyreanBPlanesResult, num_warnings) - 24usize];
     ["Offset of field: EmpyreanBPlanesResult::warning_method_tags"]
         [::std::mem::offset_of!(EmpyreanBPlanesResult, warning_method_tags) - 32usize];
+    ["Offset of field: EmpyreanBPlanesResult::auto_decisions"]
+        [::std::mem::offset_of!(EmpyreanBPlanesResult, auto_decisions) - 40usize];
+    ["Offset of field: EmpyreanBPlanesResult::num_auto_decisions"]
+        [::std::mem::offset_of!(EmpyreanBPlanesResult, num_auto_decisions) - 48usize];
+    ["Offset of field: EmpyreanBPlanesResult::auto_decision_method_tags"]
+        [::std::mem::offset_of!(EmpyreanBPlanesResult, auto_decision_method_tags) - 56usize];
+    ["Offset of field: EmpyreanBPlanesResult::auto_row_bases"]
+        [::std::mem::offset_of!(EmpyreanBPlanesResult, auto_row_bases) - 64usize];
+    ["Offset of field: EmpyreanBPlanesResult::num_auto_row_bases"]
+        [::std::mem::offset_of!(EmpyreanBPlanesResult, num_auto_row_bases) - 72usize];
+    ["Offset of field: EmpyreanBPlanesResult::auto_row_basis_method_tags"]
+        [::std::mem::offset_of!(EmpyreanBPlanesResult, auto_row_basis_method_tags) - 80usize];
 };
 impl Default for EmpyreanBPlanesResult {
     fn default() -> Self {
@@ -10648,7 +10700,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_planning_config_default(&self, out: *mut EmpyreanPlanningConfig) -> i32 {
         (self.empyrean_planning_config_default)(out)
     }
-    #[doc = " Generate predicted ephemeris for orbits and observers.\n\n Returns 0 on success, negative error code on failure.\n On success, `result_out` is populated with ephemeris entries:\n `num_orbits * num_observers` rows, orbit-major, and within each orbit\n in **observer-input order** (sensitivity rows follow the same order).\n Each observer carries its own epoch, so positional pairing against\n the input observers is safe within an orbit block.\n The caller must free the result with `empyrean_ephemeris_result_free()`."]
+    #[doc = " Generate predicted ephemeris for orbits and observers.\n\n Returns 0 on success, negative error code on failure. A refusal of the\n call itself takes the engine's category: `-1` for a refused input (a\n repeated orbit id, an empty time grid, a frame or a handle's key that does\n not match), `-2` for data the context does not carry (a kernel), `-4` for\n a flight that did not converge.\n On success, `result_out` is populated with ephemeris entries:\n `num_orbits * num_observers` rows, orbit-major, and within each orbit\n in **observer-input order** (sensitivity rows follow the same order).\n Each observer carries its own epoch, so positional pairing against\n the input observers is safe within an orbit block.\n The caller must free the result with `empyrean_ephemeris_result_free()`."]
     pub unsafe fn empyrean_generate_ephemeris(
         &self,
         ctx: *const EmpyreanContext,
@@ -10673,7 +10725,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_ephemeris_result_free(&self, result: *mut EmpyreanEphemerisResult) {
         (self.empyrean_ephemeris_result_free)(result)
     }
-    #[doc = " Run [`empyrean_core::impact::compute_impact_probabilities`] over a\n caller-supplied set of [`UncertaintyMethod`] variants and return\n the flattened IP records tagged by method.\n\n Caller is responsible for freeing the result via\n [`empyrean_compute_impact_probabilities_result_free`].\n\n # Typed warnings\n The engine's run of each method raises typed warnings, and the result\n carries every one beside the records, as `empyrean_propagate` delivers\n them: a withheld or conditioned covariance, a Monte Carlo run below its\n ensemble floor, a destruction probability a moment method's uncertainty\n states at an encounter. `warning_method_tags[i]` is the method that raised\n `warnings[i]`. Orbit ids are the caller's.\n\n # Returns\n `0` on success, negative on failure (see [`crate::set_last_error`]).\n\n # A failed orbit refuses the call\n The engine carries one outcome per orbit, and an orbit it refuses or\n cannot fly has no events, so its missing records would read as \"no\n impact risk\". Every method's run is read before any record: when any\n orbit of a run failed, the call returns no record, the message names\n every failed orbit by the caller's `orbit_id` with the engine's reason,\n and `empyrean_error_location` places the first of them. The code is the\n failure's category: `-1` for a refused input (an orbit whose state sits\n on a perturber's own ephemeris and declares a covariance the SPK\n substitution cannot transport, a malformed declared joint), `-4` for a\n flight that could not be carried through. An orbit that propagated and\n met no encounter is not a failure: the call returns `0` with no record\n for it.\n\n # Safety\n All non-null pointer arguments must point to valid arrays of the\n indicated length for the duration of the call. The output struct\n is allocated by the caller; pointer fields inside it are allocated\n here and owned by the result."]
+    #[doc = " Run [`empyrean_core::impact::compute_impact_probabilities`] over a\n caller-supplied set of [`UncertaintyMethod`] variants and return\n the flattened IP records tagged by method.\n\n Caller is responsible for freeing the result via\n [`empyrean_compute_impact_probabilities_result_free`].\n\n # Typed warnings\n The engine's run of each method raises typed warnings, and the result\n carries every one beside the records, as `empyrean_propagate` delivers\n them: a withheld or conditioned covariance, a Monte Carlo run below its\n ensemble floor, a destruction probability a moment method's uncertainty\n states at an encounter. `warning_method_tags[i]` is the method that raised\n `warnings[i]`. Orbit ids are the caller's.\n\n # Returns\n `0` on success, negative on failure (see [`crate::set_last_error`]).\n\n # A failed orbit refuses the call\n The engine carries one outcome per orbit, and an orbit it refuses or\n cannot fly has no events, so its missing records would read as \"no\n impact risk\". Every method's run is read before any record: when any\n orbit of a run failed, the call returns no record, the message names\n every failed orbit by the caller's `orbit_id` with the engine's reason,\n and `empyrean_error_location` places the first of them. The code is the\n failure's category: `-1` for a refused input (an orbit whose state sits\n on a perturber's own ephemeris and declares a covariance the SPK\n substitution cannot transport, a malformed declared joint), `-4` for a\n flight that could not be carried through. An orbit that propagated and\n met no encounter is not a failure: the call returns `0` with no record\n for it, and that absence means no qualifying close approach.\n\n # An orbit with no covariance refuses the call\n An impact probability is the share of an orbit's uncertainty that meets\n the body, so an orbit whose `has_covariance` is `0` has none, and its\n absence of records would read as \"no impact risk\". A batch holding any\n such orbit is refused before anything flies, under every method: code `-1`,\n no record, a message naming every such orbit by the caller's `orbit_id`,\n and `empyrean_error_location` placing the first of them.\n `empyrean_compute_b_planes` answers for such an orbit with its nominal\n close approach.\n\n # An encounter without its record refuses the call\n A close approach or an impact of any orbit that the run formed no record\n for would read as \"no close approach\", so the call returns no record, the\n message names every such encounter by the caller's `orbit_id`, body, epoch\n and event, and `empyrean_error_location` places the first. Under Monte\n Carlo an orbit whose declared covariance the engine refuses as the source\n of its draws (a coordinate declared exactly known, say) has no member and\n no record: the call refuses it first, naming every such orbit with the\n engine's reason, even when the orbit meets no body. The code is the cause's\n category: `-1` for a covariance the engine refused as an input or an impact\n stated under a capture (`empyrean_propagate` delivers that one), `-4` when\n the flight or the ensemble failed.\n\n # Whole-call failures\n A failure of the call itself takes its own category: `-1` for a refused\n input (an empty or malformed request), `-2` for data the context does not\n carry (a kernel), `-4` for a flight that did not converge.\n\n # Tolerance\n The call takes no integrator settings: it flies the engine's own tolerance,\n `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.\n\n # What `Auto` decided\n For every method of the call that was `Auto`, the result carries the\n decision of each input orbit (`auto_decisions`) and the basis of each\n orbit's row (`auto_row_bases`), the same records `empyrean_propagate`\n delivers, with the method tag of each (`auto_decision_method_tags`,\n `auto_row_basis_method_tags`). Both arrays run method by method in the\n order of `methods`, skipping methods that were not `Auto`, and within a\n method in input order, one entry per input orbit: entry `k` belongs to\n input orbit `k % num_orbits`. Where `Auto` states the destruction\n probability, it is in these records and not among the warnings. All four\n are null with length 0 when no method was `Auto`.\n\n # Safety\n All non-null pointer arguments must point to valid arrays of the\n indicated length for the duration of the call. The output struct\n is allocated by the caller; pointer fields inside it are allocated\n here and owned by the result."]
     pub unsafe fn empyrean_compute_impact_probabilities(
         &self,
         ctx: *const EmpyreanContext,
@@ -10705,7 +10757,7 @@ impl EmpyreanLib {
     ) {
         (self.empyrean_compute_impact_probabilities_result_free)(result)
     }
-    #[doc = " Run [`empyrean_core::impact::compute_b_planes`] over a caller-\n supplied set of [`UncertaintyMethod`] variants and return the\n flattened B-plane records tagged by method.\n\n Caller is responsible for freeing the result via\n [`empyrean_compute_b_planes_result_free`].\n\n # Typed warnings\n The engine's run of each method raises typed warnings, and the result\n carries every one beside the records, as `empyrean_propagate` delivers\n them: a withheld or conditioned covariance, a Monte Carlo run below its\n ensemble floor, a destruction probability a moment method's uncertainty\n states at an encounter. `warning_method_tags[i]` is the method that raised\n `warnings[i]`. Orbit ids are the caller's.\n\n # A failed orbit refuses the call\n Exactly as [`empyrean_compute_impact_probabilities`]: a run with any\n failed orbit returns no record, the message names every failed orbit\n by the caller's `orbit_id` with the engine's reason, and the code is\n `-1` for a refused input or `-4` for a flight that could not be carried\n through. An orbit that propagated and met no close approach is not a\n failure: it has no record.\n\n # Safety\n Same contract as\n [`empyrean_compute_impact_probabilities`]."]
+    #[doc = " Run [`empyrean_core::impact::compute_b_planes`] over a caller-\n supplied set of [`UncertaintyMethod`] variants and return the\n flattened B-plane records tagged by method.\n\n Caller is responsible for freeing the result via\n [`empyrean_compute_b_planes_result_free`].\n\n # Typed warnings\n The engine's run of each method raises typed warnings, and the result\n carries every one beside the records, as `empyrean_propagate` delivers\n them: a withheld or conditioned covariance, a Monte Carlo run below its\n ensemble floor, a destruction probability a moment method's uncertainty\n states at an encounter. `warning_method_tags[i]` is the method that raised\n `warnings[i]`. Orbit ids are the caller's.\n\n # A failed orbit refuses the call\n Exactly as [`empyrean_compute_impact_probabilities`]: a run with any\n failed orbit returns no record, the message names every failed orbit\n by the caller's `orbit_id` with the engine's reason, and the code is\n `-1` for a refused input or `-4` for a flight that could not be carried\n through. An orbit that propagated and met no close approach is not a\n failure: it has no record, and that absence means no close approach.\n An orbit with no covariance is not refused here: its record is the\n nominal close approach, with the covariance fields NaN. A close approach\n whose record withholds its B-plane refuses the call (the code is the\n engine's refusal's category) rather than returning a row without a plane.\n A periapsis or an impact the run formed no record for refuses it too, naming\n every such encounter by the caller's `orbit_id`, body, epoch and event, with\n `empyrean_error_location` placing the first; the code is `-1` where the\n engine refused the orbit's declared covariance as an input, `-4` where the\n flight or the ensemble failed.\n A failure of the call itself takes its own category: `-1` for a refused\n input, `-2` for data the context does not carry, `-4` for a flight that did\n not converge.\n\n # Tolerance\n The call takes no integrator settings: it flies the engine's own tolerance,\n `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.\n\n # What `Auto` decided\n As for [`empyrean_compute_impact_probabilities`]: `auto_decisions` and\n `auto_row_bases`, with `auto_decision_method_tags` and\n `auto_row_basis_method_tags`, in the same order.\n\n # Safety\n Same contract as\n [`empyrean_compute_impact_probabilities`]."]
     pub unsafe fn empyrean_compute_b_planes(
         &self,
         ctx: *const EmpyreanContext,
@@ -11209,7 +11261,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_visibility_result_free(&self, result: *mut EmpyreanVisibilityBatch) {
         (self.empyrean_visibility_result_free)(result)
     }
-    #[doc = " Propagate orbits to the requested target times.\n\n Returns 0 on success, negative error code on failure.\n On success, `result_out` is populated with the propagated states.\n The caller must free the result with `empyrean_propagation_result_free()`.\n\n States are flat in orbit-major order; within each orbit, rows are in\n **ascending epoch order, always** (engine guarantee since villeneuve\n v1.18.0), regardless of request order. Positional pairing against an\n ascending, duplicate-free request grid is exact; for any other\n request shape, join on `epoch_mjd_tdb`."]
+    #[doc = " Propagate orbits to the requested target times.\n\n Returns 0 on success, negative error code on failure. A refusal of the\n call itself takes the engine's category: `-1` for a refused input (a\n repeated orbit id, an empty time grid, a frame or a handle's key that does\n not match), `-2` for data the context does not carry (a kernel), `-4` for\n a flight that did not converge. (A failed orbit does not fail the call: see\n `EmpyreanPropagationResult::outcomes`.)\n On success, `result_out` is populated with the propagated states.\n The caller must free the result with `empyrean_propagation_result_free()`.\n\n States are flat in orbit-major order; within each orbit, rows are in\n **ascending epoch order, always** (engine guarantee since villeneuve\n v1.18.0), regardless of request order. Positional pairing against an\n ascending, duplicate-free request grid is exact; for any other\n request shape, join on `epoch_mjd_tdb`."]
     pub unsafe fn empyrean_propagate(
         &self,
         ctx: *const EmpyreanContext,

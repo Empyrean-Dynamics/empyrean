@@ -57,10 +57,44 @@ bp_result = empyrean.compute_b_planes(
 bps = bp_result.b_planes
 ```
 
-An orbit that declares no covariance still gets its nominal B-plane: its
-rows carry `uncertainty_status == "no_covariance_declared"` and every
-covariance, ellipse and probability column is null (never zero).
+An impact probability is the share of an orbit's uncertainty that meets the
+body, so an orbit that declares no covariance has none:
+`compute_impact_probabilities` refuses a batch that holds one, before anything
+flies and under every method, with an error that names each such orbit by its
+`orbit_id` (`orbit_index` and `orbit_id` on the exception place the first).
+It does not return the other orbits' rows beside an absence that would read as
+"no impact risk" for it. `compute_b_planes` still gives that orbit its nominal
+B-plane: its rows carry `uncertainty_status == "no_covariance_declared"` and
+every covariance, ellipse and probability column is null (never zero).
 `plane_refusal` names why a row's uncertainty is withheld.
+
+Both calls also refuse a close approach or an impact that the run formed no
+record for, because its absence would read as "no close approach". Under
+`UncertaintyMethod.MONTE_CARLO` an orbit whose declared covariance the engine
+refuses as the source of its draws (a coordinate declared exactly known, say)
+has no member and no record: `compute_impact_probabilities` refuses it first,
+even when it meets no body, and `compute_b_planes` names its periapsis or its
+impact; the same orbit answers under first order. Each refusal is a `RuntimeError` whose message
+carries the engine's category: `(code -1)` for a refused input, `-2` for data
+the context does not carry, `-4` for a flight that did not converge.
+
+The impact-probability and B-plane calls take no integrator settings and fly
+the engine's own tolerance, `1e-9`, not the `1e-7` an unset `epsilon` means in
+`propagate`.
+
+An orbit with a covariance that has no row in either table met no close
+approach in the window.
+
+Under `UncertaintyMethod.AUTO` both results also carry what `Auto` decided, the
+tables `empyrean.propagate` returns for it: `auto_decisions`, `auto_windows`
+and `auto_row_bases`, one row per orbit for each `Auto` method, in input order,
+with the method on each row (`orbit_index` and `method` attribute a row to its
+orbit and method). The destruction probability, the probability that the
+object was destroyed at an earlier encounter, is stated here and not among the
+warnings: a row climbed to Monte Carlo past such an encounter names it in
+`auto_row_bases` (`climb == "rows_past_possible_destruction"`, with
+`climb_destruction_probability`). Under an explicit method the three tables are
+empty and the destruction probability is a warning.
 
 Both calls dispatch one full propagation per method internally; the
 cost scales linearly with `len(methods)`. For risk-list operations

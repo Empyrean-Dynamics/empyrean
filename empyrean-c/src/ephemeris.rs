@@ -476,7 +476,11 @@ pub struct EmpyreanEphemerisConfig {
 
 /// Generate predicted ephemeris for orbits and observers.
 ///
-/// Returns 0 on success, negative error code on failure.
+/// Returns 0 on success, negative error code on failure. A refusal of the
+/// call itself takes the engine's category: `-1` for a refused input (a
+/// repeated orbit id, an empty time grid, a frame or a handle's key that does
+/// not match), `-2` for data the context does not carry (a kernel), `-4` for
+/// a flight that did not converge.
 /// On success, `result_out` is populated with ephemeris entries:
 /// `num_orbits * num_observers` rows, orbit-major, and within each orbit
 /// in **observer-input order** (sensitivity rows follow the same order).
@@ -534,8 +538,10 @@ pub unsafe extern "C" fn empyrean_generate_ephemeris(
         let eph_result = match generate_ephemeris(ctx_ref, &orbits, &observers, &config) {
             Ok(e) => e,
             Err(e) => {
-                set_last_error(&e.to_string());
-                return -4;
+                // The engine's category of the failure: `-1` for a refused
+                // input, `-2` for data the context does not carry, `-4` for a
+                // flight that did not converge.
+                return crate::set_last_error_from(&e, None);
             }
         };
 

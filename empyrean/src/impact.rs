@@ -187,9 +187,10 @@ pub enum BPlaneUncertaintyStatus {
     /// The plane's covariance and ellipse are delivered.
     Delivered,
     /// The orbit declared no covariance, so the row carries the nominal
-    /// encounter only. Reserved: no engine release this wrapper binds to
-    /// forms such a row yet (an orbit without a covariance is refused by
-    /// name), so no row carries it today.
+    /// encounter only: [`Context::compute_b_planes`] answers for such an orbit
+    /// with its nominal plane (an impact probability, which needs a
+    /// covariance, is refused for it by
+    /// [`Context::compute_impact_probabilities`]).
     NoCovarianceDeclared,
     /// The orbit carries a covariance but the engine delivered no plane
     /// uncertainty for this row; the covariance and ellipse fields are
@@ -326,6 +327,27 @@ pub struct MethodWarning {
     pub warning: crate::PropagationWarning,
 }
 
+/// What one `Auto` method of an impact or B-plane call decided, in the
+/// vocabulary [`Context::propagate`](crate::Context::propagate) delivers it:
+/// each orbit's [`AutoDecision`](crate::AutoDecision) and the
+/// [`AutoRowBasis`](crate::AutoRowBasis) of the row the call asked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodAuto {
+    /// The `Auto` method whose run this states.
+    pub method: UncertaintyMethod,
+    /// What `Auto` decided, one entry per input orbit in input order, exactly
+    /// as [`PropagationResult::auto_decisions`](crate::PropagationResult)
+    /// delivers it. Where `Auto` states the destruction probability: a row
+    /// climbed to Monte Carlo past an encounter that may have destroyed the
+    /// object names it in [`row_bases`](Self::row_bases).
+    pub decisions: Vec<Option<crate::AutoDecision>>,
+    /// Why the row of each input orbit carries the rung it does, one entry per
+    /// input orbit in input order (the call asks one epoch, so each orbit has
+    /// one row), exactly as
+    /// [`PropagatedState::auto_basis`](crate::PropagatedState) delivers it.
+    pub row_bases: Vec<Option<crate::AutoRowBasis>>,
+}
+
 macro_rules! rows_with_warnings {
     ($(#[$meta:meta])* $name:ident, $row:ty) => {
         $(#[$meta])*
@@ -337,6 +359,11 @@ macro_rules! rows_with_warnings {
             /// method that raised it, in the engine's order. Empty when the
             /// runs raised none.
             pub warnings: Vec<MethodWarning>,
+            /// What `Auto` decided, one entry per method of the call that was
+            /// `Auto`, in the order of the call's methods. Empty when no
+            /// method was `Auto`: under an explicit method the engine states
+            /// no decision and no basis, and says so by delivering none.
+            pub auto: Vec<MethodAuto>,
         }
 
         impl std::ops::Deref for $name {
@@ -403,6 +430,68 @@ fn read_method_warnings(
         .collect())
 }
 
+/// Read what `Auto` decided from an impact or B-plane result: the C arrays
+/// run method by method, `num_orbits` entries to a method, in input order, so
+/// entry `k` is input orbit `k % num_orbits` under the tag at `k`.
+#[allow(clippy::too_many_arguments)]
+fn read_method_auto(
+    decisions: *const empyrean_sys::EmpyreanAutoDecision,
+    n_decisions: usize,
+    decision_tags: *const u8,
+    bases: *const empyrean_sys::EmpyreanAutoRowBasis,
+    n_bases: usize,
+    basis_tags: *const u8,
+    num_orbits: usize,
+    request: crate::TimeScale,
+) -> Result<Vec<MethodAuto>> {
+    if n_decisions == 0 && n_bases == 0 {
+        return Ok(Vec::new());
+    }
+    if decisions.is_null()
+        || bases.is_null()
+        || decision_tags.is_null()
+        || basis_tags.is_null()
+        || n_decisions != n_bases
+        || num_orbits == 0
+        || !n_decisions.is_multiple_of(num_orbits)
+    {
+        return Err(Error::invalid_input(format!(
+            "C ABI returned {n_decisions} Auto decisions and {n_bases} row bases for {num_orbits} orbits"
+        )));
+    }
+    let decisions = unsafe { std::slice::from_raw_parts(decisions, n_decisions) };
+    let bases = unsafe { std::slice::from_raw_parts(bases, n_bases) };
+    let decision_tags = unsafe { std::slice::from_raw_parts(decision_tags, n_decisions) };
+    let basis_tags = unsafe { std::slice::from_raw_parts(basis_tags, n_bases) };
+    let mut out = Vec::with_capacity(n_decisions / num_orbits);
+    for block in 0..n_decisions / num_orbits {
+        let range = block * num_orbits..(block + 1) * num_orbits;
+        let tag = decision_tags[range.start];
+        if decision_tags[range.clone()]
+            .iter()
+            .chain(&basis_tags[range.clone()])
+            .any(|t| *t != tag)
+        {
+            return Err(Error::invalid_input(format!(
+                "C ABI returned Auto statements whose method tags change inside the block of {num_orbits} orbits at {}",
+                range.start
+            )));
+        }
+        out.push(MethodAuto {
+            method: method_from_tag(tag),
+            decisions: decisions[range.clone()]
+                .iter()
+                .map(|d| crate::AutoDecision::from_ffi(d, request))
+                .collect::<Result<_>>()?,
+            row_bases: bases[range]
+                .iter()
+                .map(|b| crate::AutoRowBasis::from_ffi(b, request))
+                .collect::<Result<_>>()?,
+        });
+    }
+    Ok(out)
+}
+
 fn method_from_tag(tag: u8) -> UncertaintyMethod {
     match tag {
         0 => UncertaintyMethod::FirstOrder,
@@ -466,7 +555,45 @@ impl Context {
     /// covariance the SPK substitution cannot transport, a malformed
     /// declared joint) and `-4` for a flight that could not be carried
     /// through. An orbit that propagated and met no encounter is not a
-    /// failure: it has no row.
+    /// failure: it has no row, and that absence means no qualifying close
+    /// approach.
+    ///
+    /// An impact probability is the share of an orbit's uncertainty that
+    /// meets the body, so an orbit that declares no covariance has none. A
+    /// batch holding any such orbit is refused before anything flies, under
+    /// every method: the error's [`code`](crate::Error::code) is `-1`, its
+    /// message names every such orbit by its `orbit_id`, and its
+    /// [`orbit_index`](crate::Error::orbit_index) and
+    /// [`orbit_id`](crate::Error::orbit_id) place the first. Use
+    /// [`Self::compute_b_planes`] for such an orbit's nominal close approach.
+    ///
+    /// A close approach or an impact of any orbit that the run formed no record
+    /// for would read as "no close approach", so the call refuses it too, with
+    /// no row: the message names every such encounter by its `orbit_id`, body,
+    /// epoch and event, and the error places the first. Under Monte Carlo an
+    /// orbit whose declared covariance the engine refuses as the source of its
+    /// draws (a coordinate declared exactly known, say) has no member and no
+    /// record, and the call refuses it first, even when it meets no body. The
+    /// [`code`](crate::Error::code) is the cause's category: `-1` for a
+    /// covariance the engine refused as an input or an impact stated under a
+    /// capture (which [`Context::propagate`](Context::propagate)
+    /// delivers), `-4` when the flight or the ensemble failed. A repeated
+    /// `orbit_id` is refused with `-1`. A failure of the call itself takes its
+    /// own category: `-1` for a refused input (an empty request), `-2` for data
+    /// the context does not carry, `-4` for a flight that did not converge.
+    ///
+    /// The call takes no integrator settings: it flies the engine's own
+    /// tolerance, `1e-9`, not the `1e-7` an unset `epsilon` means in
+    /// [`Context::propagate`](Context::propagate).
+    ///
+    /// # What `Auto` decided
+    ///
+    /// For every method of the call that is
+    /// [`UncertaintyMethod::Auto`], [`ImpactProbabilities::auto`] carries a
+    /// [`MethodAuto`]: each orbit's decision and the basis of its row, as
+    /// [`Context::propagate`](crate::Context::propagate) delivers them. Where
+    /// `Auto` states the destruction probability, it is there and not among
+    /// the warnings. The list is empty when no method was `Auto`.
     pub fn compute_impact_probabilities(
         &self,
         orbits: &[Orbit],
@@ -492,6 +619,12 @@ impl Context {
             warnings: std::ptr::null_mut(),
             num_warnings: 0,
             warning_method_tags: std::ptr::null_mut(),
+            auto_decisions: std::ptr::null_mut(),
+            num_auto_decisions: 0,
+            auto_decision_method_tags: std::ptr::null_mut(),
+            auto_row_bases: std::ptr::null_mut(),
+            num_auto_row_bases: 0,
+            auto_row_basis_method_tags: std::ptr::null_mut(),
         };
         let code = unsafe {
             empyrean_sys::empyrean_compute_impact_probabilities(
@@ -569,10 +702,21 @@ impl Context {
             ffi_result.num_warnings,
             end_epoch.scale(),
         );
+        let auto = read_method_auto(
+            ffi_result.auto_decisions,
+            ffi_result.num_auto_decisions,
+            ffi_result.auto_decision_method_tags,
+            ffi_result.auto_row_bases,
+            ffi_result.num_auto_row_bases,
+            ffi_result.auto_row_basis_method_tags,
+            orbits.len(),
+            end_epoch.scale(),
+        );
         unsafe { empyrean_sys::empyrean_compute_impact_probabilities_result_free(&mut ffi_result) };
         Ok(ImpactProbabilities {
             rows: out,
             warnings: warnings?,
+            auto: auto?,
         })
     }
 
@@ -591,7 +735,22 @@ impl Context {
     /// failed orbit returns no row and an error naming every failed orbit
     /// by its `orbit_id` with the engine's reason, code `-1` for a refused
     /// input and `-4` for a flight that could not be carried through. An
-    /// orbit that propagated and met no close approach is not a failure.
+    /// orbit that propagated and met no close approach is not a failure: it
+    /// has no row, and that absence means no close approach. A close approach
+    /// whose record withholds its plane refuses the call too, rather than
+    /// returning a row without a plane, and so does a periapsis or an impact
+    /// the run formed no record for (the message names every such encounter by
+    /// its `orbit_id`, body, epoch and event; code `-1` where the engine
+    /// refused the orbit's declared covariance as an input, `-4` where the
+    /// flight or the ensemble failed). An orbit that declares no covariance is not refused: its row is
+    /// the nominal close approach. The call takes no integrator settings: it
+    /// flies the engine's own tolerance, `1e-9`, not the `1e-7` an unset
+    /// `epsilon` means in
+    /// [`Context::propagate`](Context::propagate).
+    ///
+    /// # What `Auto` decided
+    ///
+    /// As for [`Self::compute_impact_probabilities`]: [`BPlanes::auto`].
     pub fn compute_b_planes(
         &self,
         orbits: &[Orbit],
@@ -617,6 +776,12 @@ impl Context {
             warnings: std::ptr::null_mut(),
             num_warnings: 0,
             warning_method_tags: std::ptr::null_mut(),
+            auto_decisions: std::ptr::null_mut(),
+            num_auto_decisions: 0,
+            auto_decision_method_tags: std::ptr::null_mut(),
+            auto_row_bases: std::ptr::null_mut(),
+            num_auto_row_bases: 0,
+            auto_row_basis_method_tags: std::ptr::null_mut(),
         };
         let code = unsafe {
             empyrean_sys::empyrean_compute_b_planes(
@@ -684,10 +849,21 @@ impl Context {
             ffi_result.num_warnings,
             end_epoch.scale(),
         );
+        let auto = read_method_auto(
+            ffi_result.auto_decisions,
+            ffi_result.num_auto_decisions,
+            ffi_result.auto_decision_method_tags,
+            ffi_result.auto_row_bases,
+            ffi_result.num_auto_row_bases,
+            ffi_result.auto_row_basis_method_tags,
+            orbits.len(),
+            end_epoch.scale(),
+        );
         unsafe { empyrean_sys::empyrean_compute_b_planes_result_free(&mut ffi_result) };
         Ok(BPlanes {
             rows: out,
             warnings: warnings?,
+            auto: auto?,
         })
     }
 }

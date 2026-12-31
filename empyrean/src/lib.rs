@@ -165,7 +165,8 @@ pub use error::{
     AdesError, AdesErrorKind, ENGINE_NOT_LOADED, Error, GaussianSplitRefusal, PushError, Result,
 };
 pub use impact::{
-    BPlane, BPlaneUncertaintyStatus, BPlanes, ImpactProbabilities, ImpactProbability, MethodWarning,
+    BPlane, BPlaneUncertaintyStatus, BPlanes, ImpactProbabilities, ImpactProbability, MethodAuto,
+    MethodWarning,
 };
 pub use io::{
     FitSummaryRow, OrbitBatch, read_orbits_csv, read_orbits_json, read_orbits_parquet,

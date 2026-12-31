@@ -132,9 +132,13 @@ def test_sigma_point_takes_no_parameters_on_the_impact_path(compute) -> None:
     empyrean.initialize()
     with pytest.raises(TypeError):
         SigmaPoint(n_sigma=2.0)  # type: ignore[call-arg]
+    # An impact probability needs a declared covariance: the orbit is the
+    # published Apophis record (parity manifest), flown ten days.
+    from test_core_parity import SCENARIOS, _build_orbit
+
     out = compute(
-        _heliocentric_orbit(),
-        end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
+        _build_orbit(SCENARIOS["apophis"]),
+        end_epoch=Epochs.from_mjd([59225.0], scale="tdb"),
         methods=[SigmaPoint()],
         body_filter=[Origin.EARTH],
     )

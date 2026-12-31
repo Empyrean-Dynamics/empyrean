@@ -231,6 +231,36 @@ pub struct EmpyreanImpactProbabilitiesResult {
     /// warning, parallel to `warnings` (same length). Null when there are
     /// none.
     pub warning_method_tags: *mut u8,
+    /// What `Auto` decided, one record per input orbit for each method whose
+    /// run was `Auto`, as `empyrean_propagate` delivers it in
+    /// `auto_decisions` (the same record, with its windows). The records run
+    /// method by method in the order of the call's `methods`, skipping every
+    /// method that was not `Auto`, and within one method in input order:
+    /// record `k` is the decision for input orbit `k % num_orbits`, and
+    /// `auto_decision_method_tags[k]` is the method that made it.
+    /// `num_auto_decisions` is `num_orbits` times the number of `Auto`
+    /// methods. Null and 0 when no method was `Auto`. Owned by the result;
+    /// freed with it.
+    pub auto_decisions: *mut crate::auto::EmpyreanAutoDecision,
+    /// Length of `auto_decisions`.
+    pub num_auto_decisions: usize,
+    /// The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,
+    /// parallel to `auto_decisions` (same length). Null when there are none.
+    pub auto_decision_method_tags: *mut u8,
+    /// Why the rows of each `Auto` run carry the rung they do: one
+    /// [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input
+    /// orbit for each `Auto` method (the call asks one epoch, so an orbit has
+    /// one row), in exactly the order of `auto_decisions`: basis `k` is the
+    /// row basis of decision `k`, so of input orbit `k % num_orbits` under
+    /// `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals
+    /// `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by
+    /// the result; freed with it.
+    pub auto_row_bases: *mut crate::auto::EmpyreanAutoRowBasis,
+    /// Length of `auto_row_bases`.
+    pub num_auto_row_bases: usize,
+    /// The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,
+    /// parallel to `auto_row_bases` (same length). Null when there are none.
+    pub auto_row_basis_method_tags: *mut u8,
 }
 
 #[repr(C)]
@@ -246,6 +276,36 @@ pub struct EmpyreanBPlanesResult {
     /// warning, parallel to `warnings` (same length). Null when there are
     /// none.
     pub warning_method_tags: *mut u8,
+    /// What `Auto` decided, one record per input orbit for each method whose
+    /// run was `Auto`, as `empyrean_propagate` delivers it in
+    /// `auto_decisions` (the same record, with its windows). The records run
+    /// method by method in the order of the call's `methods`, skipping every
+    /// method that was not `Auto`, and within one method in input order:
+    /// record `k` is the decision for input orbit `k % num_orbits`, and
+    /// `auto_decision_method_tags[k]` is the method that made it.
+    /// `num_auto_decisions` is `num_orbits` times the number of `Auto`
+    /// methods. Null and 0 when no method was `Auto`. Owned by the result;
+    /// freed with it.
+    pub auto_decisions: *mut crate::auto::EmpyreanAutoDecision,
+    /// Length of `auto_decisions`.
+    pub num_auto_decisions: usize,
+    /// The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,
+    /// parallel to `auto_decisions` (same length). Null when there are none.
+    pub auto_decision_method_tags: *mut u8,
+    /// Why the rows of each `Auto` run carry the rung they do: one
+    /// [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input
+    /// orbit for each `Auto` method (the call asks one epoch, so an orbit has
+    /// one row), in exactly the order of `auto_decisions`: basis `k` is the
+    /// row basis of decision `k`, so of input orbit `k % num_orbits` under
+    /// `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals
+    /// `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by
+    /// the result; freed with it.
+    pub auto_row_bases: *mut crate::auto::EmpyreanAutoRowBasis,
+    /// Length of `auto_row_bases`.
+    pub num_auto_row_bases: usize,
+    /// The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,
+    /// parallel to `auto_row_bases` (same length). Null when there are none.
+    pub auto_row_basis_method_tags: *mut u8,
 }
 
 // ── Helpers ────────────────────────────────────────────────
@@ -378,6 +438,121 @@ unsafe fn free_warnings(
     }
 }
 
+/// What `Auto` decided across the methods of one call, as C arrays with their
+/// method tags (see the result structs for the order).
+struct AutoStatementC {
+    decisions: *mut crate::auto::EmpyreanAutoDecision,
+    num_decisions: usize,
+    decision_tags: *mut u8,
+    bases: *mut crate::auto::EmpyreanAutoRowBasis,
+    num_bases: usize,
+    basis_tags: *mut u8,
+}
+
+/// One method's `Auto` statement as core delivers it.
+type AutoOfMethod<'a> = (
+    u8,
+    &'a [Option<empyrean_core::propagation::AutoDecision>],
+    &'a [Vec<empyrean_core::propagation::AutoRowBasis>],
+);
+
+fn tags_to_c(tags: Vec<u8>) -> *mut u8 {
+    crate::auto::boxed(tags).0
+}
+
+/// The decisions and row bases of every `Auto` method, method by method in
+/// call order, orbit by orbit in input order within a method: decision `k` and
+/// basis `k` belong to input orbit `k % num_orbits` and the method of tag `k`.
+///
+/// A method is `Auto` when its run delivered a decision for any orbit. An
+/// `Auto` run states one row per orbit (the call asks one epoch); an orbit
+/// whose chain does not is refused by name rather than guessed at.
+fn auto_statement_to_c(per_method: &[AutoOfMethod<'_>]) -> Result<AutoStatementC, String> {
+    // Check every method's shape before anything is allocated.
+    for (tag, ds, bs) in per_method {
+        if !ds.iter().any(Option::is_some) {
+            continue;
+        }
+        if ds.len() != bs.len() {
+            return Err(format!(
+                "the Auto run of method {tag} delivered {} decisions and {} row bases",
+                ds.len(),
+                bs.len()
+            ));
+        }
+        if let Some((i, b)) = bs.iter().enumerate().find(|(_, b)| b.len() != 1) {
+            return Err(format!(
+                "the Auto run of method {tag} delivered {} row bases for input orbit {i}, not one",
+                b.len()
+            ));
+        }
+    }
+    let mut decisions = Vec::new();
+    let mut decision_tags = Vec::new();
+    let mut bases = Vec::new();
+    let mut basis_tags = Vec::new();
+    for (tag, ds, bs) in per_method {
+        if !ds.iter().any(Option::is_some) {
+            continue;
+        }
+        for (d, b) in ds.iter().zip(bs.iter()) {
+            decisions.push(crate::auto::auto_decision_to_c(d.as_ref()));
+            decision_tags.push(*tag);
+            bases.push(crate::auto::auto_row_basis_to_c(&b[0]));
+            basis_tags.push(*tag);
+        }
+    }
+    let (decisions, num_decisions) = crate::auto::boxed(decisions);
+    let (bases, num_bases) = crate::auto::boxed(bases);
+    Ok(AutoStatementC {
+        decisions,
+        num_decisions,
+        decision_tags: tags_to_c(decision_tags),
+        bases,
+        num_bases,
+        basis_tags: tags_to_c(basis_tags),
+    })
+}
+
+/// Free what [`auto_statement_to_c`] allocated.
+unsafe fn free_auto_statement(
+    decisions: *mut crate::auto::EmpyreanAutoDecision,
+    num_decisions: usize,
+    decision_tags: *mut u8,
+    bases: *mut crate::auto::EmpyreanAutoRowBasis,
+    num_bases: usize,
+    basis_tags: *mut u8,
+) {
+    unsafe {
+        crate::auto::free_auto_decisions(decisions, num_decisions);
+        crate::auto::free_boxed(decision_tags, num_decisions);
+        crate::auto::free_auto_row_bases(bases, num_bases);
+        crate::auto::free_boxed(basis_tags, num_bases);
+    }
+}
+
+/// The input index of the first orbit a refusal names, for
+/// [`crate::empyrean_error_location`]: the one place every variant that
+/// names orbits is routed, so a variant that names several (or a new one)
+/// is added here and nowhere else. `positional` maps the engine's positional
+/// id (`orbit_{i}`) to its index.
+fn first_refused_orbit(
+    e: &empyrean_core::Error,
+    positional: impl Fn(&str) -> Option<usize>,
+) -> Option<usize> {
+    use empyrean_core::Error as E;
+    match e {
+        E::OrbitsNotDelivered { orbits, .. } => orbits.first().map(|o| o.index),
+        E::OrbitsWithoutCovariance { orbits, .. } => orbits.first().map(|o| o.index),
+        E::EphemerisOverlap { orbit_id, .. } => positional(orbit_id),
+        // Every encounter without its record and every orbit no draw
+        // assessed is named in the message; the first places the error.
+        E::EncountersWithoutRecord { encounters, .. } => encounters.first().map(|e| e.index),
+        E::OrbitsNotAssessed { orbits, .. } => orbits.first().map(|o| o.index),
+        _ => None,
+    }
+}
+
 /// Record a refusal of either entry point and return its C code.
 ///
 /// The batch reached the engine under positional `"orbit_{i}"` ids, so the
@@ -411,18 +586,10 @@ fn refuse(e: &empyrean_core::Error, orbit_slice: &[EmpyreanOrbit], caller_ids: &
             .and_then(|t| t.parse::<usize>().ok())
             .filter(|i| format!("orbit_{i}") == engine_id && *i < caller_ids.len())
     };
-    match e {
-        empyrean_core::Error::OrbitsNotDelivered { orbits, .. } => {
-            if let Some(first) = orbits.first().filter(|o| o.index < caller_ids.len()) {
-                crate::set_error_location(at(first.index));
-            }
-        }
-        empyrean_core::Error::EphemerisOverlap { orbit_id, .. } => {
-            if let Some(i) = positional(orbit_id) {
-                crate::set_error_location(at(i));
-            }
-        }
-        _ => {}
+    if let Some(index) = first_refused_orbit(e, positional)
+        && index < caller_ids.len()
+    {
+        crate::set_error_location(at(index));
     }
     e.error_code()
 }
@@ -459,7 +626,51 @@ fn refuse(e: &empyrean_core::Error, orbit_slice: &[EmpyreanOrbit], caller_ids: &
 /// substitution cannot transport, a malformed declared joint), `-4` for a
 /// flight that could not be carried through. An orbit that propagated and
 /// met no encounter is not a failure: the call returns `0` with no record
-/// for it.
+/// for it, and that absence means no qualifying close approach.
+///
+/// # An orbit with no covariance refuses the call
+/// An impact probability is the share of an orbit's uncertainty that meets
+/// the body, so an orbit whose `has_covariance` is `0` has none, and its
+/// absence of records would read as "no impact risk". A batch holding any
+/// such orbit is refused before anything flies, under every method: code `-1`,
+/// no record, a message naming every such orbit by the caller's `orbit_id`,
+/// and `empyrean_error_location` placing the first of them.
+/// `empyrean_compute_b_planes` answers for such an orbit with its nominal
+/// close approach.
+///
+/// # An encounter without its record refuses the call
+/// A close approach or an impact of any orbit that the run formed no record
+/// for would read as "no close approach", so the call returns no record, the
+/// message names every such encounter by the caller's `orbit_id`, body, epoch
+/// and event, and `empyrean_error_location` places the first. Under Monte
+/// Carlo an orbit whose declared covariance the engine refuses as the source
+/// of its draws (a coordinate declared exactly known, say) has no member and
+/// no record: the call refuses it first, naming every such orbit with the
+/// engine's reason, even when the orbit meets no body. The code is the cause's
+/// category: `-1` for a covariance the engine refused as an input or an impact
+/// stated under a capture (`empyrean_propagate` delivers that one), `-4` when
+/// the flight or the ensemble failed.
+///
+/// # Whole-call failures
+/// A failure of the call itself takes its own category: `-1` for a refused
+/// input (an empty or malformed request), `-2` for data the context does not
+/// carry (a kernel), `-4` for a flight that did not converge.
+///
+/// # Tolerance
+/// The call takes no integrator settings: it flies the engine's own tolerance,
+/// `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.
+///
+/// # What `Auto` decided
+/// For every method of the call that was `Auto`, the result carries the
+/// decision of each input orbit (`auto_decisions`) and the basis of each
+/// orbit's row (`auto_row_bases`), the same records `empyrean_propagate`
+/// delivers, with the method tag of each (`auto_decision_method_tags`,
+/// `auto_row_basis_method_tags`). Both arrays run method by method in the
+/// order of `methods`, skipping methods that were not `Auto`, and within a
+/// method in input order, one entry per input orbit: entry `k` belongs to
+/// input orbit `k % num_orbits`. Where `Auto` states the destruction
+/// probability, it is in these records and not among the warnings. All four
+/// are null with length 0 when no method was `Auto`.
 ///
 /// # Safety
 /// All non-null pointer arguments must point to valid arrays of the
@@ -620,6 +831,25 @@ pub unsafe extern "C" fn empyrean_compute_impact_probabilities(
             .map(|(entry, m)| (m.tag, entry.warnings.as_slice()))
             .collect();
         let (warnings, num_warnings, warning_method_tags) = warnings_to_c(&per_method, &caller_ids);
+        let per_auto: Vec<AutoOfMethod<'_>> = by_method
+            .iter()
+            .zip(methods_slice.iter())
+            .map(|(entry, m)| {
+                (
+                    m.tag,
+                    entry.auto_decisions.as_slice(),
+                    entry.auto_row_bases.as_slice(),
+                )
+            })
+            .collect();
+        let auto = match auto_statement_to_c(&per_auto) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe { free_warnings(warnings, num_warnings, warning_method_tags) };
+                set_last_error(&e);
+                return -4;
+            }
+        };
 
         unsafe {
             (*result_out).records = records_ptr;
@@ -627,6 +857,12 @@ pub unsafe extern "C" fn empyrean_compute_impact_probabilities(
             (*result_out).warnings = warnings;
             (*result_out).num_warnings = num_warnings;
             (*result_out).warning_method_tags = warning_method_tags;
+            (*result_out).auto_decisions = auto.decisions;
+            (*result_out).num_auto_decisions = auto.num_decisions;
+            (*result_out).auto_decision_method_tags = auto.decision_tags;
+            (*result_out).auto_row_bases = auto.bases;
+            (*result_out).num_auto_row_bases = auto.num_bases;
+            (*result_out).auto_row_basis_method_tags = auto.basis_tags;
         }
         0
     }));
@@ -671,6 +907,22 @@ pub unsafe extern "C" fn empyrean_compute_impact_probabilities_result_free(
         res.warnings = std::ptr::null_mut();
         res.num_warnings = 0;
         res.warning_method_tags = std::ptr::null_mut();
+        unsafe {
+            free_auto_statement(
+                res.auto_decisions,
+                res.num_auto_decisions,
+                res.auto_decision_method_tags,
+                res.auto_row_bases,
+                res.num_auto_row_bases,
+                res.auto_row_basis_method_tags,
+            )
+        };
+        res.auto_decisions = std::ptr::null_mut();
+        res.num_auto_decisions = 0;
+        res.auto_decision_method_tags = std::ptr::null_mut();
+        res.auto_row_bases = std::ptr::null_mut();
+        res.num_auto_row_bases = 0;
+        res.auto_row_basis_method_tags = std::ptr::null_mut();
     }));
 }
 
@@ -695,7 +947,28 @@ pub unsafe extern "C" fn empyrean_compute_impact_probabilities_result_free(
 /// by the caller's `orbit_id` with the engine's reason, and the code is
 /// `-1` for a refused input or `-4` for a flight that could not be carried
 /// through. An orbit that propagated and met no close approach is not a
-/// failure: it has no record.
+/// failure: it has no record, and that absence means no close approach.
+/// An orbit with no covariance is not refused here: its record is the
+/// nominal close approach, with the covariance fields NaN. A close approach
+/// whose record withholds its B-plane refuses the call (the code is the
+/// engine's refusal's category) rather than returning a row without a plane.
+/// A periapsis or an impact the run formed no record for refuses it too, naming
+/// every such encounter by the caller's `orbit_id`, body, epoch and event, with
+/// `empyrean_error_location` placing the first; the code is `-1` where the
+/// engine refused the orbit's declared covariance as an input, `-4` where the
+/// flight or the ensemble failed.
+/// A failure of the call itself takes its own category: `-1` for a refused
+/// input, `-2` for data the context does not carry, `-4` for a flight that did
+/// not converge.
+///
+/// # Tolerance
+/// The call takes no integrator settings: it flies the engine's own tolerance,
+/// `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.
+///
+/// # What `Auto` decided
+/// As for [`empyrean_compute_impact_probabilities`]: `auto_decisions` and
+/// `auto_row_bases`, with `auto_decision_method_tags` and
+/// `auto_row_basis_method_tags`, in the same order.
 ///
 /// # Safety
 /// Same contract as
@@ -834,6 +1107,25 @@ pub unsafe extern "C" fn empyrean_compute_b_planes(
             .map(|(entry, m)| (m.tag, entry.warnings.as_slice()))
             .collect();
         let (warnings, num_warnings, warning_method_tags) = warnings_to_c(&per_method, &caller_ids);
+        let per_auto: Vec<AutoOfMethod<'_>> = by_method
+            .iter()
+            .zip(methods_slice.iter())
+            .map(|(entry, m)| {
+                (
+                    m.tag,
+                    entry.auto_decisions.as_slice(),
+                    entry.auto_row_bases.as_slice(),
+                )
+            })
+            .collect();
+        let auto = match auto_statement_to_c(&per_auto) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe { free_warnings(warnings, num_warnings, warning_method_tags) };
+                set_last_error(&e);
+                return -4;
+            }
+        };
 
         unsafe {
             (*result_out).records = records_ptr;
@@ -841,6 +1133,12 @@ pub unsafe extern "C" fn empyrean_compute_b_planes(
             (*result_out).warnings = warnings;
             (*result_out).num_warnings = num_warnings;
             (*result_out).warning_method_tags = warning_method_tags;
+            (*result_out).auto_decisions = auto.decisions;
+            (*result_out).num_auto_decisions = auto.num_decisions;
+            (*result_out).auto_decision_method_tags = auto.decision_tags;
+            (*result_out).auto_row_bases = auto.bases;
+            (*result_out).num_auto_row_bases = auto.num_bases;
+            (*result_out).auto_row_basis_method_tags = auto.basis_tags;
         }
         0
     }));
@@ -880,6 +1178,22 @@ pub unsafe extern "C" fn empyrean_compute_b_planes_result_free(result: *mut Empy
         res.warnings = std::ptr::null_mut();
         res.num_warnings = 0;
         res.warning_method_tags = std::ptr::null_mut();
+        unsafe {
+            free_auto_statement(
+                res.auto_decisions,
+                res.num_auto_decisions,
+                res.auto_decision_method_tags,
+                res.auto_row_bases,
+                res.num_auto_row_bases,
+                res.auto_row_basis_method_tags,
+            )
+        };
+        res.auto_decisions = std::ptr::null_mut();
+        res.num_auto_decisions = 0;
+        res.auto_decision_method_tags = std::ptr::null_mut();
+        res.auto_row_bases = std::ptr::null_mut();
+        res.num_auto_row_bases = 0;
+        res.auto_row_basis_method_tags = std::ptr::null_mut();
     }));
 }
 
@@ -1071,6 +1385,582 @@ mod failed_orbit_tests {
         for (code, message, _, n) in both(&ctx, &[orbit(&good, 0.05)]) {
             assert_eq!(code, 0, "{message}");
             assert_eq!(n, 0);
+        }
+    }
+
+    // ── An orbit with no covariance, and what `Auto` decided ──────────────
+
+    const KM_PER_AU: f64 = 149_597_870.7;
+    const S_PER_DAY: f64 = 86_400.0;
+    /// The grazer's closest approach (MJD TDB).
+    const T_CA: f64 = 60010.0;
+    const OBLIQUITY_RAD: f64 = 84381.448 / 3600.0 * std::f64::consts::PI / 180.0;
+
+    fn ecl(v: [f64; 3]) -> [f64; 3] {
+        let (s, c) = OBLIQUITY_RAD.sin_cos();
+        [v[0], c * v[1] + s * v[2], -s * v[1] + c * v[2]]
+    }
+
+    /// The Earth flyby at 30 km/s with a 6803.5 km impact parameter, one day
+    /// before closest approach, geocentric ecliptic; with a 100 km isotropic
+    /// position sigma and 5 m/s along the velocity when `covered`.
+    fn grazer(id: &CString, covered: bool) -> EmpyreanOrbit {
+        let v = 30.0 * S_PER_DAY / KM_PER_AU;
+        let r = ecl([-v, 6803.5 / KM_PER_AU, 0.0]);
+        let w = ecl([v, 0.0, 0.0]);
+        let mut o: EmpyreanOrbit = unsafe { std::mem::zeroed() };
+        let mut covariance = [[0.0; 6]; 6];
+        if covered {
+            let s_pos = 100.0 / KM_PER_AU;
+            let s_vel = 5.0e-3 * S_PER_DAY / KM_PER_AU;
+            let u = [w[0] / v, w[1] / v, w[2] / v];
+            for i in 0..3 {
+                covariance[i][i] = s_pos * s_pos;
+                covariance[i + 3][i + 3] = 1e-20;
+                for j in 0..3 {
+                    covariance[i + 3][j + 3] += s_vel * s_vel * u[i] * u[j];
+                }
+            }
+        }
+        o.state = crate::CoordinateState {
+            epoch_mjd_tdb: T_CA - 1.0,
+            elements: [r[0], r[1], r[2], w[0], w[1], w[2]],
+            covariance,
+            has_covariance: u8::from(covered),
+            representation: 0,
+            frame: 1,
+            origin: 399,
+        };
+        o.orbit_id = id.as_ptr();
+        o.non_grav_dt = f64::NAN;
+        o.phot_system = -1;
+        o.h_mag = f64::NAN;
+        o
+    }
+
+    fn method(tag: u8) -> EmpyreanUncertaintyMethod {
+        let mut m: EmpyreanUncertaintyMethod = unsafe { std::mem::zeroed() };
+        m.tag = tag;
+        m
+    }
+
+    /// The location a refusal left: its orbit index and id.
+    fn located() -> Option<(usize, String)> {
+        let mut at: crate::EmpyreanErrorLocation = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { crate::empyrean_error_location(&mut at) }, 0);
+        let out = (at.has_orbit_index != 0).then(|| {
+            let id = if at.orbit_id.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(at.orbit_id) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            (at.orbit_index, id)
+        });
+        unsafe { crate::empyrean_error_location_free(&mut at) };
+        out
+    }
+
+    const EARTH: [i32; 1] = [399];
+
+    fn impact_call(
+        ctx: &empyrean_core::Context,
+        orbits: &[EmpyreanOrbit],
+        methods: &[EmpyreanUncertaintyMethod],
+        r: &mut EmpyreanImpactProbabilitiesResult,
+    ) -> i32 {
+        unsafe {
+            empyrean_compute_impact_probabilities(
+                ctx,
+                orbits.as_ptr(),
+                orbits.len(),
+                T_CA + 1.0,
+                methods.as_ptr(),
+                methods.len(),
+                EARTH.as_ptr(),
+                1,
+                r,
+            )
+        }
+    }
+
+    fn b_plane_call(
+        ctx: &empyrean_core::Context,
+        orbits: &[EmpyreanOrbit],
+        methods: &[EmpyreanUncertaintyMethod],
+        r: &mut EmpyreanBPlanesResult,
+    ) -> i32 {
+        unsafe {
+            empyrean_compute_b_planes(
+                ctx,
+                orbits.as_ptr(),
+                orbits.len(),
+                T_CA + 1.0,
+                methods.as_ptr(),
+                methods.len(),
+                EARTH.as_ptr(),
+                1,
+                r,
+            )
+        }
+    }
+
+    #[test]
+    fn a_bare_orbit_refuses_the_impact_call_by_name_and_the_b_plane_call_answers() {
+        let ctx = context();
+        let (covered, bare) = (
+            CString::new("covered").unwrap(),
+            CString::new("bare").unwrap(),
+        );
+        let orbits = [grazer(&covered, true), grazer(&bare, false)];
+        let methods = [method(EMPYREAN_UNCERTAINTY_FIRST)];
+        let mut r: EmpyreanImpactProbabilitiesResult = unsafe { std::mem::zeroed() };
+        let code = impact_call(&ctx, &orbits, &methods, &mut r);
+        let message = last_err();
+        assert_eq!(code, -1, "{message}");
+        assert!(message.contains("\"bare\""), "{message}");
+        assert!(!message.contains("covered"), "{message}");
+        assert!(!message.contains("orbit_1"), "no positional id: {message}");
+        assert_eq!(located(), Some((1, "bare".to_string())));
+        assert!(r.records.is_null() && r.num_records == 0, "no record");
+
+        let mut b: EmpyreanBPlanesResult = unsafe { std::mem::zeroed() };
+        let code = b_plane_call(&ctx, &orbits, &methods, &mut b);
+        assert_eq!(code, 0, "{}", last_err());
+        let ids: Vec<String> = (0..b.num_records)
+            .map(|i| {
+                unsafe { CStr::from_ptr((*b.records.add(i)).orbit_id) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(ids.iter().filter(|i| *i == "bare").count(), 1, "{ids:?}");
+        let rec = (0..b.num_records)
+            .map(|i| unsafe { &*b.records.add(i) })
+            .find(|r| unsafe { CStr::from_ptr(r.orbit_id) }.to_bytes() == b"bare")
+            .unwrap();
+        assert_eq!(
+            rec.uncertainty_status,
+            EMPYREAN_BPLANE_UNCERTAINTY_NO_COVARIANCE_DECLARED
+        );
+        unsafe { empyrean_compute_b_planes_result_free(&mut b) };
+    }
+
+    /// Every field of a decision, its windows included, bit for bit.
+    fn decision_text(d: &crate::auto::EmpyreanAutoDecision) -> String {
+        let windows = if d.windows.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(d.windows, d.num_windows) }
+        };
+        let ws: Vec<String> = windows
+            .iter()
+            .map(|w| {
+                format!(
+                    "{} {} {:x} {:x} {:x} {:x} {} {}",
+                    w.body,
+                    w.kappa_source,
+                    w.start_mjd_tdb.to_bits(),
+                    w.end_mjd_tdb.to_bits(),
+                    w.max_ip_linear.to_bits(),
+                    w.kappa_d.to_bits(),
+                    w.resolved,
+                    w.delivered
+                )
+            })
+            .collect();
+        format!(
+            "{} {} {} {} {} {} {} {} {:x} {:x} {} {} {} {} {} {} {} {:x} {:x} {:?}",
+            d.present,
+            d.has_gate,
+            d.gate_opened,
+            d.has_monte_carlo,
+            d.mc_converged,
+            d.pass2,
+            d.whole_arc_reason,
+            d.mc_legs,
+            d.gate_threshold.to_bits(),
+            d.gate_max_ip_linear.to_bits(),
+            d.gate_n_withheld_ip,
+            d.n_rows_condemned,
+            d.mc_seed,
+            d.mc_n,
+            d.mc_n_runs,
+            d.mc_member_flights,
+            d.num_windows,
+            d.mc_achieved.to_bits(),
+            d.mc_tolerance.to_bits(),
+            ws
+        )
+    }
+
+    /// Every field of a row basis, bit for bit.
+    fn basis_text(b: &crate::auto::EmpyreanAutoRowBasis) -> String {
+        format!(
+            "{} {} {} {} {} {:?} {:x} {} {:x} {:x}",
+            b.present,
+            b.base,
+            b.climb,
+            b.window,
+            b.climb_component,
+            (
+                b.climb_index.verdict,
+                b.climb_index.kind,
+                b.climb_index.first.to_bits(),
+                b.climb_index.second.to_bits()
+            ),
+            b.climb_encounter_epoch_mjd_tdb.to_bits(),
+            b.climb_body,
+            b.climb_destruction_probability.to_bits(),
+            b.climb_destruction_probability_upper.to_bits()
+        )
+    }
+
+    /// What `empyrean_propagate` delivers for the grazer under `tag`, with the
+    /// events and body filter the impact and B-plane calls fly: its decision
+    /// and its row's basis, as text.
+    fn propagated(ctx: &empyrean_core::Context, tag: u8) -> (Vec<String>, Vec<String>) {
+        let id = CString::new("grazer").unwrap();
+        let orbit = grazer(&id, true);
+        let mut cfg: crate::propagate::EmpyreanPropagationConfig = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { crate::defaults::empyrean_propagation_config_default(&mut cfg) },
+            0
+        );
+        cfg.uncertainty_method.tag = tag;
+        // The impact and B-plane calls fly the engine's own tolerance (1e-9);
+        // `propagate`'s default is 1e-7, so the runs are matched here.
+        cfg.advanced.epsilon = 1e-9;
+        cfg.events.num_body_filter = 1;
+        cfg.events.body_filter_naif = EARTH.as_ptr();
+        let times = [T_CA + 1.0];
+        let mut r: crate::propagate::EmpyreanPropagationResult = unsafe { std::mem::zeroed() };
+        let code = unsafe {
+            crate::propagate::empyrean_propagate(ctx, &orbit, 1, times.as_ptr(), 1, &cfg, &mut r)
+        };
+        assert_eq!(code, 0, "{}", last_err());
+        let decisions = if r.auto_decisions.is_null() {
+            vec![]
+        } else {
+            unsafe { std::slice::from_raw_parts(r.auto_decisions, r.num_auto_decisions) }
+                .iter()
+                .map(decision_text)
+                .collect()
+        };
+        let bases = if r.auto_row_bases.is_null() {
+            vec![]
+        } else {
+            unsafe { std::slice::from_raw_parts(r.auto_row_bases, r.num_auto_row_bases) }
+                .iter()
+                .map(basis_text)
+                .collect()
+        };
+        unsafe { crate::propagate::empyrean_propagation_result_free(&mut r) };
+        (decisions, bases)
+    }
+
+    /// The decisions and bases an impact result carries, as text, with their
+    /// method tags.
+    fn impact_auto(
+        r: &EmpyreanImpactProbabilitiesResult,
+    ) -> (Vec<String>, Vec<u8>, Vec<String>, Vec<u8>) {
+        read_auto(
+            r.auto_decisions,
+            r.num_auto_decisions,
+            r.auto_decision_method_tags,
+            r.auto_row_bases,
+            r.num_auto_row_bases,
+            r.auto_row_basis_method_tags,
+        )
+    }
+
+    fn read_auto(
+        d: *mut crate::auto::EmpyreanAutoDecision,
+        nd: usize,
+        dt: *mut u8,
+        b: *mut crate::auto::EmpyreanAutoRowBasis,
+        nb: usize,
+        bt: *mut u8,
+    ) -> (Vec<String>, Vec<u8>, Vec<String>, Vec<u8>) {
+        if d.is_null() {
+            assert!(nd == 0 && nb == 0 && dt.is_null() && b.is_null() && bt.is_null());
+            return (vec![], vec![], vec![], vec![]);
+        }
+        unsafe {
+            (
+                std::slice::from_raw_parts(d, nd)
+                    .iter()
+                    .map(decision_text)
+                    .collect(),
+                std::slice::from_raw_parts(dt, nd).to_vec(),
+                std::slice::from_raw_parts(b, nb)
+                    .iter()
+                    .map(basis_text)
+                    .collect(),
+                std::slice::from_raw_parts(bt, nb).to_vec(),
+            )
+        }
+    }
+
+    #[test]
+    fn auto_delivers_on_both_calls_what_propagate_delivers_and_an_explicit_method_none() {
+        let ctx = context();
+        let id = CString::new("grazer").unwrap();
+        let orbits = [grazer(&id, true)];
+        for tag in [
+            crate::propagate::EMPYREAN_UNCERTAINTY_FIRST,
+            crate::propagate::EMPYREAN_UNCERTAINTY_AUTO,
+        ] {
+            let methods = [method(tag)];
+            let (want_decisions, want_bases) = propagated(&ctx, tag);
+
+            let mut ip: EmpyreanImpactProbabilitiesResult = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                impact_call(&ctx, &orbits, &methods, &mut ip),
+                0,
+                "{}",
+                last_err()
+            );
+            let mut bp: EmpyreanBPlanesResult = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                b_plane_call(&ctx, &orbits, &methods, &mut bp),
+                0,
+                "{}",
+                last_err()
+            );
+            let got = [
+                impact_auto(&ip),
+                read_auto(
+                    bp.auto_decisions,
+                    bp.num_auto_decisions,
+                    bp.auto_decision_method_tags,
+                    bp.auto_row_bases,
+                    bp.num_auto_row_bases,
+                    bp.auto_row_basis_method_tags,
+                ),
+            ];
+            for (decisions, d_tags, bases, b_tags) in got {
+                if tag == crate::propagate::EMPYREAN_UNCERTAINTY_FIRST {
+                    assert!(want_decisions.is_empty() && want_bases.is_empty());
+                    assert!(
+                        decisions.is_empty() && bases.is_empty(),
+                        "none under an explicit method"
+                    );
+                    assert!(d_tags.is_empty() && b_tags.is_empty());
+                } else {
+                    assert_eq!(want_decisions.len(), 1);
+                    assert_eq!(decisions, want_decisions);
+                    assert_eq!(bases, want_bases);
+                    assert_eq!(d_tags, vec![tag]);
+                    assert_eq!(b_tags, vec![tag]);
+                }
+            }
+            if tag == crate::propagate::EMPYREAN_UNCERTAINTY_AUTO {
+                let basis = unsafe { &*ip.auto_row_bases };
+                assert_eq!(
+                    basis.climb,
+                    crate::auto::EMPYREAN_AUTO_CLIMB_ROWS_PAST_POSSIBLE_DESTRUCTION
+                );
+                assert!(
+                    (0.28..0.34).contains(&basis.climb_destruction_probability),
+                    "destruction probability {}",
+                    basis.climb_destruction_probability
+                );
+            }
+            unsafe { empyrean_compute_impact_probabilities_result_free(&mut ip) };
+            unsafe { empyrean_compute_b_planes_result_free(&mut bp) };
+            assert!(ip.auto_decisions.is_null() && ip.num_auto_decisions == 0);
+            assert!(bp.auto_row_bases.is_null() && bp.num_auto_row_bases == 0);
+        }
+    }
+
+    /// Method by method in call order, orbit by orbit in input order within a
+    /// method, every method that was not `Auto` skipped: entry `k` is input
+    /// orbit `k % num_orbits` under tag `k`.
+    #[test]
+    fn a_mixed_call_orders_the_auto_blocks_by_method_then_input_orbit() {
+        let ctx = context();
+        let (a, b) = (CString::new("a").unwrap(), CString::new("b").unwrap());
+        let orbits = [grazer(&a, true), grazer(&b, true)];
+        let methods = [
+            method(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST),
+            method(crate::propagate::EMPYREAN_UNCERTAINTY_AUTO),
+            method(crate::propagate::EMPYREAN_UNCERTAINTY_SECOND),
+        ];
+        let mut ip: EmpyreanImpactProbabilitiesResult = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            impact_call(&ctx, &orbits, &methods, &mut ip),
+            0,
+            "{}",
+            last_err()
+        );
+        let (decisions, d_tags, bases, b_tags) = impact_auto(&ip);
+        assert_eq!(ip.num_auto_decisions, 2, "one Auto method times two orbits");
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(bases.len(), 2);
+        assert_eq!(d_tags, vec![crate::propagate::EMPYREAN_UNCERTAINTY_AUTO; 2]);
+        assert_eq!(b_tags, d_tags);
+        // Entry 1 is orbit 1: what that orbit alone gets.
+        let alone = [grazer(&b, true)];
+        let mut one: EmpyreanImpactProbabilitiesResult = unsafe { std::mem::zeroed() };
+        let auto_only = [method(crate::propagate::EMPYREAN_UNCERTAINTY_AUTO)];
+        assert_eq!(
+            impact_call(&ctx, &alone, &auto_only, &mut one),
+            0,
+            "{}",
+            last_err()
+        );
+        let (d1, _, b1, _) = impact_auto(&one);
+        assert_eq!(decisions[1], d1[0]);
+        assert_eq!(bases[1], b1[0]);
+        unsafe { empyrean_compute_impact_probabilities_result_free(&mut ip) };
+        unsafe { empyrean_compute_impact_probabilities_result_free(&mut one) };
+    }
+
+    // ── An encounter without its record, and a whole-call refusal ──────────
+
+    /// The grazer's flyby with a 3000 km impact parameter, so it strikes the
+    /// Earth, with a covariance that declares the z position exactly known
+    /// when `flat` (a state coordinate Monte Carlo cannot draw from).
+    fn impactor(id: &CString, flat: bool) -> EmpyreanOrbit {
+        let mut o = grazer(id, false);
+        let v = 30.0 * S_PER_DAY / KM_PER_AU;
+        let r = ecl([-v, 3000.0 / KM_PER_AU, 0.0]);
+        o.state.elements[..3].copy_from_slice(&r);
+        let sigma = 1.0 / KM_PER_AU;
+        for i in 0..3 {
+            o.state.covariance[i][i] = if flat && i == 2 { 0.0 } else { sigma * sigma };
+            o.state.covariance[i + 3][i + 3] = 1e-20;
+        }
+        o.state.has_covariance = 1;
+        o
+    }
+
+    fn monte_carlo() -> EmpyreanUncertaintyMethod {
+        let mut m = method(crate::propagate::EMPYREAN_UNCERTAINTY_MONTE_CARLO);
+        m.mc_n_samples = 64;
+        m.mc_seed_some = 1;
+        m.mc_seed = 7;
+        m
+    }
+
+    #[test]
+    fn a_repeated_orbit_id_is_a_refused_input_through_propagate() {
+        let ctx = context();
+        let id = CString::new("twice").unwrap();
+        let orbits = [impactor(&id, false), impactor(&id, false)];
+        let mut cfg: crate::propagate::EmpyreanPropagationConfig = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { crate::defaults::empyrean_propagation_config_default(&mut cfg) },
+            0
+        );
+        let times = [T_CA + 1.0];
+        let mut r: crate::propagate::EmpyreanPropagationResult = unsafe { std::mem::zeroed() };
+        let code = unsafe {
+            crate::propagate::empyrean_propagate(
+                &ctx,
+                orbits.as_ptr(),
+                2,
+                times.as_ptr(),
+                1,
+                &cfg,
+                &mut r,
+            )
+        };
+        assert_eq!(code, -1, "{}", last_err());
+        assert!(last_err().contains("twice"), "{}", last_err());
+    }
+
+    #[test]
+    fn a_zero_variance_impactor_is_refused_by_both_calls_under_monte_carlo_and_answers_first_order()
+    {
+        let ctx = context();
+        let id = CString::new("flat impactor").unwrap();
+        let orbits = [impactor(&id, true)];
+
+        let mut ip: EmpyreanImpactProbabilitiesResult = unsafe { std::mem::zeroed() };
+        let code = impact_call(&ctx, &orbits, &[monte_carlo()], &mut ip);
+        let message = last_err();
+        assert_eq!(code, -1, "the caller's input: {message}");
+        assert!(message.contains("\"flat impactor\""), "{message}");
+        assert!(!message.contains("orbit_0"), "no positional id: {message}");
+        assert_eq!(located(), Some((0, "flat impactor".to_string())));
+        assert!(ip.records.is_null() && ip.num_records == 0, "no record");
+
+        let mut bp: EmpyreanBPlanesResult = unsafe { std::mem::zeroed() };
+        let code = b_plane_call(&ctx, &orbits, &[monte_carlo()], &mut bp);
+        let message = last_err();
+        assert_eq!(code, -1, "{message}");
+        assert!(message.contains("\"flat impactor\""), "{message}");
+        assert!(!message.contains("orbit_0"), "no positional id: {message}");
+        assert_eq!(located(), Some((0, "flat impactor".to_string())));
+        assert!(bp.records.is_null() && bp.num_records == 0, "no record");
+
+        let first = [method(EMPYREAN_UNCERTAINTY_FIRST)];
+        let mut ip: EmpyreanImpactProbabilitiesResult = unsafe { std::mem::zeroed() };
+        let code = impact_call(&ctx, &orbits, &first, &mut ip);
+        assert_eq!(code, 0, "{}", last_err());
+        assert_eq!(ip.num_records, 1, "first order answers with its record");
+        unsafe { empyrean_compute_impact_probabilities_result_free(&mut ip) };
+        let mut bp: EmpyreanBPlanesResult = unsafe { std::mem::zeroed() };
+        let code = b_plane_call(&ctx, &orbits, &first, &mut bp);
+        assert_eq!(code, 0, "{}", last_err());
+        assert_eq!(bp.num_records, 1);
+        unsafe { empyrean_compute_b_planes_result_free(&mut bp) };
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use empyrean_core::Error as E;
+
+    fn positional(id: &str) -> Option<usize> {
+        id.strip_prefix("orbit_").and_then(|t| t.parse().ok())
+    }
+
+    /// Every refusal that names orbits, as (error, index it places). Add a
+    /// variant here and in `first_refused_orbit`. The structs these name are
+    /// `#[non_exhaustive]`, so a case here names none (and places none); the
+    /// placement of a named orbit is asserted end to end by
+    /// `a_bare_orbit_refuses_the_impact_call_by_name_and_the_b_plane_call_answers`
+    /// and `a_zero_variance_orbit_is_refused_by_both_calls_under_monte_carlo`.
+    fn cases() -> Vec<(E, Option<usize>)> {
+        vec![
+            (
+                E::EncountersWithoutRecord {
+                    entry_point: "compute_b_planes",
+                    method: empyrean_core::propagation::UncertaintyMethod::First,
+                    requested: 2,
+                    encounters: vec![],
+                },
+                None,
+            ),
+            (
+                E::OrbitsNotAssessed {
+                    entry_point: "compute_impact_probabilities",
+                    method: empyrean_core::propagation::UncertaintyMethod::First,
+                    requested: 2,
+                    orbits: vec![],
+                },
+                None,
+            ),
+            (
+                E::OrbitsWithoutCovariance {
+                    entry_point: "compute_impact_probabilities",
+                    requested: 4,
+                    orbits: vec![],
+                },
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_refusal_that_names_an_orbit_places_it() {
+        for (e, want) in cases() {
+            assert_eq!(first_refused_orbit(&e, positional), want, "{e}");
         }
     }
 }

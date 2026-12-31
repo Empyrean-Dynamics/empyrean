@@ -12638,6 +12638,48 @@ struct EmpyreanImpactProbabilitiesResult {
      * none.
      */
     uint8_t *warning_method_tags;
+    /**
+     * What `Auto` decided, one record per input orbit for each method whose
+     * run was `Auto`, as `empyrean_propagate` delivers it in
+     * `auto_decisions` (the same record, with its windows). The records run
+     * method by method in the order of the call's `methods`, skipping every
+     * method that was not `Auto`, and within one method in input order:
+     * record `k` is the decision for input orbit `k % num_orbits`, and
+     * `auto_decision_method_tags[k]` is the method that made it.
+     * `num_auto_decisions` is `num_orbits` times the number of `Auto`
+     * methods. Null and 0 when no method was `Auto`. Owned by the result;
+     * freed with it.
+     */
+    struct EmpyreanAutoDecision *auto_decisions;
+    /**
+     * Length of `auto_decisions`.
+     */
+    uintptr_t num_auto_decisions;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,
+     * parallel to `auto_decisions` (same length). Null when there are none.
+     */
+    uint8_t *auto_decision_method_tags;
+    /**
+     * Why the rows of each `Auto` run carry the rung they do: one
+     * [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input
+     * orbit for each `Auto` method (the call asks one epoch, so an orbit has
+     * one row), in exactly the order of `auto_decisions`: basis `k` is the
+     * row basis of decision `k`, so of input orbit `k % num_orbits` under
+     * `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals
+     * `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by
+     * the result; freed with it.
+     */
+    struct EmpyreanAutoRowBasis *auto_row_bases;
+    /**
+     * Length of `auto_row_bases`.
+     */
+    uintptr_t num_auto_row_bases;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,
+     * parallel to `auto_row_bases` (same length). Null when there are none.
+     */
+    uint8_t *auto_row_basis_method_tags;
 };
 
 /**
@@ -12728,6 +12770,48 @@ struct EmpyreanBPlanesResult {
      * none.
      */
     uint8_t *warning_method_tags;
+    /**
+     * What `Auto` decided, one record per input orbit for each method whose
+     * run was `Auto`, as `empyrean_propagate` delivers it in
+     * `auto_decisions` (the same record, with its windows). The records run
+     * method by method in the order of the call's `methods`, skipping every
+     * method that was not `Auto`, and within one method in input order:
+     * record `k` is the decision for input orbit `k % num_orbits`, and
+     * `auto_decision_method_tags[k]` is the method that made it.
+     * `num_auto_decisions` is `num_orbits` times the number of `Auto`
+     * methods. Null and 0 when no method was `Auto`. Owned by the result;
+     * freed with it.
+     */
+    struct EmpyreanAutoDecision *auto_decisions;
+    /**
+     * Length of `auto_decisions`.
+     */
+    uintptr_t num_auto_decisions;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,
+     * parallel to `auto_decisions` (same length). Null when there are none.
+     */
+    uint8_t *auto_decision_method_tags;
+    /**
+     * Why the rows of each `Auto` run carry the rung they do: one
+     * [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input
+     * orbit for each `Auto` method (the call asks one epoch, so an orbit has
+     * one row), in exactly the order of `auto_decisions`: basis `k` is the
+     * row basis of decision `k`, so of input orbit `k % num_orbits` under
+     * `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals
+     * `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by
+     * the result; freed with it.
+     */
+    struct EmpyreanAutoRowBasis *auto_row_bases;
+    /**
+     * Length of `auto_row_bases`.
+     */
+    uintptr_t num_auto_row_bases;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,
+     * parallel to `auto_row_bases` (same length). Null when there are none.
+     */
+    uint8_t *auto_row_basis_method_tags;
 };
 
 /**
@@ -15427,7 +15511,11 @@ int32_t empyrean_builtsystem_describe(const struct EmpyreanBuiltSystem *handle,
 /**
  * Generate predicted ephemeris for orbits and observers.
  *
- * Returns 0 on success, negative error code on failure.
+ * Returns 0 on success, negative error code on failure. A refusal of the
+ * call itself takes the engine's category: `-1` for a refused input (a
+ * repeated orbit id, an empty time grid, a frame or a handle's key that does
+ * not match), `-2` for data the context does not carry (a kernel), `-4` for
+ * a flight that did not converge.
  * On success, `result_out` is populated with ephemeris entries:
  * `num_orbits * num_observers` rows, orbit-major, and within each orbit
  * in **observer-input order** (sensitivity rows follow the same order).
@@ -15480,7 +15568,51 @@ int32_t empyrean_generate_ephemeris(const EmpyreanContext *ctx,
  * substitution cannot transport, a malformed declared joint), `-4` for a
  * flight that could not be carried through. An orbit that propagated and
  * met no encounter is not a failure: the call returns `0` with no record
- * for it.
+ * for it, and that absence means no qualifying close approach.
+ *
+ * # An orbit with no covariance refuses the call
+ * An impact probability is the share of an orbit's uncertainty that meets
+ * the body, so an orbit whose `has_covariance` is `0` has none, and its
+ * absence of records would read as "no impact risk". A batch holding any
+ * such orbit is refused before anything flies, under every method: code `-1`,
+ * no record, a message naming every such orbit by the caller's `orbit_id`,
+ * and `empyrean_error_location` placing the first of them.
+ * `empyrean_compute_b_planes` answers for such an orbit with its nominal
+ * close approach.
+ *
+ * # An encounter without its record refuses the call
+ * A close approach or an impact of any orbit that the run formed no record
+ * for would read as "no close approach", so the call returns no record, the
+ * message names every such encounter by the caller's `orbit_id`, body, epoch
+ * and event, and `empyrean_error_location` places the first. Under Monte
+ * Carlo an orbit whose declared covariance the engine refuses as the source
+ * of its draws (a coordinate declared exactly known, say) has no member and
+ * no record: the call refuses it first, naming every such orbit with the
+ * engine's reason, even when the orbit meets no body. The code is the cause's
+ * category: `-1` for a covariance the engine refused as an input or an impact
+ * stated under a capture (`empyrean_propagate` delivers that one), `-4` when
+ * the flight or the ensemble failed.
+ *
+ * # Whole-call failures
+ * A failure of the call itself takes its own category: `-1` for a refused
+ * input (an empty or malformed request), `-2` for data the context does not
+ * carry (a kernel), `-4` for a flight that did not converge.
+ *
+ * # Tolerance
+ * The call takes no integrator settings: it flies the engine's own tolerance,
+ * `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.
+ *
+ * # What `Auto` decided
+ * For every method of the call that was `Auto`, the result carries the
+ * decision of each input orbit (`auto_decisions`) and the basis of each
+ * orbit's row (`auto_row_bases`), the same records `empyrean_propagate`
+ * delivers, with the method tag of each (`auto_decision_method_tags`,
+ * `auto_row_basis_method_tags`). Both arrays run method by method in the
+ * order of `methods`, skipping methods that were not `Auto`, and within a
+ * method in input order, one entry per input orbit: entry `k` belongs to
+ * input orbit `k % num_orbits`. Where `Auto` states the destruction
+ * probability, it is in these records and not among the warnings. All four
+ * are null with length 0 when no method was `Auto`.
  *
  * # Safety
  * All non-null pointer arguments must point to valid arrays of the
@@ -15529,7 +15661,28 @@ void empyrean_compute_impact_probabilities_result_free(struct EmpyreanImpactProb
  * by the caller's `orbit_id` with the engine's reason, and the code is
  * `-1` for a refused input or `-4` for a flight that could not be carried
  * through. An orbit that propagated and met no close approach is not a
- * failure: it has no record.
+ * failure: it has no record, and that absence means no close approach.
+ * An orbit with no covariance is not refused here: its record is the
+ * nominal close approach, with the covariance fields NaN. A close approach
+ * whose record withholds its B-plane refuses the call (the code is the
+ * engine's refusal's category) rather than returning a row without a plane.
+ * A periapsis or an impact the run formed no record for refuses it too, naming
+ * every such encounter by the caller's `orbit_id`, body, epoch and event, with
+ * `empyrean_error_location` placing the first; the code is `-1` where the
+ * engine refused the orbit's declared covariance as an input, `-4` where the
+ * flight or the ensemble failed.
+ * A failure of the call itself takes its own category: `-1` for a refused
+ * input, `-2` for data the context does not carry, `-4` for a flight that did
+ * not converge.
+ *
+ * # Tolerance
+ * The call takes no integrator settings: it flies the engine's own tolerance,
+ * `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.
+ *
+ * # What `Auto` decided
+ * As for [`empyrean_compute_impact_probabilities`]: `auto_decisions` and
+ * `auto_row_bases`, with `auto_decision_method_tags` and
+ * `auto_row_basis_method_tags`, in the same order.
  *
  * # Safety
  * Same contract as
@@ -16206,7 +16359,12 @@ int32_t empyrean_compute_visibility(const EmpyreanContext *ctx,
 /**
  * Propagate orbits to the requested target times.
  *
- * Returns 0 on success, negative error code on failure.
+ * Returns 0 on success, negative error code on failure. A refusal of the
+ * call itself takes the engine's category: `-1` for a refused input (a
+ * repeated orbit id, an empty time grid, a frame or a handle's key that does
+ * not match), `-2` for data the context does not carry (a kernel), `-4` for
+ * a flight that did not converge. (A failed orbit does not fail the call: see
+ * `EmpyreanPropagationResult::outcomes`.)
  * On success, `result_out` is populated with the propagated states.
  * The caller must free the result with `empyrean_propagation_result_free()`.
  *

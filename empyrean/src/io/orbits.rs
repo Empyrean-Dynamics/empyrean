@@ -459,12 +459,17 @@ mod push_code_tests {
         .with_covariance(joint)
     }
 
+    /// A path no other test, thread or process shares: the process id and a
+    /// counter that only grows. (A clock alone is not unique: the system clock
+    /// ticks in whole microseconds here, so two tests that start together can
+    /// draw the same value, and two writers on one file truncate each other.)
     fn tmp_path(ext: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("empyrean_push_{nanos}_{ext}.{ext}"))
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "empyrean_push_{}_{n}_{ext}.{ext}",
+            std::process::id()
+        ))
     }
 
     /// 0.11.0: the JSON orbit format carries the FULL packed joint, the same

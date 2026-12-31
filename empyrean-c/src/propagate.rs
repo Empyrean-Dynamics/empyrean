@@ -2581,7 +2581,12 @@ pub(crate) fn thrust_frame_to_c(frame: Frame) -> Option<i32> {
 
 /// Propagate orbits to the requested target times.
 ///
-/// Returns 0 on success, negative error code on failure.
+/// Returns 0 on success, negative error code on failure. A refusal of the
+/// call itself takes the engine's category: `-1` for a refused input (a
+/// repeated orbit id, an empty time grid, a frame or a handle's key that does
+/// not match), `-2` for data the context does not carry (a kernel), `-4` for
+/// a flight that did not converge. (A failed orbit does not fail the call: see
+/// `EmpyreanPropagationResult::outcomes`.)
 /// On success, `result_out` is populated with the propagated states.
 /// The caller must free the result with `empyrean_propagation_result_free()`.
 ///
@@ -2665,8 +2670,11 @@ pub unsafe extern "C" fn empyrean_propagate(
                     orbit_ids: &input_orbit_ids,
                     epochs_mjd_tdb: &epochs,
                 };
-                crate::set_last_error_from(&e, Some(&batch));
-                return -2;
+                // The code is the engine's category of the failure: `-1` for
+                // a refused input (a repeated orbit id, an empty time grid),
+                // `-2` for data the context does not carry, `-4` for a flight
+                // that did not converge.
+                return crate::set_last_error_from(&e, Some(&batch));
             }
         };
 

@@ -1,17 +1,93 @@
 //! Observers built from UTC and UT stamps through the Rust wrapper.
 //!
 //! The rows of one request (two codes, a UTC stamp, a UT stamp and a TDB
-//! epoch) are digested field by field, stamp included, and compared with the
-//! digest the C ABI test `a_stamped_epoch_is_the_observer_core_builds_from_the_stamp`
-//! proves equal to core's observers, computed live there. The Python test pins
-//! the same digest.
+//! epoch) are compared with the recorded ones, taken where the C ABI test
+//! `a_stamped_epoch_is_the_observer_core_builds_from_the_stamp` proves them
+//! equal to core's observers, computed live there. The Python test holds the
+//! same numbers.
 
 use std::path::PathBuf;
 
 use empyrean::{Context, Frame, ObservationStamp, ObserverEpoch, Origin};
 
-/// The digest proven equal to core's by the C ABI test.
-const PINNED: u64 = 0x5f36ab5117674671;
+/// An observer row: its TDB epoch, its position in au and velocity in au/day,
+/// and its observing night (-1 for none).
+type Row = (f64, [f64; 3], [f64; 3], i32);
+
+/// The rows, where the C ABI test proves them equal to core's.
+const ROWS: [Row; 6] = [
+    (
+        60000.500800755704,
+        [-0.9152945633437611, 0.3646560724294418, 0.15831172118448186],
+        [
+            -0.007190189286948115,
+            -0.014526013479596641,
+            -0.006297510036051347,
+        ],
+        -1,
+    ),
+    (
+        35000.25035868326,
+        [
+            1.0020820285676262,
+            -0.12313047052717459,
+            -0.053586163375907055,
+        ],
+        [
+            0.001975824618138014,
+            0.015586901257447376,
+            0.00675966503436229,
+        ],
+        -1,
+    ),
+    (
+        60001.0,
+        [-0.918849261150356, 0.35739104578257935, 0.15516209479405108],
+        [
+            -0.007051340419033184,
+            -0.014580513040921932,
+            -0.006321118676136755,
+        ],
+        -1,
+    ),
+    (
+        60000.500800755704,
+        [-0.9152984737574575, 0.3646193706085406, 0.1582904222877536],
+        [
+            -0.0069589584250087655,
+            -0.014550351077151247,
+            -0.006298025282595389,
+        ],
+        20230224,
+    ),
+    (
+        35000.25035868326,
+        [1.00211801480649, -0.1231218940549995, -0.05360731503617387],
+        [
+            0.0019217913712256752,
+            0.01581304406194645,
+            0.0067594312059280764,
+        ],
+        19540914,
+    ),
+    (
+        60001.0,
+        [-0.9188455763768612, 0.3574277597600575, 0.1551407766258226],
+        [
+            -0.007282656374267883,
+            -0.014556997848365763,
+            -0.006320603183951775,
+        ],
+        20230225,
+    ),
+];
+
+/// How far a coordinate may sit from the recorded one, relative: another
+/// processor or math library rounds the last digits differently.
+const BAND: f64 = 1e-9;
+
+/// The same for an epoch, in days (about ten microseconds).
+const EPOCH_BAND: f64 = 1e-10;
 
 fn context() -> Context {
     let candidates = [
@@ -40,38 +116,21 @@ fn a_stamp_reaches_the_observer_and_is_kept() {
         .get_observers_at(&["500", "W84"], &epochs, Frame::ICRF, Origin::SSB)
         .expect("observers at stamps");
     assert_eq!(rows.len(), 6);
-    let mut h: u64 = 0xcbf29ce484222325;
-    let mut eat = |v: u64| {
-        for b in v.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
+    for (i, (r, (epoch, position, velocity, night))) in rows.iter().zip(&ROWS).enumerate() {
+        let got = r.epoch.mjd_tdb().expect("a TDB epoch");
+        assert!(
+            (got - epoch).abs() <= EPOCH_BAND,
+            "row {i}: epoch {got}, recorded {epoch}"
+        );
+        let got = r.position.iter().chain(&r.velocity);
+        for (k, (g, w)) in got.zip(position.iter().chain(velocity)).enumerate() {
+            assert!(
+                (g - w).abs() <= BAND * w.abs(),
+                "row {i}: coordinate {k} is {g}, recorded {w}"
+            );
         }
-    };
-    for r in &rows {
-        let (scale, mjd) = match r.stamp {
-            None => (0u64, 0.0),
-            Some(ObservationStamp::Utc(m)) => (1, m),
-            Some(ObservationStamp::Ut(m)) => (2, m),
-        };
-        for v in [
-            r.epoch.mjd_tdb().expect("a TDB epoch"),
-            r.position[0],
-            r.position[1],
-            r.position[2],
-            r.velocity[0],
-            r.velocity[1],
-            r.velocity[2],
-            mjd,
-        ] {
-            eat(v.to_bits());
-        }
-        eat(r.observing_night as i64 as u64);
-        eat(scale);
+        assert_eq!(r.observing_night, *night, "row {i}");
     }
-    if std::env::var("EMPYREAN_PRINT_DIGESTS").is_ok() {
-        println!("OBSERVER_STAMP_DIGEST {h:#018x}");
-    }
-    assert_eq!(h, PINNED, "the wrapper's observers are not core's");
     // The stamp is the stamp stated, per row, and only the stamped rows keep one.
     for (j, want) in [
         Some(ObservationStamp::Utc(60000.5)),

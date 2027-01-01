@@ -1,7 +1,7 @@
 """Names the channels owe: observer stamps, split refusals, ephemeris failures.
 
-The observer digest is the one the C ABI proves equal to core's observers,
-live, and the Rust wrapper pins too.
+The observer rows are the ones the C ABI proves equal to core's observers,
+live, and the Rust wrapper's test holds too.
 """
 
 from __future__ import annotations
@@ -15,40 +15,87 @@ from empyrean import Observers
 from empyrean.ephemeris.result import EphemerisFailure, EphemerisResult
 from empyrean.math import GaussianSplitError, GaussianSplitRefusal, split_gaussian
 
-_PINNED = 0x5F36AB5117674671
+# The observer rows, where the C ABI test proves them equal to core's: the TDB epoch, the
+# position in au and velocity in au/day, and the observing night (None for none).
+_ROWS = [
+    (
+        60000.500800755704,
+        [
+            -0.9152945633437611,
+            0.3646560724294418,
+            0.15831172118448186,
+            -0.007190189286948115,
+            -0.014526013479596641,
+            -0.006297510036051347,
+        ],
+        None,
+    ),
+    (
+        35000.25035868326,
+        [
+            1.0020820285676262,
+            -0.12313047052717459,
+            -0.053586163375907055,
+            0.001975824618138014,
+            0.015586901257447376,
+            0.00675966503436229,
+        ],
+        None,
+    ),
+    (
+        60001.0,
+        [
+            -0.918849261150356,
+            0.35739104578257935,
+            0.15516209479405108,
+            -0.007051340419033184,
+            -0.014580513040921932,
+            -0.006321118676136755,
+        ],
+        None,
+    ),
+    (
+        60000.500800755704,
+        [
+            -0.9152984737574575,
+            0.3646193706085406,
+            0.1582904222877536,
+            -0.0069589584250087655,
+            -0.014550351077151247,
+            -0.006298025282595389,
+        ],
+        20230224,
+    ),
+    (
+        35000.25035868326,
+        [
+            1.00211801480649,
+            -0.1231218940549995,
+            -0.05360731503617387,
+            0.0019217913712256752,
+            0.01581304406194645,
+            0.0067594312059280764,
+        ],
+        19540914,
+    ),
+    (
+        60001.0,
+        [
+            -0.9188455763768612,
+            0.3574277597600575,
+            0.1551407766258226,
+            -0.007282656374267883,
+            -0.014556997848365763,
+            -0.006320603183951775,
+        ],
+        20230225,
+    ),
+]
 
-
-def _digest(rows: list[tuple[Observers, int, float]]) -> int:
-    h = 0xCBF29CE484222325
-
-    def eat(v: int) -> None:
-        nonlocal h
-        for b in (v & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"):
-            h ^= b
-            h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-
-    import struct
-
-    def bits(x: float) -> int:
-        return struct.unpack("<Q", struct.pack("<d", x))[0]
-
-    for obs, scale, stamp in rows:
-        c = obs.coordinates
-        for v in (
-            float(c.epochs.mjd[0].as_py()),
-            float(c.x[0].as_py()),
-            float(c.y[0].as_py()),
-            float(c.z[0].as_py()),
-            float(c.vx[0].as_py()),
-            float(c.vy[0].as_py()),
-            float(c.vz[0].as_py()),
-            stamp,
-        ):
-            eat(bits(v))
-        night = obs.observing_night[0].as_py()
-        eat(-1 if night is None else int(night))
-        eat(scale)
-    return h
+# How far a coordinate may sit from the recorded one, relative: another processor or math
+# library rounds the last digits differently. The same for an epoch, in days.
+_BAND = 1e-9
+_EPOCH_BAND = 1e-10
 
 
 def test_observers_at_stamps_are_core_s_and_keep_the_stamp() -> None:
@@ -64,8 +111,13 @@ def test_observers_at_stamps_are_core_s_and_keep_the_stamp() -> None:
         assert utc.stamp_mjd.to_pylist() == [60000.5]
         assert ut.stamp_scale.to_pylist() == ["ut"]
         assert tdb.stamp_scale.to_pylist() == [None]
-        rows += [(utc, 1, 60000.5), (ut, 2, 35000.25), (tdb, 0, 0.0)]
-    assert _digest(rows) == _PINNED
+        rows += [utc, ut, tdb]
+    for i, (observer, (epoch, state, night)) in enumerate(zip(rows, _ROWS, strict=True)):
+        c = observer.coordinates
+        assert abs(c.epochs.mjd[0].as_py() - epoch) <= _EPOCH_BAND, f"row {i}"
+        got = [getattr(c, name)[0].as_py() for name in ("x", "y", "z", "vx", "vy", "vz")]
+        assert got == pytest.approx(state, rel=_BAND, abs=0.0), f"row {i}"
+        assert observer.observing_night[0].as_py() == night, f"row {i}"
 
 
 @pytest.mark.parametrize(

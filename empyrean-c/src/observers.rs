@@ -702,33 +702,6 @@ mod observer_stamp_tests {
                 );
             }
         }
-        // The digest the other channels pin: every field of every row, as bits.
-        let mut h: u64 = 0xcbf29ce484222325;
-        let mut eat = |v: u64| {
-            for b in v.to_le_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x100000001b3);
-            }
-        };
-        for r in &rows {
-            for v in [
-                r.epoch_mjd_tdb,
-                r.x,
-                r.y,
-                r.z,
-                r.vx,
-                r.vy,
-                r.vz,
-                r.stamp_mjd,
-            ] {
-                eat(v.to_bits());
-            }
-            eat(r.observing_night as i64 as u64);
-            eat(r.stamp_scale as i64 as u64);
-        }
-        if std::env::var("EMPYREAN_PRINT_DIGESTS").is_ok() {
-            println!("OBSERVER_STAMP_DIGEST {h:#018x}");
-        }
         // A null scales array is a TDB request: the same rows `empyrean_get_observers` returns.
         let (code, tdb_rows, _) = call_at(&ctx, &[60001.0], None, 0, 0);
         assert_eq!(code, 0);

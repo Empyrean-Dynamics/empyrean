@@ -6,9 +6,11 @@
 //! perigees (one capture, one encounter).
 //!
 //! The delivery lists the capture once, named at its first perigee, with the
-//! best estimate below the bound. The C ABI test `possible_destruction_fit_parity` proves the
-//! record equal to core's to the bit; the same numbers are pinned in the
-//! Python and command-line tests. `EMPYREAN_PRINT_PLAN_FACTS=1` prints them.
+//! best estimate below the bound. The C ABI test
+//! `possible_destruction_fit_parity` proves the record equal to core's to the
+//! bit; the Python test holds the same numbers, and the command line, which
+//! takes no seed, is compared with the library. `EMPYREAN_PRINT_PLAN_FACTS=1`
+//! prints them.
 
 use empyrean::{
     Context, CoordinateState, Delivery, Epoch, Frame, ODConfig, Orbit, Origin, OutputEpoch,

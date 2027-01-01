@@ -180,7 +180,7 @@ jobs:
         run: cargo test --profile ci ${{ matrix.packages }} --no-run
 
       # The engine group's raw C program links the library built here, under
-      # the same profile as the tests, and finds it beside them in target/ci.
+      # the same profile as the tests, and finds it above them in target/ci.
       - name: Build libempyrean (ci profile) for the raw C program
         if: matrix.needs_lib == 'false'
         run: cargo build --profile ci -p empyrean-c
@@ -200,7 +200,8 @@ jobs:
         # EMPYREAN_LIB is the first place the loader looks, ahead of any
         # libempyrean beside a test binary (a stale or unoptimised one cost a
         # round two hours); the steps around this one prove it holds.
-        run: cargo test --profile ci ${{ matrix.packages }} --verbose
+        # --no-fail-fast: one failing test binary must not hide the rest.
+        run: cargo test --profile ci ${{ matrix.packages }} --verbose --no-fail-fast
         # EMPYREAN_OFFLINE keeps every test on the registered kernel set synced
         # above: no test here may refresh a file from the network.
         env:
@@ -369,6 +370,9 @@ jobs:
       EMPYREAN_DATASET: kernels-full-2026-11-27
       EMPYREAN_DATA_DIR: ${{ github.workspace }}/data
       EMPYREAN_CLI: ${{ github.workspace }}/target/release/empyrean
+      # The library this job builds, by path: the extension loads it, and the
+      # tests that read the C defaults open the same file.
+      EMPYREAN_LIB: ${{ github.workspace }}/target/release/libempyrean.${{ startsWith(matrix.os, 'macos') && 'dylib' || 'so' }}
     steps:
       - uses: actions/checkout@v4
 

@@ -21,6 +21,9 @@ for line in sys.stdin:
     m = re.match(r"\s*(?:Running|Doc-tests) (.*)", line)
     if m:
         head = re.sub(r"-[0-9a-f]{16}\)", ")", m.group(1)) if line.lstrip().startswith("Running") else "doc-tests " + m.group(1)
+        # older cargo puts a binary in `deps/`, newer in
+        # `build/<package>/<hash>/out/`; the hash depends on the packages asked for
+        head = re.sub(r"\(.*/build/([^/]+)/[0-9a-f]+/out/", r"(\1/", head)
         head = re.sub(r"\(.*/deps/", "(", head)
         continue
     m = re.match(r"(.+): (test|benchmark)$", line)

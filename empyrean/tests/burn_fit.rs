@@ -264,10 +264,17 @@ fn c_lines(out: &str) -> std::collections::BTreeMap<String, Vec<f64>> {
         .collect()
 }
 
+/// The directory of the library the wrapper itself loads, so the two clients
+/// run one engine.
 fn lib_dir() -> std::path::PathBuf {
-    let dir = std::env::var("EMPYREAN_LIB_DIR")
-        .expect("EMPYREAN_LIB_DIR must name the directory holding libempyrean");
-    std::path::PathBuf::from(dir)
+    let lib = std::env::var("EMPYREAN_LIB").expect("EMPYREAN_LIB must name the built libempyrean");
+    let lib = std::path::PathBuf::from(lib);
+    assert!(
+        lib.is_file(),
+        "EMPYREAN_LIB={} is not a file",
+        lib.display()
+    );
+    lib.parent().expect("a directory").to_path_buf()
 }
 
 /// Run the raw C client on the craft: the same seed, record and settings as

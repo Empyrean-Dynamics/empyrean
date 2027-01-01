@@ -16984,10 +16984,10 @@ mod flight_row_refusals {
 /// One request per control is run through the C ABI and through core's own
 /// types, built by hand (not through this crate's decoding), on the weights
 /// arc; the two fits are compared bit for bit: every row's σ and scale, which
-/// rows were kept, and the fit's residual RMS and reduced χ². The digest of
-/// each case is printed with `EMPYREAN_PRINT_DIGESTS=1`; the Rust wrapper, the
-/// Python layer and the CLI pin the same digests, so a control that reaches
-/// core through one channel reaches it through all four.
+/// rows were kept, and the fit's residual RMS and reduced χ². The Rust wrapper,
+/// the Python layer and the CLI compare the same cases with the numbers recorded
+/// from these fits, so a control that reaches core through one channel reaches it
+/// through all four.
 #[cfg(test)]
 pub(crate) mod controls_parity {
     use super::tests::{read_eros_observations_from, standard_od_config, try_context};
@@ -17050,8 +17050,8 @@ pub(crate) mod controls_parity {
         /// inverts moves the covariance and not the rows.
         pub orbit: [u64; 12],
         /// The removal schedule the fit reports (`not_run`, `worst_first`,
-        /// `simultaneous`). Compared here against core; not in the digest the
-        /// other channels pin, which carry it in the fit record only.
+        /// `simultaneous`). Compared here against core; the other channels carry
+        /// it in the fit record only.
         pub schedule: String,
         /// The rejection kind the fit states and whether it ran.
         pub kind: (u8, bool),
@@ -17061,7 +17061,7 @@ pub(crate) mod controls_parity {
         pub passes: usize,
     }
 
-    /// FNV-1a over the digest, the value the channels pin.
+    /// FNV-1a over the digest, to tell two fits of one run apart.
     pub(crate) fn fnv(d: &Digest) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut eat = |v: u64| {
@@ -17707,8 +17707,7 @@ pub(crate) mod controls_parity {
     }
 
     /// Every control: the C ABI's fit is core's, bit for bit, rows and fit
-    /// and the weighting the result states. The digests are printed for the
-    /// other channels to pin.
+    /// and the weighting the result states.
     #[test]
     fn every_control_reaches_the_fit_as_core_has_it() {
         for case in cases() {
@@ -17717,16 +17716,6 @@ pub(crate) mod controls_parity {
             assert_eq!(c, k, "{}: the C fit is core's", case.name);
             assert_eq!(c_id, k_id, "{}: the weighting stated is core's", case.name);
             assert_eq!(c_cap, k_cap, "{}: the cap warning is core's", case.name);
-            if std::env::var("EMPYREAN_PRINT_DIGESTS").is_ok() {
-                eprintln!(
-                    "DIGEST {} {:#018x} kept={} passes={} cap_warnings={}",
-                    case.name,
-                    fnv(&c),
-                    c.fit.3,
-                    c.passes,
-                    c_cap
-                );
-            }
         }
     }
 

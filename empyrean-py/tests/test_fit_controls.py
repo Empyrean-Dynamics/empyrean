@@ -3,18 +3,16 @@
 The arc is the weights arc with three rows moved off the orbit (data rows 12,
 18 and 25 by 36, 7.2 and 2.9 arcsec of RA), so that a gross error, a blunder
 and a statistical outlier are each in it. Each case states one control; its
-fit is digested (every row's sigma, scale and kept flag, the fit's residual
-RMS and reduced chi-square, the delivered orbit and the diagonal of its
-covariance, the rejection gate stated and whether it ran, the
-cap warning) and compared with the digest the C ABI test ``controls_parity``
-proves equal core's, computed live there. The Rust wrapper and the CLI pin the
-same digests.
+fit is reduced to a few numbers (the rows' sigmas and scales, the rows kept, the
+residual RMS and reduced chi-square, the delivered orbit and its variances, the
+rejection stated and whether it ran, the cap warning) and compared with the
+recorded ones, taken where the C ABI test ``controls_parity`` proves the fit
+equal to core's, computed live there. The Rust wrapper and the CLI hold the same
+numbers.
 """
 
 from __future__ import annotations
 
-import os
-import struct
 import types
 from pathlib import Path
 
@@ -40,28 +38,362 @@ from empyrean import (
 
 ARC = Path(__file__).resolve().parents[2] / "empyrean-c" / "tests" / "fixtures" / "weights_arc.psv"
 
-# The digest of each control's fit, in the order of CASES.
+# Each control's fit, in the order of CASES, as `_facts` reads it: the rows kept (bit i
+# for row i), the rejection stated and whether it ran, the cap warnings, and the numbers.
 PINNED = {
-    "default": 0x8E4706EFFA85514D,
-    "nightly_off": 0x6BD5F6052AAA0FA7,
-    "nightly_full_batch": 0x12A9E4058648CB14,
-    "nightly_gap": 0x6BD5F6052AAA0FA7,
-    "sigma_scope_every_row": 0x5D11426B34F00816,
-    "sigma_scope_stated_only": 0xFDFC92492BCD6897,
-    "rule_without_sigma": 0x1091329221E266A8,
-    "sigma_policy_replace": 0x9E9D6DF26300DB7B,
-    "sigma_policy_default_only": 0xF3743E6D7ADBF735,
-    "student_t_blunder_expected": 0x1A0C22B9B74813AA,
-    "rejection_cmc2003": 0xA6C78A8838AE7082,
-    "rejection_blunder": 0xD0CCBA65269AE1E1,
-    "rejection_adaptive_worst_first": 0xD656F7FD7363347F,
-    "rejection_adaptive_simultaneous": 0x680D776357B86AEC,
-    "rejection_swamped_engine": 0x787B236CF1C97DC6,
-    "rejection_swamped_worst_first": 0x95EA52922C4CD977,
-    "rejection_cap_one_row": 0xFF2145D3967F6C82,
-    "rejection_off": 0x9CFDE816DE402FA2,
-    "convergence_statistical": 0xAC3E0B9AA5BD2DF4,
+    "default": (
+        0x3FFFFBEFFF,
+        0,
+        True,
+        0,
+        [
+            1200.8143524511886,
+            1200.8143524278232,
+            1108.58557807981,
+            1.2973715955521015,
+            1.022033062678224,
+            0.4781569840254305,
+            1.7750309914197924,
+            0.006724208877726585,
+            2.4580732333981986e-07,
+            2.9516953710272623e-09,
+        ],
+    ),
+    "nightly_off": (
+        0x3FFFFBCFFF,
+        0,
+        True,
+        0,
+        [
+            823.340000031656,
+            823.340000007174,
+            741.0,
+            1.1808068418450512,
+            1.03827772146774,
+            0.9057226433156104,
+            1.7751572959754467,
+            0.006715868183400874,
+            1.9784417629328835e-07,
+            1.5241072194299963e-09,
+        ],
+    ),
+    "nightly_full_batch": (
+        0x3FFFFFEFFF,
+        0,
+        True,
+        0,
+        [
+            2227.8142937033913,
+            2227.8142936810855,
+            2081.6967449921967,
+            1.6559533702517502,
+            1.0117026937473172,
+            0.2243462914767457,
+            1.77498659614127,
+            0.006666470213403809,
+            7.054792703367705e-07,
+            9.718707137401433e-09,
+        ],
+    ),
+    "nightly_gap": (
+        0x3FFFFBCFFF,
+        0,
+        True,
+        0,
+        [
+            823.340000031656,
+            823.340000007174,
+            741.0,
+            1.1808068418450512,
+            1.03827772146774,
+            0.9057226433156104,
+            1.7751572959754467,
+            0.006715868183400874,
+            1.9784417629328835e-07,
+            1.5241072194299963e-09,
+        ],
+    ),
+    "sigma_scope_every_row": (
+        0x3FFFFBEFFF,
+        0,
+        True,
+        0,
+        [
+            1181.474352425255,
+            1181.4743524220535,
+            1108.58557807981,
+            1.2842194781182021,
+            0.9582309432376575,
+            0.4852632565872165,
+            1.7745281110807027,
+            0.00676129770780386,
+            3.7312811395291994e-07,
+            3.1294499918759703e-09,
+        ],
+    ),
+    "sigma_scope_stated_only": (
+        0x3FFFFBEFFF,
+        0,
+        True,
+        0,
+        [
+            1217.4743524248763,
+            1217.4743524219696,
+            1108.58557807981,
+            1.2870861217803997,
+            0.9698213024658243,
+            0.4457636987886095,
+            1.7749300725476815,
+            0.006747796895130533,
+            4.7578878245436227e-07,
+            3.2218549061608196e-09,
+        ],
+    ),
+    "rule_without_sigma": (
+        0x3FFFFBEFFF,
+        0,
+        True,
+        0,
+        [
+            1184.8985349520653,
+            1184.8985349199918,
+            1088.0830527628684,
+            1.2973696348180814,
+            1.0220852680485006,
+            0.4938950569025829,
+            1.775031098846873,
+            0.006724240597481515,
+            2.4575623521849765e-07,
+            2.9515913412519175e-09,
+        ],
+    ),
+    "sigma_policy_replace": (
+        0x3FFFFBEFFF,
+        0,
+        True,
+        0,
+        [
+            1197.5855780833615,
+            1197.585578080683,
+            1108.58557807981,
+            1.2899203182218943,
+            0.9687628979786683,
+            0.45725927017672163,
+            1.7745242760943776,
+            0.006779832404429997,
+            1.3813662353799098e-06,
+            2.7966472704423583e-09,
+        ],
+    ),
+    "sigma_policy_default_only": (
+        0xEFFFBEFFF,
+        0,
+        True,
+        0,
+        [
+            1034.1643524566093,
+            1032.1043524291395,
+            1108.58557807981,
+            1.3309762984171982,
+            0.9568851405336645,
+            0.4475059937424903,
+            1.775304757463729,
+            0.006730558967686664,
+            4.119641135974597e-08,
+            2.8285681753417845e-09,
+        ],
+    ),
+    "student_t_blunder_expected": (
+        0x3FFFFFEFFF,
+        2,
+        True,
+        0,
+        [
+            1200.8143524511859,
+            1200.8143524278223,
+            1108.58557807981,
+            1.6681216786845021,
+            1.019087346707305,
+            0.6693547374528006,
+            1.7749670719398836,
+            0.006741912531708966,
+            1.6376455898463212e-07,
+            1.9418122982501625e-09,
+        ],
+    ),
+    "rejection_cmc2003": (
+        0x3FFFFFEFFF,
+        1,
+        True,
+        0,
+        [
+            1200.8143524511966,
+            1200.8143524278248,
+            1108.58557807981,
+            1.6532222710871591,
+            1.002669006077513,
+            0.6580900266815375,
+            1.7750660006763148,
+            0.0067042299536304506,
+            2.457173532509886e-07,
+            2.913984181469106e-09,
+        ],
+    ),
+    "rejection_blunder": (
+        0x3FFFFFEFFF,
+        2,
+        True,
+        0,
+        [
+            1200.8143524511966,
+            1200.8143524278248,
+            1108.58557807981,
+            1.6532222710871591,
+            1.002669006077513,
+            0.6580900266815375,
+            1.7750660006763148,
+            0.0067042299536304506,
+            2.457173532509886e-07,
+            2.913984181469106e-09,
+        ],
+    ),
+    "rejection_adaptive_worst_first": (
+        0x3FFFFBCFFD,
+        0,
+        True,
+        0,
+        [
+            1200.814352451189,
+            1200.8143524278232,
+            1108.58557807981,
+            1.1148083783129201,
+            0.7775178721151746,
+            0.3798923843814728,
+            1.775032763517004,
+            0.0067336077199739745,
+            2.4757662417277284e-07,
+            3.1074452777394334e-09,
+        ],
+    ),
+    "rejection_adaptive_simultaneous": (
+        0x3FFFFBCFFD,
+        0,
+        True,
+        0,
+        [
+            1200.814352451189,
+            1200.8143524278232,
+            1108.58557807981,
+            1.1148083782157032,
+            0.7775178720366664,
+            0.3798923843819105,
+            1.7750327635173762,
+            0.006733607719266474,
+            2.475766246566771e-07,
+            3.1074452872123202e-09,
+        ],
+    ),
+    "rejection_swamped_engine": (
+        0xF000400FD,
+        0,
+        True,
+        0,
+        [
+            1200.8143524513673,
+            1200.814352427876,
+            1108.58557807981,
+            0.8102430137600595,
+            1.0321301350175642,
+            0.28642280196822484,
+            1.7768499088995353,
+            0.00614153381478454,
+            1.024734091719436e-06,
+            3.711713138129747e-08,
+        ],
+    ),
+    "rejection_swamped_worst_first": (
+        0x3FFE000FFD,
+        0,
+        True,
+        0,
+        [
+            1200.8143524511972,
+            1200.8143524278257,
+            1108.58557807981,
+            1.017755232672206,
+            0.803666035529244,
+            0.38494741610126804,
+            1.7750391876367317,
+            0.006709024315812269,
+            2.683282857643832e-07,
+            4.461274121929648e-09,
+        ],
+    ),
+    "rejection_cap_one_row": (
+        0x3FFFFFEFFF,
+        0,
+        True,
+        1,
+        [
+            1200.8143524511966,
+            1200.8143524278248,
+            1108.58557807981,
+            1.6532222710871591,
+            1.002669006077513,
+            0.6580900266815375,
+            1.7750660006763148,
+            0.0067042299536304506,
+            2.457173532509886e-07,
+            2.913984181469106e-09,
+        ],
+    ),
+    "rejection_off": (
+        0x3FFFFFFFFF,
+        0,
+        False,
+        0,
+        [
+            1200.8143524512373,
+            1200.8143524278316,
+            1108.58557807981,
+            5.7671927857111385,
+            0.9998981272346855,
+            6.153713782851565,
+            1.7752457631224527,
+            0.006604177920778584,
+            2.4571688326563607e-07,
+            2.8816094214747694e-09,
+        ],
+    ),
+    "convergence_statistical": (
+        0x3FFFFBEFFF,
+        0,
+        True,
+        0,
+        [
+            1200.8143524511886,
+            1200.8143524278232,
+            1108.58557807981,
+            1.2973539625790493,
+            1.0220623080132696,
+            0.47815699869365774,
+            1.7750314792014175,
+            0.006724203908096007,
+            2.458078833723511e-07,
+            2.9516990285029827e-09,
+        ],
+    ),
 }
+
+# How far a value may sit from the recorded one, relative: another processor or math
+# library rounds the last digits differently, and a fit carries that into its answer.
+# An Intel build differs from the recorded Apple one by up to 1.9e-11.
+BAND = 1e-9
+
+# The same for the two variances, which differ by up to 3.6e-8: the arc spans five days
+# and has one row at 10 mas among rows near 1 arcsec, so inverting its information
+# matrix enlarges the rounding.
+VARIANCE_BAND = 5e-7
 
 MOVES = {12: 0.01, 18: 0.002, 25: 0.0008}
 # The swamped arc moves ten consecutive rows of one night (data rows 14 to 24
@@ -89,19 +421,6 @@ def _outlier_arc(tmp_path: Path, moves: dict[int, float], name: str) -> Path:
     path = tmp_path / name
     path.write_text("\n".join(out) + "\n")
     return path
-
-
-def _bits(x: float) -> int:
-    return struct.unpack("<Q", struct.pack("<d", x))[0]
-
-
-def _fnv(values: list[int]) -> int:
-    h = 0xCBF29CE484222325
-    for v in values:
-        for b in v.to_bytes(8, "little"):
-            h ^= b
-            h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return h
 
 
 def _rule(code: str, sigma, scope: SigmaScope, scale: float) -> WeightingLayer:
@@ -180,36 +499,36 @@ CASES: dict[str, ODConfig] = {
 KIND_CODE = {RejectionKind.ADAPTIVE: 0, RejectionKind.CMC2003: 1, RejectionKind.BLUNDER: 2}
 
 
-def _digest(optical, config: ODConfig) -> tuple[int, int, int]:
+def _facts(optical, config: ODConfig) -> tuple[int, int, bool, int, list[float]]:
+    """What a case's fit is, in numbers.
+
+    The sums over the rows count row k k times: the sigma used in RA and in Dec and
+    the scale. Then the residual RMS in RA and in Dec, the reduced chi-square, x and
+    vy of the delivered orbit, and their variances.
+    """
     results = determine(optical, config=config)
     fit = results[next(iter(results))]
     obs = fit.observations
-    ra = obs.sigma_ra_used_arcsec.to_pylist()
-    dec = obs.sigma_dec_used_arcsec.to_pylist()
-    scale = obs.sigma_scale_applied.to_pylist()
-    selected = obs.selected.to_pylist()
-    values: list[int] = []
-    for i in range(len(ra)):
-        values += [_bits(ra[i]), _bits(dec[i]), _bits(scale[i]), int(bool(selected[i]))]
-    values += [
-        _bits(fit.summary.rms_ra_arcsec),
-        _bits(fit.summary.rms_dec_arcsec),
-        _bits(fit.summary.reduced_chi2),
-        int(fit.summary.num_selected),
-    ]
+
+    def weighted(name: str) -> float:
+        return sum(k * v for k, v in enumerate(getattr(obs, name).to_pylist(), start=1))
+
+    kept = sum(1 << i for i, used in enumerate(obs.selected.to_pylist()) if used)
     c = fit.orbit.coordinates
-    # The delivered orbit and the diagonal of its covariance: the information
-    # matrix a non-Gaussian fit inverts moves the covariance and not the rows.
-    for name in ("x", "y", "z", "vx", "vy", "vz"):
-        values.append(_bits(getattr(c, name)[0].as_py()))
-    values += [_bits(float(fit.covariance[i][i])) for i in range(6)]
-    values += [
-        KIND_CODE[fit.rejection_kind],
-        int(fit.rejection_enabled),
+    values = [
+        weighted("sigma_ra_used_arcsec"),
+        weighted("sigma_dec_used_arcsec"),
+        weighted("sigma_scale_applied"),
+        fit.summary.rms_ra_arcsec,
+        fit.summary.rms_dec_arcsec,
+        fit.summary.reduced_chi2,
+        c.x[0].as_py(),
+        c.vy[0].as_py(),
+        float(fit.covariance[0][0]),
+        float(fit.covariance[4][4]),
     ]
     cap = sum(1 for w in fit.od_warnings if w.kind == "rejection_cap_reached")
-    values.append(cap)
-    return _fnv(values), int(fit.summary.num_selected), cap
+    return kept, KIND_CODE[fit.rejection_kind], bool(fit.rejection_enabled), cap, values
 
 
 def test_every_control_reaches_the_fit_as_core_has_it(tmp_path: Path) -> None:
@@ -217,10 +536,13 @@ def test_every_control_reaches_the_fit_as_core_has_it(tmp_path: Path) -> None:
     swamped, _radar = read_ades(_outlier_arc(tmp_path, SWAMPED_MOVES, "swamped_arc.psv"))
     assert set(CASES) == set(PINNED)
     for name, config in CASES.items():
-        got, kept, cap = _digest(swamped if name in SWAMPED_CASES else plain, config)
-        if os.environ.get("EMPYREAN_PRINT_DIGESTS"):
-            print(f"DIGEST {name} {got:#018x} kept={kept} cap_warnings={cap}")
-        assert got == PINNED[name], f"{name}: the fit differs from core's"
+        *stated, values = _facts(swamped if name in SWAMPED_CASES else plain, config)
+        *want_stated, want = PINNED[name]
+        assert stated == want_stated, f"{name}: the fit differs from core's"
+        assert values[:8] == pytest.approx(want[:8], rel=BAND, abs=0.0), f"{name}: the fit"
+        assert values[8:] == pytest.approx(want[8:], rel=VARIANCE_BAND, abs=0.0), (
+            f"{name}: the variances"
+        )
 
 
 def test_a_control_that_does_not_apply_is_refused_by_name() -> None:

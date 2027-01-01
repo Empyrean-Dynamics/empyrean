@@ -5,13 +5,16 @@
 //! turn, fitted state only at first order and asked for 2.5 days on, past two
 //! perigees (one capture, one encounter).
 //!
-//! The command line starts from its own initial orbit determination, so its
-//! numbers differ from the wrapper's in the sixth digit; the file says both
-//! the best estimate and the bound and the screen says both, and "not
-//! measured" would be `null`, never zero.
+//! The file says the best estimate and the bound the library gives for the same
+//! fit, to the bit, and the screen says both; "not measured" would be `null`,
+//! never zero. The probabilities of so short an arc move in the seventh digit
+//! with the processor and with the Earth-orientation file, so the library's are
+//! computed here and not recorded.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use empyrean::{Context, Delivery, Epoch, ODConfig, OutputEpoch, SolveForParams};
 
 const ARC: &str = concat!(
     "# version=2022\n",
@@ -94,14 +97,43 @@ fn a_fit_past_a_captured_objects_perigees_states_both_probabilities() {
             .parse()
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     };
-    for (got, want) in [
-        (one("destruction_epochs_mjd_tdb"), 61000.70750232361),
-        (one("destruction_probabilities"), 0.11862395767114697),
-        (one("destruction_probabilities_upper"), 0.12192686447049794),
+    // The same fit through the library, which takes no seed either.
+    let ctx = Context::from_data_dir(Some(&resolve_data_dir())).expect("the data directory");
+    let obs = ctx.read_ades(ARC).expect("the arc reads");
+    let cfg = ODConfig {
+        solve_for: SolveForParams::StateOnly,
+        output_epoch: OutputEpoch::Epoch(Epoch::from_mjd_tdb(61002.5)),
+        ..ODConfig::default()
+    };
+    let results = ctx.determine(&obs, None, &cfg).expect("determine");
+    let fit = (results.iter().next().expect("one object").outcome.clone())
+        .unwrap_or_else(|f| panic!("the fit did not deliver: {}", f.message));
+    let Delivery::Transported {
+        possible_destructions,
+        ..
+    } = &fit.delivery
+    else {
+        panic!("a transported delivery, got {:?}", fit.delivery);
+    };
+    let [lib] = possible_destructions[..] else {
+        panic!("one capture: {possible_destructions:?}");
+    };
+    for (name, want) in [
+        (
+            "destruction_epochs_mjd_tdb",
+            lib.encounter_epoch.mjd_tdb().unwrap(),
+        ),
+        ("destruction_probabilities", lib.destruction_probability),
+        (
+            "destruction_probabilities_upper",
+            lib.destruction_probability_upper,
+        ),
     ] {
-        assert!(
-            (got - want).abs() <= 1e-9 * want.abs().max(1.0),
-            "{got} against {want}"
+        let got = one(name);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "{name}: {got} against {want}"
         );
     }
     assert!(one("destruction_probabilities") < one("destruction_probabilities_upper"));

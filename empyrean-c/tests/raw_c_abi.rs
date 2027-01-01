@@ -8,8 +8,8 @@
 //! pins the same numbers from the other side.
 //!
 //! The library is found through `EMPYREAN_LIB_DIR` (the directory holding
-//! `libempyrean.{dylib,so}`), else next to the test executable's `deps`
-//! directory. A missing library or compiler fails the test: a build that
+//! `libempyrean.{dylib,so}`), else in the directories above the test
+//! executable. A missing library or compiler fails the test: a build that
 //! cannot run the check has not passed it.
 
 use std::path::{Path, PathBuf};
@@ -35,19 +35,21 @@ fn lib_dir() -> PathBuf {
         return dir;
     }
     let exe = std::env::current_exe().expect("test executable path");
-    let target_profile = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target profile directory")
-        .to_path_buf();
-    assert!(
-        target_profile.join(lib_name()).exists(),
-        "no {} next to the test binaries ({}); build it with `cargo build -p empyrean-c` \
-         or set EMPYREAN_LIB_DIR",
-        lib_name(),
-        target_profile.display()
-    );
-    target_profile
+    // The library sits in the profile directory (`target/<profile>`). How deep
+    // below it cargo puts a test binary differs between cargo versions, so look
+    // in each directory above the binary's own.
+    exe.ancestors()
+        .skip(2)
+        .find(|dir| dir.join(lib_name()).exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "no {} above the test binary {}; build it with `cargo build -p empyrean-c` \
+                 or set EMPYREAN_LIB_DIR",
+                lib_name(),
+                exe.display()
+            )
+        })
+        .to_path_buf()
 }
 
 #[test]

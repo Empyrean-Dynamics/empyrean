@@ -12,7 +12,7 @@
 //! direction.
 //!
 //! The other channels compare their own unset request with this one's by the
-//! fit digests of `controls_parity`, which include the delivered orbit and its
+//! recorded fits of `controls_parity`, which include the delivered orbit and its
 //! covariance and so move with the convergence tolerance.
 
 use empyrean_core::determination::ODConfig;

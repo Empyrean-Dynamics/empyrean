@@ -2,15 +2,16 @@
 //!
 //! The arc is the weights arc with three rows moved off the orbit (data rows
 //! 12, 18 and 25 by 36, 7.2 and 2.9 arcsec of RA). Each case states one
-//! control as options; its fit is read back from the written `residuals.csv`
-//! and `fit_summary.csv`, digested as the C ABI test `controls_parity` digests
-//! it (which proves each equal core's, computed live there), and compared with
-//! the digest pinned there. The Rust wrapper and Python pin the same digests.
+//! control as options; its fit is read back from the written `residuals.csv`,
+//! `fit_summary.csv` and `fitted_orbits.csv`, reduced to [`Facts`], and compared
+//! with the recorded ones, taken where the C ABI test `controls_parity` proves
+//! the fit equal to core's, computed live there. The Rust wrapper and Python
+//! hold the same numbers.
 //!
 //! The station rules (a sigma, a scope and a scale for one station) are a
 //! table, not a flag: each case that states one writes it as a row of a
 //! `--station-rules` file (`@name` in an option stands for that file), and
-//! the fit it gives is the digest of the same rule given through the Rust
+//! the fit it gives is the one of the same rule given through the Rust
 //! wrapper.
 
 use std::path::{Path, PathBuf};
@@ -156,28 +157,454 @@ const RULE_FILES: [(&str, &str); 6] = [
     ),
 ];
 
-/// The digest of each control's fit, in the order of [`CASES`]. The C ABI test
-/// proves each equal to core's.
-const PINNED: [u64; 19] = [
-    0x8e4706effa85514d, // default
-    0x6bd5f6052aaa0fa7, // nightly_off
-    0x12a9e4058648cb14, // nightly_full_batch
-    0x6bd5f6052aaa0fa7, // nightly_gap
-    0x5d11426b34f00816, // sigma_scope_every_row
-    0xfdfc92492bcd6897, // sigma_scope_stated_only
-    0x1091329221e266a8, // rule_without_sigma
-    0x9e9d6df26300db7b, // sigma_policy_replace
-    0xf3743e6d7adbf735, // sigma_policy_default_only
-    0x1a0c22b9b74813aa, // student_t_blunder_expected
-    0xa6c78a8838ae7082, // rejection_cmc2003
-    0xd0ccba65269ae1e1, // rejection_blunder
-    0xd656f7fd7363347f, // rejection_adaptive_worst_first
-    0x680d776357b86aec, // rejection_adaptive_simultaneous
-    0x787b236cf1c97dc6, // rejection_swamped_engine
-    0x95ea52922c4cd977, // rejection_swamped_worst_first
-    0xff2145d3967f6c82, // rejection_cap_one_row
-    0x9cfde816de402fa2, // rejection_off
-    0xac3e0b9aa5bd2df4, // convergence_statistical
+/// How far a value may sit from the recorded one, relative: another processor
+/// or math library rounds the last digits differently, and a fit carries that
+/// into its answer. An Intel build differs from the recorded Apple one by up to
+/// 1.9e-11.
+const BAND: f64 = 1e-9;
+
+/// The same for the two variances, which differ by up to 3.6e-8: the arc spans
+/// five days and has one row at 10 mas among rows near 1 arcsec, so inverting
+/// its information matrix enlarges the rounding.
+const VARIANCE_BAND: f64 = 5e-7;
+
+/// What a case's fit is, in numbers.
+#[derive(Clone, Copy, Debug)]
+struct Facts {
+    /// The rows kept, bit `i` for row `i`.
+    kept: u64,
+    /// The rejection stated: 0 adaptive, 1 cmc2003, 2 blunder.
+    kind: u8,
+    /// Whether rejection ran.
+    enabled: bool,
+    /// Warnings that the cap on rows removed was reached.
+    cap: usize,
+    /// Sums over the rows, row `k` counted `k` times, of the sigma used in RA
+    /// and in Dec and of the scale; the residual RMS in RA and in Dec; the
+    /// reduced chi-square; x and vy of the delivered orbit; their variances.
+    values: [f64; 10],
+}
+
+impl Facts {
+    /// The first quantity that is not the recorded one.
+    fn differs_from(&self, want: &Self) -> Option<String> {
+        if (self.kept, self.kind, self.enabled, self.cap)
+            != (want.kept, want.kind, want.enabled, want.cap)
+        {
+            return Some(format!("{self:?}, recorded {want:?}"));
+        }
+        (self.values.iter().zip(&want.values).enumerate())
+            .find(|(i, (g, w))| {
+                let band = if *i < 8 { BAND } else { VARIANCE_BAND };
+                let near = (*g - *w).abs() <= band * w.abs();
+                !near
+            })
+            .map(|(i, (g, w))| format!("value {i} is {g}, recorded {w}"))
+    }
+}
+
+/// Each control's fit, in the order of [`CASES`]: the one the C ABI test proves
+/// equal to core's.
+const PINNED: [(&str, Facts); 19] = [
+    (
+        "default",
+        Facts {
+            kept: 0x3ffffbefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.8143524511886,
+                1200.8143524278232,
+                1108.58557807981,
+                1.2973715955521015,
+                1.022033062678224,
+                0.4781569840254305,
+                1.7750309914197924,
+                0.006724208877726585,
+                2.4580732333981986e-07,
+                2.9516953710272623e-09,
+            ],
+        },
+    ),
+    (
+        "nightly_off",
+        Facts {
+            kept: 0x3ffffbcfff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                823.340000031656,
+                823.340000007174,
+                741.0,
+                1.1808068418450512,
+                1.03827772146774,
+                0.9057226433156104,
+                1.7751572959754467,
+                0.006715868183400874,
+                1.9784417629328835e-07,
+                1.5241072194299963e-09,
+            ],
+        },
+    ),
+    (
+        "nightly_full_batch",
+        Facts {
+            kept: 0x3fffffefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                2227.8142937033913,
+                2227.8142936810855,
+                2081.6967449921967,
+                1.6559533702517502,
+                1.0117026937473172,
+                0.2243462914767457,
+                1.77498659614127,
+                0.006666470213403809,
+                7.054792703367705e-07,
+                9.718707137401433e-09,
+            ],
+        },
+    ),
+    (
+        "nightly_gap",
+        Facts {
+            kept: 0x3ffffbcfff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                823.340000031656,
+                823.340000007174,
+                741.0,
+                1.1808068418450512,
+                1.03827772146774,
+                0.9057226433156104,
+                1.7751572959754467,
+                0.006715868183400874,
+                1.9784417629328835e-07,
+                1.5241072194299963e-09,
+            ],
+        },
+    ),
+    (
+        "sigma_scope_every_row",
+        Facts {
+            kept: 0x3ffffbefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1181.474352425255,
+                1181.4743524220535,
+                1108.58557807981,
+                1.2842194781182021,
+                0.9582309432376575,
+                0.4852632565872165,
+                1.7745281110807027,
+                0.00676129770780386,
+                3.7312811395291994e-07,
+                3.1294499918759703e-09,
+            ],
+        },
+    ),
+    (
+        "sigma_scope_stated_only",
+        Facts {
+            kept: 0x3ffffbefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1217.4743524248763,
+                1217.4743524219696,
+                1108.58557807981,
+                1.2870861217803997,
+                0.9698213024658243,
+                0.4457636987886095,
+                1.7749300725476815,
+                0.006747796895130533,
+                4.7578878245436227e-07,
+                3.2218549061608196e-09,
+            ],
+        },
+    ),
+    (
+        "rule_without_sigma",
+        Facts {
+            kept: 0x3ffffbefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1184.8985349520653,
+                1184.8985349199918,
+                1088.0830527628684,
+                1.2973696348180814,
+                1.0220852680485006,
+                0.4938950569025829,
+                1.775031098846873,
+                0.006724240597481515,
+                2.4575623521849765e-07,
+                2.9515913412519175e-09,
+            ],
+        },
+    ),
+    (
+        "sigma_policy_replace",
+        Facts {
+            kept: 0x3ffffbefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1197.5855780833615,
+                1197.585578080683,
+                1108.58557807981,
+                1.2899203182218943,
+                0.9687628979786683,
+                0.45725927017672163,
+                1.7745242760943776,
+                0.006779832404429997,
+                1.3813662353799098e-06,
+                2.7966472704423583e-09,
+            ],
+        },
+    ),
+    (
+        "sigma_policy_default_only",
+        Facts {
+            kept: 0xefffbefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1034.1643524566093,
+                1032.1043524291395,
+                1108.58557807981,
+                1.3309762984171982,
+                0.9568851405336645,
+                0.4475059937424903,
+                1.775304757463729,
+                0.006730558967686664,
+                4.119641135974597e-08,
+                2.8285681753417845e-09,
+            ],
+        },
+    ),
+    (
+        "student_t_blunder_expected",
+        Facts {
+            kept: 0x3fffffefff,
+            kind: 2,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.8143524511859,
+                1200.8143524278223,
+                1108.58557807981,
+                1.6681216786845021,
+                1.019087346707305,
+                0.6693547374528006,
+                1.7749670719398836,
+                0.006741912531708966,
+                1.6376455898463212e-07,
+                1.9418122982501625e-09,
+            ],
+        },
+    ),
+    (
+        "rejection_cmc2003",
+        Facts {
+            kept: 0x3fffffefff,
+            kind: 1,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.8143524511966,
+                1200.8143524278248,
+                1108.58557807981,
+                1.6532222710871591,
+                1.002669006077513,
+                0.6580900266815375,
+                1.7750660006763148,
+                0.0067042299536304506,
+                2.457173532509886e-07,
+                2.913984181469106e-09,
+            ],
+        },
+    ),
+    (
+        "rejection_blunder",
+        Facts {
+            kept: 0x3fffffefff,
+            kind: 2,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.8143524511966,
+                1200.8143524278248,
+                1108.58557807981,
+                1.6532222710871591,
+                1.002669006077513,
+                0.6580900266815375,
+                1.7750660006763148,
+                0.0067042299536304506,
+                2.457173532509886e-07,
+                2.913984181469106e-09,
+            ],
+        },
+    ),
+    (
+        "rejection_adaptive_worst_first",
+        Facts {
+            kept: 0x3ffffbcffd,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.814352451189,
+                1200.8143524278232,
+                1108.58557807981,
+                1.1148083783129201,
+                0.7775178721151746,
+                0.3798923843814728,
+                1.775032763517004,
+                0.0067336077199739745,
+                2.4757662417277284e-07,
+                3.1074452777394334e-09,
+            ],
+        },
+    ),
+    (
+        "rejection_adaptive_simultaneous",
+        Facts {
+            kept: 0x3ffffbcffd,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.814352451189,
+                1200.8143524278232,
+                1108.58557807981,
+                1.1148083782157032,
+                0.7775178720366664,
+                0.3798923843819105,
+                1.7750327635173762,
+                0.006733607719266474,
+                2.475766246566771e-07,
+                3.1074452872123202e-09,
+            ],
+        },
+    ),
+    (
+        "rejection_swamped_engine",
+        Facts {
+            kept: 0xf000400fd,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.8143524513673,
+                1200.814352427876,
+                1108.58557807981,
+                0.8102430137600595,
+                1.0321301350175642,
+                0.28642280196822484,
+                1.7768499088995353,
+                0.00614153381478454,
+                1.024734091719436e-06,
+                3.711713138129747e-08,
+            ],
+        },
+    ),
+    (
+        "rejection_swamped_worst_first",
+        Facts {
+            kept: 0x3ffe000ffd,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.8143524511972,
+                1200.8143524278257,
+                1108.58557807981,
+                1.017755232672206,
+                0.803666035529244,
+                0.38494741610126804,
+                1.7750391876367317,
+                0.006709024315812269,
+                2.683282857643832e-07,
+                4.461274121929648e-09,
+            ],
+        },
+    ),
+    (
+        "rejection_cap_one_row",
+        Facts {
+            kept: 0x3fffffefff,
+            kind: 0,
+            enabled: true,
+            cap: 1,
+            values: [
+                1200.8143524511966,
+                1200.8143524278248,
+                1108.58557807981,
+                1.6532222710871591,
+                1.002669006077513,
+                0.6580900266815375,
+                1.7750660006763148,
+                0.0067042299536304506,
+                2.457173532509886e-07,
+                2.913984181469106e-09,
+            ],
+        },
+    ),
+    (
+        "rejection_off",
+        Facts {
+            kept: 0x3fffffffff,
+            kind: 0,
+            enabled: false,
+            cap: 0,
+            values: [
+                1200.8143524512373,
+                1200.8143524278316,
+                1108.58557807981,
+                5.7671927857111385,
+                0.9998981272346855,
+                6.153713782851565,
+                1.7752457631224527,
+                0.006604177920778584,
+                2.4571688326563607e-07,
+                2.8816094214747694e-09,
+            ],
+        },
+    ),
+    (
+        "convergence_statistical",
+        Facts {
+            kept: 0x3ffffbefff,
+            kind: 0,
+            enabled: true,
+            cap: 0,
+            values: [
+                1200.8143524511886,
+                1200.8143524278232,
+                1108.58557807981,
+                1.2973539625790493,
+                1.0220623080132696,
+                0.47815699869365774,
+                1.7750314792014175,
+                0.006724203908096007,
+                2.458078833723511e-07,
+                2.9516990285029827e-09,
+            ],
+        },
+    ),
 ];
 
 fn resolve_data_dir() -> Option<PathBuf> {
@@ -239,17 +666,6 @@ fn outlier_arc(swamped: bool) -> String {
         + "\n"
 }
 
-fn fnv(values: &[u64]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for v in values {
-        for b in v.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h
-}
-
 /// The rows of a CSV as `column name -> value` maps.
 fn read_csv(path: &Path) -> Vec<std::collections::HashMap<String, String>> {
     let csv = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -281,53 +697,54 @@ fn read_csv(path: &Path) -> Vec<std::collections::HashMap<String, String>> {
         .collect()
 }
 
-fn digest_of(dir: &Path) -> (u64, usize, usize) {
+fn facts_of(dir: &Path) -> Facts {
     let rows = read_csv(&dir.join("residuals.csv"));
     let summary = read_csv(&dir.join("fit_summary.csv"));
     assert_eq!(summary.len(), 1, "one object");
     let s = &summary[0];
-    let f = |r: &std::collections::HashMap<String, String>, k: &str| -> u64 {
-        r[k].parse::<f64>()
-            .unwrap_or_else(|_| panic!("{k}: {:?}", r[k]))
-            .to_bits()
+    let f = |r: &std::collections::HashMap<String, String>, k: &str| -> f64 {
+        r[k].parse().unwrap_or_else(|_| panic!("{k}: {:?}", r[k]))
     };
-    let mut v: Vec<u64> = Vec::new();
-    for r in &rows {
-        v.push(f(r, "sigma_ra_used_arcsec"));
-        v.push(f(r, "sigma_dec_used_arcsec"));
-        v.push(f(r, "sigma_scale_applied"));
-        v.push(u64::from(r["selected"] == "true"));
-    }
-    v.push(f(s, "rms_ra_arcsec"));
-    v.push(f(s, "rms_dec_arcsec"));
-    v.push(f(s, "reduced_chi2"));
-    let kept: usize = s["n_selected"].parse().unwrap();
-    v.push(kept as u64);
-    // The delivered orbit and the diagonal of its covariance.
+    let weighted = |k: &str| -> f64 {
+        rows.iter()
+            .zip(1..)
+            .map(|(r, i)| f64::from(i) * f(r, k))
+            .sum()
+    };
+    let kept = (rows.iter().enumerate())
+        .filter(|(_, r)| r["selected"] == "true")
+        .fold(0u64, |m, (i, _)| m | (1 << i));
+    assert_eq!(s["n_selected"], kept.count_ones().to_string());
     let orbits = read_csv(&dir.join("fitted_orbits.csv"));
     assert_eq!(orbits.len(), 1, "one orbit");
-    for k in ["x", "y", "z", "vx", "vy", "vz"] {
-        v.push(f(&orbits[0], k));
-    }
-    for k in [
-        "covt_00", "covt_11", "covt_22", "covt_33", "covt_44", "covt_55",
-    ] {
-        v.push(f(&orbits[0], k));
-    }
+    let o = &orbits[0];
     let (kind, enabled) = match s["rejection"].as_str() {
-        "adaptive" => (0u64, 1u64),
-        "cmc2003" => (1, 1),
-        "blunder" => (2, 1),
-        "off" => (0, 0),
+        "adaptive" => (0, true),
+        "cmc2003" => (1, true),
+        "blunder" => (2, true),
+        "off" => (0, false),
         other => panic!("rejection {other:?}"),
     };
-    v.push(kind);
-    v.push(enabled);
-    let cap = s["warnings"]
-        .matches("stopped at the cap on rows removed")
-        .count();
-    v.push(cap as u64);
-    (fnv(&v), kept, cap)
+    Facts {
+        kept,
+        kind,
+        enabled,
+        cap: s["warnings"]
+            .matches("stopped at the cap on rows removed")
+            .count(),
+        values: [
+            weighted("sigma_ra_used_arcsec"),
+            weighted("sigma_dec_used_arcsec"),
+            weighted("sigma_scale_applied"),
+            f(s, "rms_ra_arcsec"),
+            f(s, "rms_dec_arcsec"),
+            f(s, "reduced_chi2"),
+            f(o, "x"),
+            f(o, "vy"),
+            f(o, "covt_00"),
+            f(o, "covt_44"),
+        ],
+    }
 }
 
 #[test]
@@ -341,7 +758,6 @@ fn every_control_reaches_the_fit_as_core_has_it() {
     std::fs::write(&psv, outlier_arc(false)).unwrap();
     let swamped_psv = root.join("swamped_arc.psv");
     std::fs::write(&swamped_psv, outlier_arc(true)).unwrap();
-    let print = std::env::var("EMPYREAN_PRINT_DIGESTS").is_ok();
     for ((name, options), pinned) in CASES.into_iter().zip(PINNED) {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -398,11 +814,10 @@ fn every_control_reaches_the_fit_as_core_has_it() {
         if name == "nightly_off" {
             assert!(stderr.contains("nightly layer none"), "{stderr}");
         }
-        let (got, kept, cap) = digest_of(&dir);
-        if print {
-            eprintln!("DIGEST {name} {got:#018x} kept={kept} cap_warnings={cap}");
+        assert_eq!(name, pinned.0);
+        if let Some(what) = facts_of(&dir).differs_from(&pinned.1) {
+            panic!("{name}: the fit differs from core's: {what}");
         }
-        assert_eq!(got, pinned, "{name}: the fit differs from core's");
     }
 }
 

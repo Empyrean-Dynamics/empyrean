@@ -1,6 +1,6 @@
 {
   "title": "empyrean",
-  "description": "Uncertainty-first orbit propagation, ephemeris generation, orbit determination, and dynamical event detection for asteroids and comets, powered by automatic differentiation. Empyrean propagates full state covariance through close approaches and encounters (linear, second-order, sigma-point, and Monte Carlo methods), detects close approaches, impacts, captures, and occultation events inline during integration, and fits orbits from optical and radar astrometry.",
+  "description": "Uncertainty-first orbit propagation, ephemeris generation, orbit determination, and dynamical event detection for asteroids and comets, powered by automatic differentiation. Empyrean propagates full state covariance through close approaches and encounters (first-order, second-order, sigma-point, Gaussian-mixture, and Monte Carlo methods, or one picked per row), detects close approaches, impacts, captures, atmospheric entries, and eclipses inline during integration, and fits orbits from optical and radar astrometry.",
   "creators": [
     {
       "name": "Moeyens, Joachim",

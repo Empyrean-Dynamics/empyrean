@@ -1224,6 +1224,15 @@ that are new in this release are `#[non_exhaustive]`.
   measurement backed; they state what the standard model includes. The
   `npx skills add` line in the README and the agents page installs from the
   `release` branch, so the installed skill documents the released version.
+- The agent skill and the Context7 rules told an agent to leave
+  `uncertainty_method` unset "for the automatic choice". Unset means first order,
+  as it did in 0.11.0; they now say so, and say when to ask for `auto`. They also
+  say that an optical observation must state its `mode`, and no longer send an
+  impact probability to JPL Horizons for comparison, which does not give one.
+- The API reference lists every public name again, with the readers and writers of
+  `empyrean.io`; 43 of the result and option types new in 0.12.0 were missing from
+  it and from the index a coding agent reads. Each class in that index now carries
+  a whole sentence, where it used to stop at the docstring's first line.
 - The coding-agent plugin is ready for the plugin directory, which reads the
   `plugins/empyrean` folder on the `release` branch and refuses scripts and data
   files from most publishers. The plugin's eval suite moves out of the folder to

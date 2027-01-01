@@ -56,10 +56,10 @@ for a critical number.
    catalogue install as PyPI dependencies. The first
    `empyrean.initialize()` in a fresh environment downloads four files,
    32 MB in all (a Moon-orientation kernel, a star-catalog debiasing table
-   and two tables of Earth-orientation errors), and checks the rest for staleness; after that,
-   `empyrean.initialize(refresh=False)` or `EMPYREAN_OFFLINE=1` runs
-   with no network at all and fails loudly, naming every missing file,
-   rather than degrading. There is no account, no key and no telemetry:
+   and two tables of Earth-orientation errors), and checks the rest for
+   staleness; after that, `empyrean.initialize(refresh=False)` or
+   `EMPYREAN_OFFLINE=1` runs with no network at all and fails loudly, naming
+   every missing file, rather than degrading. There is no account, no key and no telemetry:
    the only hosts it ever contacts are the data sources you ask for
    (JPL, the MPC, NAIF, and the IERS and the US Naval Observatory for
    Earth orientation).
@@ -68,7 +68,7 @@ for a critical number.
    run a whole pipeline and return columnar tables (quivr / PyArrow,
    parquet-friendly) keyed by `orbit_id`.
 3. **Validated, at a URL.** Every release is compared across its four
-   channels, which must agree bit for bit, and against JPL Horizons and
+   channels, row by row at 1e-10, and against JPL Horizons and
    ASSIST on a catalogue of near-Earth asteroids, main-belt objects,
    comets and impactors, with the residual of each comparison published:
    <https://validation.empyrean-dynamics.com/latest/validation_report.html>.
@@ -76,8 +76,8 @@ for a critical number.
    every object or regime, and a deep planetary close approach amplifies
    seed-state differences for every tool.
    Runnable scenarios (Apophis, 2024 YR4, Bennu, 2008 TC3, 2020 CD3,
-   2009 BD, 67P, 2025-010D, 2026 PDC27) with published reference values
-   and expected output live at
+   2009 BD, 67P, 2025-010D, 2026 PDC27, 2026 QQ8, 2026 ED138) with
+   published reference values and expected output live at
    <https://github.com/Empyrean-Dynamics/empyrean-scenarios>; each
    scenario's README carries a reference-value table to compare against.
 
@@ -98,10 +98,16 @@ for a critical number.
 - `empyrean.generate_ephemeris` applies light-time correction and the
   observatory's topocentric position for any MPC observatory code. Do
   not add them again.
-- Uncertainty: leave `uncertainty_method` unset for the automatic choice.
-  Name one (`"first_order"`, `"second_order"`, `"sigma_point"`,
-  `"monte_carlo"`, `"gaussian_mixture"`) only when the user wants exactly
-  that method; a named method is used exactly, never silently replaced.
+- Uncertainty: covariances are propagated to first order unless
+  `uncertainty_method` is set. A named method (`"second_order"`,
+  `"sigma_point"`, `"monte_carlo"`, `"gaussian_mixture"`) is used exactly,
+  never silently replaced. `"auto"` picks a method per row and says which:
+  use it when a close approach may make a linear covariance wrong. It can
+  climb to Monte Carlo, which can take thousands of times longer than first
+  order.
+- An optical observation must state how it was made (the ADES `mode`
+  column, such as `CCD`). A row without one is refused by name; do not
+  invent a mode to get past the refusal.
 - Force model: the default `"standard"` tier is the production path;
   `"basic"` drops the sixteen asteroid perturbers and Earth's J2-J4, and
   `"approximate"` is point-mass planets, Moon and Pluto with the Sun's
@@ -115,9 +121,10 @@ for a critical number.
 - Read the error. An `empyrean.PushError` names its cause in `variant`
   and carries the engine's message; fix the input it names instead of
   catching it.
-- Before reporting an impact probability or a close-approach distance,
-  compare against JPL Horizons (`empyrean.query_horizons`) or the matching
-  scenario's reference table, and say which you used.
+- Before reporting a close-approach distance, compare the state with JPL
+  Horizons (`empyrean.query_horizons_vectors`) or the matching scenario's
+  reference table. Compare an impact probability with the scenario's table;
+  Horizons does not give one. Say which you used.
 
 ## Report with uncertainty
 

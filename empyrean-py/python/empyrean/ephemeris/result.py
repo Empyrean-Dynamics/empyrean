@@ -128,9 +128,9 @@ class Ephemeris(qv.Table):
 
 
 class EphemerisFailure(enum.IntEnum):
-    """Why one orbit of an ephemeris batch failed: the engine's
-    ``EMPYREAN_EPHEMERIS_FAILURE_*`` classification, named.
+    """Why one orbit of an ephemeris batch failed.
 
+    The members name the engine's ``EMPYREAN_EPHEMERIS_FAILURE_*`` codes.
     The value is the ``error_code`` of the failed row of
     :attr:`EphemerisResult.status`; read it through
     :meth:`EphemerisResult.failure`. A propagation batch's failures are a

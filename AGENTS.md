@@ -33,10 +33,10 @@ using the package rather than changing it, you want the skill instead:
   under `plugins/empyrean/skills/empyrean/references/`, and writes `llms.txt`, `llms-full.txt` and
   a plain-Markdown copy of every page into the HTML output. Never edit the
   generated files by hand; `pytest` fails when they are stale.
-- Versions are set together, by the maintainer, in the four `Cargo.toml`
-  files, `empyrean-py/pyproject.toml`, `CITATION.cff` and
-  `plugins/empyrean/.claude-plugin/plugin.json`; `prepare-release.yml` verifies they agree
-  before a tag. Never bump a version as part of another change.
+- Versions are set together, by the maintainer, with
+  `scripts/set-version.py`, which writes every file that states one.
+  `scripts/check-versions.py` compares them all, and CI runs it. Never bump a
+  version as part of another change, and never edit one by hand.
 - The `release` branch is written only by the release workflow, which
   fast-forwards it to a final tag once PyPI and crates.io have both
   published; the plugin marketplace entry and Anthropic's plugin directory

@@ -21,6 +21,10 @@
   ],
   "previousVersions": [
     {
+      "tag": "v0.11.0",
+      "title": "0.11.0"
+    },
+    {
       "tag": "v0.10.0",
       "title": "0.10.0"
     }
@@ -38,8 +42,11 @@
     "One call per task: empyrean.propagate, empyrean.generate_ephemeris, empyrean.determine, empyrean.compute_impact_probabilities each run a whole pipeline and return columnar tables keyed by orbit_id.",
     "Epochs carry their time scale: Epochs.from_mjd(..., scale='tdb'), Epochs.from_iso(..., scale='utc').",
     "Outputs default to EclipticJ2000, heliocentric, MJD TDB; convert with transform_coordinates, never by hand.",
-    "Leave uncertainty_method unset for the automatic choice; a named method (first_order, second_order, sigma_point, monte_carlo, gaussian_mixture) is used exactly and never silently replaced.",
-    "Before reporting an impact probability or close-approach distance, compare it against JPL Horizons (empyrean.query_horizons) or the empyrean-scenarios reference tables.",
+    "Covariances are propagated to first order unless uncertainty_method is set; a named method (second_order, sigma_point, monte_carlo, gaussian_mixture) is used exactly and never silently replaced.",
+    "uncertainty_method='auto' picks a method per row and is the choice when a close approach may make a linear covariance wrong; it can climb to Monte Carlo, which can take thousands of times longer.",
+    "An optical observation must state how it was made (the ADES mode column, such as CCD); a row without one is refused by name.",
+    "Before reporting a close-approach distance, compare the state with JPL Horizons (empyrean.query_horizons_vectors) or the empyrean-scenarios reference tables.",
+    "Before reporting an impact probability, compare it with the empyrean-scenarios reference tables; Horizons does not give one.",
     "The scenario reference tables are at https://github.com/Empyrean-Dynamics/empyrean-scenarios.",
     "Cite the live validation report: https://validation.empyrean-dynamics.com/latest/validation_report.html",
     "Report every number with its sigma and the method that produced it."

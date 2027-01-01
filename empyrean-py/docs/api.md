@@ -40,6 +40,33 @@
    empyrean.version_string
 ```
 
+### Reading and writing result files
+
+```{eval-rst}
+.. autosummary::
+   :toctree: _generated
+   :nosignatures:
+
+   empyrean.io.read_orbits_parquet
+   empyrean.io.read_orbits_json
+   empyrean.io.read_orbits_csv
+   empyrean.io.read_events_parquet
+   empyrean.io.read_events_json
+   empyrean.io.read_events_csv
+   empyrean.io.write_orbits_parquet
+   empyrean.io.write_orbits_json
+   empyrean.io.write_orbits_csv
+   empyrean.io.write_events_parquet
+   empyrean.io.write_events_json
+   empyrean.io.write_events_csv
+   empyrean.io.write_ephemeris_parquet
+   empyrean.io.write_ephemeris_json
+   empyrean.io.write_ephemeris_csv
+   empyrean.io.write_residuals_parquet
+   empyrean.io.write_residuals_json
+   empyrean.io.write_residuals_csv
+```
+
 ## Coordinates & orbits
 
 ```{eval-rst}
@@ -59,6 +86,8 @@
    empyrean.KeplerianOrbits
    empyrean.CometaryOrbits
    empyrean.SphericalOrbits
+   empyrean.TransformResult
+   empyrean.TransformedCoordinates
    empyrean.NonGravParams
    empyrean.PhotometricParams
    empyrean.SRPParams
@@ -104,6 +133,7 @@
 
    empyrean.PropagationConfig
    empyrean.PropagationResult
+   empyrean.PropagationWarnings
    empyrean.OrbitStatuses
    empyrean.OrbitOutcome
    empyrean.MixtureChains
@@ -116,6 +146,9 @@
    empyrean.ForceModelTier
    empyrean.UncertaintyMethod
    empyrean.Auto
+   empyrean.AutoDecisions
+   empyrean.AutoRowBases
+   empyrean.AutoWindows
    empyrean.SigmaPoint
    empyrean.MonteCarlo
    empyrean.EventConfig
@@ -133,6 +166,7 @@
    empyrean.ShadowEntries
    empyrean.ShadowExits
    empyrean.CovarianceRegimeChanges
+   empyrean.EncounterPoints
 ```
 
 ### Tagged covariance
@@ -181,6 +215,7 @@ blocks alongside the 6×6 state block.
    empyrean.Ephemeris
    empyrean.EphemerisConfig
    empyrean.EphemerisResult
+   empyrean.EphemerisFailure
 ```
 
 ## Impact probability and B-plane
@@ -191,7 +226,9 @@ blocks alongside the 6×6 state block.
    :nosignatures:
 
    empyrean.ImpactProbabilities
+   empyrean.ImpactProbabilityResult
    empyrean.BPlanes
+   empyrean.BPlaneResult
 ```
 
 ## Observation planning
@@ -206,6 +243,15 @@ blocks alongside the 6×6 state block.
    empyrean.PlanMetrics
    empyrean.PlanCandidates
    empyrean.PlanEphemeris
+   empyrean.PlanBranchGain
+   empyrean.PlanSurvival
+   empyrean.PlanPossibleDestruction
+   empyrean.PlanProduct
+   empyrean.PlanningWarning
+   empyrean.DetectionInformation
+   empyrean.SurvivalCensus
+   empyrean.SurvivalWindow
+   empyrean.EscalationTrigger
 ```
 
 ### Planning configuration
@@ -252,6 +298,8 @@ blocks alongside the 6×6 state block.
    empyrean.eigenvector_max_6x6
    empyrean.split_gaussian
    empyrean.MixtureComponent
+   empyrean.GaussianSplitError
+   empyrean.GaussianSplitRefusal
 ```
 
 ## Sensitivity
@@ -284,10 +332,18 @@ blocks alongside the 6×6 state block.
    empyrean.DetermineResult
    empyrean.DetermineResults
    empyrean.DetermineFailure
+   empyrean.DetermineFailedError
+   empyrean.Delivery
+   empyrean.ODWarning
+   empyrean.PossibleDestruction
+   empyrean.AlternateSolution
    empyrean.EvaluateResult
    empyrean.ObservationResults
    empyrean.ResidualSummary
    empyrean.FitSummary
+   empyrean.WeightingUsed
+   empyrean.NightlyUsed
+   empyrean.AutoRowBasis
    empyrean.BandStat
    empyrean.AcceptabilityReport
    empyrean.GateRecord
@@ -307,6 +363,13 @@ blocks alongside the 6×6 state block.
    empyrean.NonGravModelComparison
    empyrean.NonGravModelFamilyScore
    empyrean.NonGravModelVerdict
+   empyrean.NonGravSelection
+   empyrean.NonGravCandidate
+   empyrean.CandidateModel
+   empyrean.CaptureCheck
+   empyrean.RadialTest
+   empyrean.MagnitudeCheck
+   empyrean.CrAreaToMass
    empyrean.ObservationFamily
    empyrean.LadderMerge
    empyrean.LadderMergeKind
@@ -349,6 +412,8 @@ blocks alongside the 6×6 state block.
    empyrean.WeightingLayer
    empyrean.WeightingLayerKind
    empyrean.NightlyScope
+   empyrean.NightlyScheme
+   empyrean.SigmaScope
    empyrean.WeightingPreset
    empyrean.SigmaPolicy
    empyrean.DebiasingConfig
@@ -356,6 +421,10 @@ blocks alongside the 6×6 state block.
    empyrean.StationRADecConfig
    empyrean.RejectionConfig
    empyrean.RejectionKind
+   empyrean.RejectionSchedule
+   empyrean.NoiseModel
+   empyrean.NoiseLaw
+   empyrean.CovarianceInformation
    empyrean.SolveForParams
    empyrean.SolveFor
    empyrean.ParamDisposition
@@ -375,6 +444,7 @@ blocks alongside the 6×6 state block.
    :nosignatures:
 
    empyrean.KernelCoverageError
+   empyrean.AdesParseError
    empyrean.PushError
    empyrean.PushErrorVariant
 ```

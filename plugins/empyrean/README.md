@@ -29,17 +29,17 @@ The package the skill documents is installed by the agent from PyPI
 CLI wrappers are BSD-3-Clause; the engine they call ships inside the wheel
 as a prebuilt, proprietary binary. The package contacts only the data
 sources a task asks for (JPL, the Minor Planet Center, NAIF, and the IERS and
-the US Naval Observatory for Earth orientation): there is no
-account, no key and no telemetry. The first call in a fresh environment
-downloads four files, 32 MB over the network and 59 MB on disk (a Moon-orientation
-kernel, a star-catalog debiasing table and two tables of Earth-orientation
-errors); with `EMPYREAN_OFFLINE=1` it
-runs with no network at all and fails loudly rather than degrading.
+the US Naval Observatory for Earth orientation): there is no account, no key
+and no telemetry. The first call in a fresh environment downloads four files,
+32 MB over the network and 59 MB on disk (a Moon-orientation kernel, a
+star-catalog debiasing table and two tables of Earth-orientation errors);
+with `EMPYREAN_OFFLINE=1` it runs with no network at all and fails loudly
+rather than degrading.
 
 ## Validation
 
-Every release is compared across its four channels, which must agree bit
-for bit, and against JPL Horizons and ASSIST on a catalogue of near-Earth
+Every release is compared across its four channels, row by row at 1e-10,
+and against JPL Horizons and ASSIST on a catalogue of near-Earth
 asteroids, main-belt objects, comets and impactors, with the residual of
 each comparison published at
 <https://validation.empyrean-dynamics.com/latest/validation_report.html>.

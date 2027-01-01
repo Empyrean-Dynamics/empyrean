@@ -3,17 +3,24 @@
 # Blank lines and `#` comments are ignored.
 #
 # SCOPE: the Rust wrapper channel only. This file records what `empyrean/src`
-# leaves unconsumed — nothing here says anything about the Python binding or
+# leaves unconsumed; nothing here says anything about the Python binding or
 # the CLI, and tests/capability_parity.rs scans no source root but this one.
 # A symbol wired in the wrapper and forgotten in another channel passes.
 #
 # This list is REVERSE-ENFORCED by tests/capability_parity.rs: an entry whose
 # symbol has since been wrapped fails the gate so the stale line is removed,
 # and an entry naming a symbol that is not in tests/abi_surface.txt fails too.
-# A reason is mandatory — the point of the list is the recorded decision, not
+# A reason is mandatory: the point of the list is the recorded decision, not
 # the exemption.
 #
 # Adding a line here is a decision to ship an export with no higher-layer
 # consumer. Prefer wiring the wrapper.
 
 empyrean_abi_version | The load-time ABI handshake, consumed inside empyrean-sys itself (`src/lib.rs`, `lib()`): the engine's reported ABI version is compared against `EMPYREAN_ABI_VERSION` the moment `libempyrean` opens, because `dlsym` matches on symbol name only and a mismatched engine would otherwise read arguments through the wrong shape. Wrapping it in the safe layer would expose a check that has already run and cannot fail by the time a caller could reach it.
+empyrean_time_scale_parse | the wrapper's `TimeScale` is a Rust enum and parses its own names; the C parser serves C callers
+empyrean_time_scale_name | the wrapper's `TimeScale` renders its own names; the C name function serves C callers
+empyrean_get_observers | the wrapper asks for observers through `empyrean_get_observers_at`, which with no epoch scales is this call; the one without scales serves C callers
+empyrean_od_config_default | C-only: the Rust, Python and command-line channels send the same values from their own defaults, pinned field by field by the_c_initialiser_is_what_the_wrapper_sends
+empyrean_propagation_config_default | C-only: see empyrean_od_config_default
+empyrean_ephemeris_config_default | C-only: see empyrean_od_config_default
+empyrean_planning_config_default | C-only: see empyrean_od_config_default

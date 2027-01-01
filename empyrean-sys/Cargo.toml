@@ -33,7 +33,7 @@ name = "empyrean_sys"
 
 [dependencies]
 # libempyrean is opened at run time by a resolved path, so the only requirement
-# on the host is the Rust toolchain — no install_name_tool / patchelf / rpath.
+# on the host is the Rust toolchain; no install_name_tool / patchelf / rpath.
 libloading = "0.8"
 # Used (on unix) to locate the engine library next to the currently loaded
 # module via `dladdr`, so prebuilt artifacts (e.g. Python wheels that bundle the

@@ -191,7 +191,7 @@ pub fn open_as(path: &Path, format: Format) -> Result<Box<dyn RowSource>, ShowEr
 ///
 /// The directory listing wants a row count for every artifact, and for a
 /// multi-gigabyte CSV counting them means reading the whole file. Past a
-/// size threshold the count is extrapolated from a sample instead — and
+/// size threshold the count is extrapolated from a sample instead, and
 /// says so, with a `~`, rather than presenting a guess as a fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCount {

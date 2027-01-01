@@ -126,7 +126,7 @@ class TestNaifConversion:
 
     def test_outer_planet_body_centers_rejected(self):
         # NAIF 499 etc. are body-center codes that DE440 doesn't ship
-        # segments for. Don't silently accept them — they were a real
+        # segments for. Don't silently accept them; they were a real
         # source of pre-existing bugs.
         with pytest.raises(ValueError):
             origin_to_naif(Origin.from_string("non-existent body"))

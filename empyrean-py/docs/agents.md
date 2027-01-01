@@ -31,12 +31,10 @@ or copy `plugins/empyrean/skills/empyrean/` into your project's `.agents/skills/
 
 ::::
 
-The `release` branch carries the skill for the latest final release, and
-`main` carries the next version, release candidates included. The Claude
-Code install reads `release`; the other agents read `main`. The release
-workflow fast-forwards `release` to each final tag, so the skill the
-Claude Code install reads documents the latest final release, 0.11.0, and
-the matching package installs with `pip install empyrean`.
+Both installs read the `release` branch, which the release workflow
+fast-forwards to each final tag. The installed skill therefore documents the
+latest final release, the version `pip install empyrean` installs. `main`
+carries the skill of the next version, release candidates included.
 
 Once installed, the agent loads the skill's description at the start of
 a session and its body when a task matches; nothing is sent anywhere.
@@ -76,7 +74,7 @@ before anything else:
    keyword away ({doc}`cookbook/data-setup`);
 2. each task is one call ({doc}`index`);
 3. every release is validated against JPL Horizons and ASSIST
-   ({doc}`reference/validation`), and nine runnable
+   ({doc}`reference/validation`), and runnable
    [scenarios](https://github.com/Empyrean-Dynamics/empyrean-scenarios)
    carry reference values to check a result against.
 
@@ -93,8 +91,8 @@ An agent's result is checked the same way a person's is:
 - **Close approaches, fits and impact probabilities** against the
   reference-value table in the matching scenario's README
   (Apophis, 2024 YR4, Bennu, 2008 TC3, 2020 CD3, 2009 BD, 67P,
-  2025-010D, 2026 PDC27), each of which also runs end to end in Python
-  and Rust.
+  2025-010D, 2026 PDC27, 2026 QQ8, 2026 ED138), each of which also runs
+  end to end in Python and Rust.
 - **The release itself** against the live
   [validation report](https://validation.empyrean-dynamics.com/latest/validation_report.html),
   which compares all four channels with each other and with JPL Horizons

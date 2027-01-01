@@ -1,7 +1,7 @@
 """Tests for the provenance-tagged covariance readback.
 
 ``propagate(..., tagged_covariance=True)`` surfaces villeneuve's
-resolved-kind, provenance-tagged covariance at every output epoch —
+resolved-kind, provenance-tagged covariance at every output epoch,
 the honest covariance distinct from the bare linear ``Φ Σ₀ Φᵀ`` mapping
 on the propagated states. These tests pin:
 
@@ -143,7 +143,7 @@ def test_tagged_covariance_no_input_covariance() -> None:
     assert len(tc) == n
     assert not any(tc.has_tagged.to_pylist())
 
-    # The per-orbit series request is refused BY NAME — never an empty series.
+    # The per-orbit series request is refused BY NAME, never an empty series.
     # A joint-less orbit carries no tagged covariance, and fabricating a
     # zero-filled series from it would read as a supplied zero covariance.
     with pytest.raises(ValueError, match="no input covariance"):

@@ -1,4 +1,4 @@
-//! Orbit batch I/O — read + write across parquet, JSON, and CSV.
+//! Orbit batch I/O: read + write across parquet, JSON, and CSV.
 
 use std::ffi::{CStr, CString};
 use std::path::Path;
@@ -103,12 +103,12 @@ fn batch_to_ffi(
         })
         .collect();
     let _ = n;
-    // `orbit_keep` owns every orbit's heap allocations — critically the packed
+    // `orbit_keep` owns every orbit's heap allocations, critically the packed
     // joint's triangle `Vec`, into which `EmpyreanOrbit::covariance.tri` holds a
     // borrowed raw pointer. It MUST be returned and held across the C call: the
     // id / object `CString`s are kept alive below, but if the orbit keepalive is
-    // dropped here the triangle is freed and the writer reads a dangling pointer
-    // — the state block then comes back as garbage that disagrees with the
+    // dropped here the triangle is freed and the writer reads a dangling pointer;
+    // the state block then comes back as garbage that disagrees with the
     // inline flat 6×6 and the orbit-write guard refuses the (now contradictory)
     // pair. Since 0.11.0 the JSON writer reads the joint triangle too (it
     // carries the full packed joint), so the keepalive is load-bearing for all
@@ -131,7 +131,7 @@ pub(crate) fn ffi_batch_to_owned(batch: &empyrean_sys::EmpyreanOrbitBatch) -> Re
     let mut object_ids = Vec::with_capacity(n);
     for i in 0..n {
         let ffi_orbit = unsafe { batch.orbits.add(i).read() };
-        orbits.push(ffi_orbit_to_owned(&ffi_orbit)?);
+        let mut orbit = ffi_orbit_to_owned(&ffi_orbit)?;
         let id_ptr = unsafe { *batch.orbit_ids.add(i) };
         let id = if id_ptr.is_null() {
             String::new()
@@ -140,7 +140,13 @@ pub(crate) fn ffi_batch_to_owned(batch: &empyrean_sys::EmpyreanOrbitBatch) -> Re
                 .to_string_lossy()
                 .into_owned()
         };
-        orbit_ids.push(id);
+        // A file carries the id beside the record, in the batch's own array;
+        // the orbit the file read gives back carries it too. Without it a
+        // run over that orbit reaches the engine unnamed and its warnings
+        // name the positional `orbit_0` instead of the id the file states.
+        if orbit.orbit_id.is_none() && !id.is_empty() {
+            orbit.orbit_id = Some(id.clone());
+        }
         let obj_ptr = if batch.object_ids.is_null() {
             std::ptr::null_mut()
         } else {
@@ -155,6 +161,13 @@ pub(crate) fn ffi_batch_to_owned(batch: &empyrean_sys::EmpyreanOrbitBatch) -> Re
                     .into_owned(),
             )
         };
+        // The object id rides the orbit as the orbit id does, so an orbit taken
+        // out of the batch (and handed to the next call) keeps its designation.
+        if orbit.object_id.is_none() {
+            orbit.object_id = obj.clone().filter(|s| !s.is_empty());
+        }
+        orbits.push(orbit);
+        orbit_ids.push(id);
         object_ids.push(obj);
     }
     Ok(OrbitBatch {
@@ -221,14 +234,14 @@ fn ffi_orbit_to_owned(o: &empyrean_sys::EmpyreanOrbit) -> Result<Orbit> {
         // SRP slot carried through from the C EmpyreanOrbit when present.
         srp: crate::orbit::SRPParams::from_ffi(o.srp_amrat, o.srp_cr, o.has_srp),
         // The orbit's covariance as one packed joint. The batch a read
-        // produces owns the triangle, so it is copied into an owned Vec here —
+        // produces owns the triangle, so it is copied into an owned Vec here;
         // the wrapper's `Orbit` outlives the batch it came from. A width-0
         // joint reads back as `None`.
         covariance: unsafe { crate::PackedJoint::from_ffi(&o.covariance) }?,
     })
 }
 
-// ── Read / write helpers — batch lifetime managed via FFI free ────
+// ── Read / write helpers: batch lifetime managed via FFI free ────
 
 fn read_orbits_via<F>(path: &Path, c_call: F) -> Result<OrbitBatch>
 where
@@ -327,7 +340,7 @@ mod push_code_tests {
 
     /// A well-formed state-only (width-6) Cartesian joint with a distinctive
     /// positive-definite diagonal, paired with the identical flat 6×6 on the
-    /// coordinate — exactly the shape a converging `determine` returns. The
+    /// coordinate, exactly the shape a converging `determine` returns. The
     /// flat view and the joint's state block agree by construction, so the
     /// orbit-write guard must accept the pair: any disagreement here is a
     /// distribution bug, not a contradictory caller input.
@@ -352,6 +365,7 @@ mod push_code_tests {
             functional: JointFunctional::State,
             provenance: JointProvenance::Derived,
             asserted_source: None,
+            expansion_index: None,
         };
         let state = CoordinateState::cartesian(
             Epoch::from_mjd_tdb(59000.0),
@@ -373,7 +387,7 @@ mod push_code_tests {
     /// writer read a freed triangle; the state block came back as garbage that
     /// disagreed with the inline flat 6×6, and the orbit-write guard aborted
     /// parquet and CSV (JSON then still serialized only the inline flat 6×6, so
-    /// it alone survived — since 0.11.0 the JSON writer reads the joint triangle
+    /// it alone survived; since 0.11.0 the JSON writer reads the joint triangle
     /// too, so it would abort the same way without the keepalive). With the
     /// keepalive held across the call, all three formats write and the parquet
     /// round-trips the joint's state block bit-for-bit (Cartesian: no angular
@@ -413,8 +427,8 @@ mod push_code_tests {
         let _ = std::fs::remove_file(&json);
     }
 
-    /// A malformed packed joint — `width = 6` but a triangle too short for it
-    /// (6 needs 21 doubles) — so the engine's ingestion refuses it with the
+    /// A malformed packed joint: `width = 6` but a triangle too short for it
+    /// (6 needs 21 doubles), so the engine's ingestion refuses it with the
     /// triangle-length wire code. Constructible through the safe API because
     /// `width` and `tri` are independent fields.
     fn orbit_with_short_triangle() -> Orbit {
@@ -433,6 +447,7 @@ mod push_code_tests {
             functional: JointFunctional::State,
             provenance: JointProvenance::Derived,
             asserted_source: None,
+            expansion_index: None,
         };
         Orbit::new(crate::CoordinateState::cartesian(
             crate::Epoch::from_mjd_tdb(59000.0),
@@ -444,16 +459,21 @@ mod push_code_tests {
         .with_covariance(joint)
     }
 
+    /// A path no other test, thread or process shares: the process id and a
+    /// counter that only grows. (A clock alone is not unique: the system clock
+    /// ticks in whole microseconds here, so two tests that start together can
+    /// draw the same value, and two writers on one file truncate each other.)
     fn tmp_path(ext: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("empyrean_push_{nanos}_{ext}.{ext}"))
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "empyrean_push_{}_{n}_{ext}.{ext}",
+            std::process::id()
+        ))
     }
 
-    /// 0.11.0: the JSON orbit format carries the FULL packed joint — the same
-    /// value parquet stores — at every width, and restores it bit-identically.
+    /// 0.11.0: the JSON orbit format carries the FULL packed joint, the same
+    /// value parquet stores, at every width, and restores it bit-identically.
     /// This writes a Cartesian joint (no angular scaling at any boundary, so
     /// the triangle is a pure copy) at widths 6, 7, 9 and 17, through
     /// `write_orbits_json` → `read_orbits_json`, and asserts `cov_tri` and
@@ -462,7 +482,7 @@ mod push_code_tests {
     #[test]
     fn json_round_trips_the_packed_joint_at_every_width() {
         use crate::AssertedSource;
-        // (width, present bitset, quality, provenance, asserted source) — the
+        // (width, present bitset, quality, provenance, asserted source); the
         // layouts span state-only, Marsden, and a full Marsden+DT+AMRAT+two
         // thrust segments joint, and the tags span derived / asserted-SBDB and
         // positive-definite / repaired so every tag has to carry through.
@@ -511,9 +531,15 @@ mod push_code_tests {
                 w,
                 "the layout popcount must imply width {width}"
             );
-            let tri: Vec<f64> = (0..w * (w + 1) / 2)
-                .map(|i| 1.0 + i as f64 * 0.25)
+            // A covariance (diagonally dominant, so positive definite): the
+            // reader derives the definiteness from the matrix and refuses a
+            // file whose stored quality contradicts it.
+            let mut tri: Vec<f64> = (0..w * (w + 1) / 2)
+                .map(|i| 1.0e-3 * (1.0 + i as f64 * 0.25))
                 .collect();
+            for d in 0..w {
+                tri[d * (d + 1) / 2 + d] = 10.0 + d as f64;
+            }
             let joint = PackedJoint {
                 layout: AxisLayout {
                     present,
@@ -527,6 +553,7 @@ mod push_code_tests {
                 functional: JointFunctional::State,
                 provenance,
                 asserted_source,
+                expansion_index: None,
             };
             let state = CoordinateState::cartesian(
                 Epoch::from_mjd_tdb(59000.0),
@@ -578,8 +605,8 @@ mod push_code_tests {
         }
     }
 
-    /// A JSON file written before 0.11.0 — carrying the removed flat 6×6
-    /// `covariance` field — is refused BY NAME on read through the wrapper,
+    /// A JSON file written before 0.11.0, carrying the removed flat 6×6
+    /// `covariance` field, is refused BY NAME on read through the wrapper,
     /// with a message naming the old shape. No silent acceptance, no shim.
     #[test]
     fn read_orbits_json_refuses_the_removed_flat_covariance_field() {
@@ -597,7 +624,7 @@ mod push_code_tests {
     /// A packed-joint wire refusal reaches every push boundary as the SAME
     /// typed variant: writing the malformed orbit to parquet and to CSV both
     /// fail with the same [`PushError`]. The engine validates the joint on
-    /// ingestion before either format serializes, so the two channels agree —
+    /// ingestion before either format serializes, so the two channels agree;
     /// the refusal is never collapsed to one generic code at one boundary and
     /// a different one at another.
     #[test]

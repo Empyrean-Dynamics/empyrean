@@ -1,4 +1,4 @@
-//! JSON row source — one record resident at a time.
+//! JSON row source: one record resident at a time.
 //!
 //! Handles both shapes that turn up in an output directory:
 //!
@@ -7,7 +7,7 @@
 //! * **newline-delimited** objects (JSONL / NDJSON).
 //!
 //! Neither can be streamed by `serde_json`'s own readers at row
-//! granularity — `Deserializer::into_iter::<Value>()` treats a top-level
+//! granularity: `Deserializer::into_iter::<Value>()` treats a top-level
 //! array as one enormous value, which would pull a multi-million-row file
 //! entirely into memory. So the bytes are walked here with a depth /
 //! string-state scanner that hands out one top-level record's raw text at

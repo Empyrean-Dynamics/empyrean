@@ -2,7 +2,7 @@
 
 Covers construction, forward-model parity with the one-shot entry points
 (the handle only changes *when* the force model is assembled, never the
-numerics), the identity guard (a loud, distinct error on a key mismatch —
+numerics), the identity guard (a loud, distinct error on a key mismatch,
 never a silent rebuild), full provenance from ``describe()``, and safe
 cross-thread sharing of a single handle.
 """
@@ -60,7 +60,7 @@ def test_build_system_freezes_key() -> None:
     assert system.frame is Frame.ICRF
     # The encounter-floor angle is resolved by the engine (not a caller knob)
     # and read back onto the handle.
-    assert system.encounter_floor_angle == pytest.approx(0.04631500395488421)
+    assert system.encounter_floor_angle == pytest.approx(0.08942027294891369)
     assert "standard" in repr(system) and "icrf" in repr(system)
 
 
@@ -135,7 +135,7 @@ def test_describe_reports_full_provenance() -> None:
     assert isinstance(desc, SystemDescription)
     assert desc.force_model is ForceModelTier.STANDARD
     assert desc.frame is Frame.ICRF
-    assert desc.encounter_floor_angle == pytest.approx(0.04631500395488421)
+    assert desc.encounter_floor_angle == pytest.approx(0.08942027294891369)
     assert desc.relativistic is True
     assert desc.asteroids is True
     assert desc.has_bpc is True
@@ -160,7 +160,7 @@ def test_describe_kernel_records_are_populated() -> None:
         # FILE records leave the BUILT_IN-only field unset.
         assert rec.name is None
 
-    # Non-FILE records carry no path/hash — never a defaulted stand-in.
+    # Non-FILE records carry no path/hash, never a defaulted stand-in.
     for rec in desc.kernels:
         if rec.provenance is not KernelProvenance.FILE:
             assert rec.path is None and rec.sha256 is None and rec.bytes is None
@@ -184,7 +184,7 @@ def test_guard_fires_on_frame_mismatch() -> None:
 
 
 def test_guard_message_says_rebuild_not_silent() -> None:
-    # The error must instruct rebuilding — proving no silent fallback.
+    # The error must instruct rebuilding, proving no silent fallback.
     system = build_system(force_model="standard", frame="icrf")
     bad = PropagationConfig(force_model=ForceModelTier.BASIC, frame=Frame.ICRF)
     with pytest.raises(ValueError, match="identity guard"):

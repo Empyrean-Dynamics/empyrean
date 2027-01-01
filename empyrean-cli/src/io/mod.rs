@@ -1,5 +1,13 @@
+pub mod auto;
 pub mod orbit_input;
 pub mod output;
+pub mod plan_input;
+pub mod plan_rows;
 pub mod push_error;
+pub mod row_refusals;
+pub mod rows;
+pub mod sites;
 pub mod status;
+pub mod table;
 pub mod thrust_input;
+pub mod warnings;

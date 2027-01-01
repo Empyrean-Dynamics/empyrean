@@ -1,7 +1,7 @@
 """Solar-radiation-pressure (SRP) force-slot plumbing tests.
 
 SRP is a first-class, additive force slot carried on ``orbits.srp``
-(:class:`empyrean.SRPParams`) — an area-to-mass ratio (the fittable AMRAT)
+(:class:`empyrean.SRPParams`), an area-to-mass ratio (the fittable AMRAT)
 and a fixed radiation-pressure coefficient Cr. The AMRAT prior rides the
 orbit's packed joint (its AMRAT axis), not an ``amrat_variance`` column.
 It is NOT a NonGravParams model: the old in-band ``model="srp"``
@@ -118,7 +118,7 @@ def test_extract_srp_absent_is_switch_off() -> None:
 
 
 def test_non_grav_params_has_no_cr_column() -> None:
-    """Cr moved to SRPParams — NonGravParams must not carry a cr column."""
+    """Cr moved to SRPParams: NonGravParams must not carry a cr column."""
     ng = NonGravParams.from_kwargs(a1=[0.0], a2=[0.0], a3=[0.0], model=["inverse_square"])
     assert "cr" not in ng.table.column_names
 
@@ -136,8 +136,8 @@ def test_srp_convert_roundtrip_fixed_force() -> None:
 
 
 def test_srp_amrat_prior_rides_the_joint_amrat_axis() -> None:
-    """The SRP AMRAT prior is carried on the orbit's packed joint — its
-    AMRAT axis (bit 4 of the canonical axis table) — not an
+    """The SRP AMRAT prior is carried on the orbit's packed joint (its
+    AMRAT axis, bit 4 of the canonical axis table), not an
     ``amrat_variance`` column, and it round-trips through the batch dict
     with the joint.
 

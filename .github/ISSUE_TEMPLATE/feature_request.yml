@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Per `CONTRIBUTING.md`, empyrean isn't accepting external code
-        contributions yet — please **don't open a PR**. File a feature
+        contributions yet; please **don't open a PR**. File a feature
         request, we'll triage and discuss, and if it lands on the
         roadmap we'll implement it ourselves and ping you on the
         merged PR.

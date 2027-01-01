@@ -29,7 +29,7 @@ uncertainty products:
 
 ```python
 result.states             # CartesianOrbits (one row per epoch × orbit)
-result.events             # Events (summary + 12 typed event sub-tables)
+result.events             # Events (summary + 25 typed event sub-tables)
 result.sensitivity        # StateSensitivities | None: STMs (STTs under SECOND_ORDER)
 result.status             # OrbitStatuses: each input orbit delivered or failed
 result.mixtures           # MixtureChains: adaptive Gaussian-mixture components
@@ -58,7 +58,7 @@ result = empyrean.propagate(
     orbits, epochs,
     force_model="basic",                # skip the 16 asteroid perturbers
     uncertainty_method="second_order",  # populate STTs
-    num_threads=8,
+    num_threads=4,
 )
 ```
 

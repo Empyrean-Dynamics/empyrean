@@ -1,13 +1,13 @@
 """OD-output wiring contract.
 
 The fitted orbit that ``determine`` / ``refine`` return must carry two pieces
-of ancillary data onto the orbit itself — not only in a side-channel — so the
+of ancillary data onto the orbit itself, not only in a side-channel, so the
 downstream propagate / ephemeris surfaces keep working:
 
-* **Identity** — the ``determine`` / ``refine`` C ABI hardcodes an empty
+* **Identity**: the ``determine`` / ``refine`` C ABI hardcodes an empty
   ``orbit_id`` / ``object_id`` on the fit, so without a re-attach the fitted
   orbit carries no identity and it is lost for every downstream step.
-* **Photometry** — the post-OD H/G fit is returned only in
+* **Photometry**: the post-OD H/G fit is returned only in
   ``DetermineResult.photometry``; when it is not attached to the orbit's
   ``photometric`` column, ``generate_ephemeris`` from the fitted orbit silently
   yields ``mag=None``.
@@ -19,6 +19,7 @@ exercised an OD *output*, and no test ran a real fit through
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ APOPHIS_MULTIAPP = DATA_DIR / "99942_apophis_multiapp.psv"
 @pytest.fixture(scope="module")
 def apophis_observations():
     if not APOPHIS_MULTIAPP.exists():
-        pytest.skip(f"missing fixture: {APOPHIS_MULTIAPP}")
+        pytest.fail(f"missing fixture: {APOPHIS_MULTIAPP}", pytrace=False)
     optical, _radar = read_ades(APOPHIS_MULTIAPP)
     return optical
 
@@ -79,7 +80,7 @@ def test_seed_labels_pair_positionally_with_first_appearance_groups():
     unique ADES object id in first-appearance order. ``_seed_labels``
     reconstructs that pairing; if it drifts from the engine's rule a
     seeded batch fit gets labelled with the *wrong* caller's id, which is
-    worse than not relabelling at all. Pin the rule directly — the
+    worse than not relabelling at all. Pin the rule directly: the
     Apophis contract above only covers the one-object, one-seed case.
     """
     observations = _ades_rows(
@@ -123,22 +124,22 @@ def test_fitted_orbit_predicts_magnitudes(apophis_observations):
     assert all(0.0 < m < 40.0 for m in mags), f"unphysical magnitude: {mags}"
 
 
-_SOLVER_STOPS = {
+# Every stop the engine names (`SolverStop::as_str`), by whether the fit that
+# carries it is delivered as converged.
+_CONVERGED_STOPS = {
     "gradient_tolerance",
     "step_tolerance",
     "cost_tolerance",
-    "max_iterations",
-    "damping_exhausted",
-    "inner_trials_exhausted",
+    "noise_floor",
     "stalled_delivered",
-    "schur_step_tolerance",
-    "unrecognized",
 }
+_UNCONVERGED_STOPS = {"max_iterations", "damping_exhausted", "inner_trials_exhausted"}
+_SOLVER_STOPS = _CONVERGED_STOPS | _UNCONVERGED_STOPS | {"unrecognized"}
 
 
 def test_fit_reports_how_its_solver_stopped(apophis_observations):
-    """The solver-termination block survives the whole chain — engine → C ABI
-    → Rust wrapper → pyo3 dict → dataclass — with its absent-value convention
+    """The solver-termination block survives the whole chain, engine → C ABI
+    → Rust wrapper → pyo3 dict → dataclass, with its absent-value convention
     intact.
 
     Before it existed, ``update_norm`` was the only convergence-adjacent number
@@ -152,6 +153,11 @@ def test_fit_reports_how_its_solver_stopped(apophis_observations):
     assert fit.termination != "unrecognized", (
         "an unrecognized stop means the bindings' mapping has fallen behind the solver's own enum"
     )
+    # The fit is delivered as converged, so the stop is one a converged fit
+    # carries: never one of the stops without an arrival.
+    assert fit.termination in _CONVERGED_STOPS, (
+        f"a converged fit carries a converging stop, got {fit.termination!r}"
+    )
 
     # Absent readings are None, never 0.0 / NaN standing in for absence.
     assert fit.gn_step_qnorm is None or fit.gn_step_qnorm == fit.gn_step_qnorm
@@ -159,8 +165,9 @@ def test_fit_reports_how_its_solver_stopped(apophis_observations):
         assert fit.gn_step_qnorm is not None, (
             "a step_tolerance stop is DECIDED on the undamped step, so that step must reach Python"
         )
-    # mu is absent exactly on the Schur path, which forms no comparable damping.
-    assert (fit.mu_final is None) == (fit.termination == "schur_step_tolerance")
+    # Every solver run reports its damping: a finite, positive number.
+    assert fit.mu_final is not None, "a solver run reports the damping it ended at"
+    assert math.isfinite(fit.mu_final) and fit.mu_final > 0.0, fit.mu_final
 
     assert fit.final_solve_iterations is not None
     assert fit.final_solve_iterations <= fit.iterations, (

@@ -35,7 +35,7 @@ typedef struct Session Session;
 
 /**
  * **Strict offline.** Resolve the tier's kernels from the data
- * directory alone — no HTTP HEAD, no download, no staleness check — and
+ * directory alone, no HTTP HEAD, no download, no staleness check, and
  * fail with `-2` (missing data), naming every absent file through
  * [`empyrean_missing_data_files`], if any is not there.
  *
@@ -53,7 +53,7 @@ typedef struct Session Session;
  *
  * `EmpyreanPropagationConfig::force_model`
  * encodes Approximate as `0`, because a propagation config has no
- * "unset tier" state — it always propagates under some tier. A data
+ * "unset tier" state; it always propagates under some tier. A data
  * directory does: `NULL` options must mean "what `from_data_dir` does",
  * and a zeroed struct must agree with `NULL`. So this field spends `0`
  * on DEFAULT and shifts the ladder by one rather than making
@@ -62,19 +62,20 @@ typedef struct Session Session;
 #define EMPYREAN_DATA_TIER_DEFAULT 0
 
 /**
- * Point-mass planets + Moon + Pluto.
+ * Point-mass planets, Moon and Pluto, and the Sun's relativistic term.
  */
 #define EMPYREAN_DATA_TIER_APPROXIMATE 1
 
 /**
- * Approximate + EIH GR + Sun J2.
+ * Approximate + EIH general relativity + Sun J2.
  */
 #define EMPYREAN_DATA_TIER_BASIC 2
 
 /**
- * Production tier — Basic + the 16 SB441-N16 asteroid perturbers +
- * Earth J2–J4 + non-gravitational forces. Same as
- * [`EMPYREAN_DATA_TIER_DEFAULT`], spelled explicitly.
+ * Production tier: Basic + the 16 SB441-N16 asteroid perturbers +
+ * Earth J2-J4. Same as [`EMPYREAN_DATA_TIER_DEFAULT`], spelled explicitly.
+ * (Every tier applies non-gravitational forces, radiation pressure and
+ * thrust when the orbit carries them.)
  */
 #define EMPYREAN_DATA_TIER_STANDARD 3
 
@@ -87,25 +88,6 @@ typedef struct Session Session;
  * the reason rather than a silent downgrade to Standard.
  */
 #define EMPYREAN_DATA_TIER_FULL 4
-
-/**
- * Time scale tag for `empyrean_iso_to_mjd` / `empyrean_mjd_to_iso`:
- * Coordinated Universal Time (civil time, with leap seconds).
- *
- * The public scale set is closed to `{UTC, TDB}` and the integer
- * contract is pinned: `0` is UTC, `1` is TDB
- * ([`EMPYREAN_TIME_SCALE_TDB`]). A scale integer is mapped by explicit
- * match, never cast, so an unknown value is a named error rather than a
- * silent reinterpretation.
- */
-#define EMPYREAN_TIME_SCALE_UTC 0
-
-/**
- * Time scale tag: Barycentric Dynamical Time, the scale every epoch the
- * engine computes is expressed in, with no leap seconds. See
- * [`EMPYREAN_TIME_SCALE_UTC`].
- */
-#define EMPYREAN_TIME_SCALE_TDB 1
 
 /**
  * Which of the three Earth-orientation kernels a coverage check concerns,
@@ -125,6 +107,257 @@ typedef struct Session Session;
  * See [`EMPYREAN_EARTH_KERNEL_ROLE_HISTORICAL`].
  */
 #define EMPYREAN_EARTH_KERNEL_ROLE_PREDICT 2
+
+/**
+ * No observation-file refusal on this thread: the last error was not
+ * one. Never a value of [`EmpyreanAdesError::code`] on a refusal.
+ */
+#define EMPYREAN_ADES_ERROR_NONE 0
+
+/**
+ * The file could not be read (ADES PSV reader).
+ */
+#define EMPYREAN_ADES_ERROR_IO 1
+
+/**
+ * A data row lacks a required field. `line`, `column` (the field).
+ */
+#define EMPYREAN_ADES_ERROR_MISSING_REQUIRED_FIELD 2
+
+/**
+ * A field is not a number. `line`, `column` (the field), `value`.
+ */
+#define EMPYREAN_ADES_ERROR_PARSE_FLOAT 3
+
+/**
+ * A field is not an integer. `line`, `column` (the field), `value`.
+ */
+#define EMPYREAN_ADES_ERROR_PARSE_INT 4
+
+/**
+ * The file holds no data table header.
+ */
+#define EMPYREAN_ADES_ERROR_NO_HEADER 5
+
+/**
+ * A radar record carries both a delay and a Doppler value. `line`.
+ */
+#define EMPYREAN_ADES_ERROR_CONFLICTING_RADAR_MEASUREMENT 6
+
+/**
+ * A radar record carries neither a delay nor a Doppler value. `line`.
+ */
+#define EMPYREAN_ADES_ERROR_MISSING_RADAR_MEASUREMENT 7
+
+/**
+ * A header record names a column that is not an ADES element. `line`,
+ * `column` (the name the header states).
+ */
+#define EMPYREAN_ADES_ERROR_UNKNOWN_COLUMN 8
+
+/**
+ * A data record precedes every header record. `line`.
+ */
+#define EMPYREAN_ADES_ERROR_DATA_ROW_WITHOUT_HEADER 9
+
+/**
+ * An optical record's `deprecated` field holds a value other than `X`.
+ * `line`, `value`.
+ */
+#define EMPYREAN_ADES_ERROR_INVALID_DEPRECATED_MARK 10
+
+/**
+ * The file could not be read (80-column reader).
+ */
+#define EMPYREAN_ADES_ERROR_MPC80_IO 21
+
+/**
+ * An 80-column line could not be parsed. `line`; `message` carries the
+ * reader's own text.
+ */
+#define EMPYREAN_ADES_ERROR_MPC80_PARSE_ERROR 22
+
+/**
+ * A satellite observation line has no position line after it. `line`.
+ */
+#define EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_MISSING 23
+
+/**
+ * A satellite position line follows no satellite observation line.
+ * `line`.
+ */
+#define EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_WITHOUT_OBSERVATION 24
+
+/**
+ * A radar record's first line has no second line after it. `line`.
+ */
+#define EMPYREAN_ADES_ERROR_MPC80_RADAR_SECOND_LINE_MISSING 25
+
+/**
+ * A radar record's second line follows no first line. `line`.
+ */
+#define EMPYREAN_ADES_ERROR_MPC80_RADAR_LINE_WITHOUT_FIRST_LINE 26
+
+/**
+ * A satellite position line repeats a field of its observation line with
+ * a different value. `line`, `column` (the field).
+ */
+#define EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_MISMATCH 27
+
+/**
+ * A code the field does not carry for this record.
+ */
+#define EMPYREAN_AUTO_NOT_APPLICABLE -1
+
+/**
+ * `EmpyreanAutoDecision::pass2`: the gate stayed closed; the rows are the
+ * first pass's.
+ */
+#define EMPYREAN_AUTO_PASS2_NOT_RUN 0
+
+/**
+ * `EmpyreanAutoDecision::pass2`: each window of interest was re-flown under
+ * the ladder and stitched into the first pass.
+ */
+#define EMPYREAN_AUTO_PASS2_WINDOWED 1
+
+/**
+ * `EmpyreanAutoDecision::pass2`: the whole arc was re-flown under the
+ * ladder; `whole_arc_reason` says why.
+ */
+#define EMPYREAN_AUTO_PASS2_WHOLE_ARC 2
+
+/**
+ * `whole_arc_reason`: the input joint is wider than the state.
+ */
+#define EMPYREAN_AUTO_WHOLE_ARC_WIDE_FIT 0
+
+/**
+ * `whole_arc_reason`: the orbit carries thrust segments.
+ */
+#define EMPYREAN_AUTO_WHOLE_ARC_THRUST 1
+
+/**
+ * `whole_arc_reason`: a stop condition is set.
+ */
+#define EMPYREAN_AUTO_WHOLE_ARC_STOP_CONDITION 2
+
+/**
+ * `whole_arc_reason`: a diagnostic that consumes the whole trajectory is
+ * requested.
+ */
+#define EMPYREAN_AUTO_WHOLE_ARC_TRAJECTORY_DIAGNOSTICS 3
+
+/**
+ * `whole_arc_reason`: bifurcation diagnostics are requested.
+ */
+#define EMPYREAN_AUTO_WHOLE_ARC_BIFURCATIONS 4
+
+/**
+ * `whole_arc_reason`: dense encounter output is requested.
+ */
+#define EMPYREAN_AUTO_WHOLE_ARC_DENSE_OUTPUT 5
+
+/**
+ * `EmpyreanAutoWindow::kappa_source`: the record whose split ran.
+ */
+#define EMPYREAN_AUTO_KAPPA_PARENT_SPLIT 0
+
+/**
+ * `EmpyreanAutoWindow::kappa_source`: an impact-probability-weighted average
+ * over the window's records.
+ */
+#define EMPYREAN_AUTO_KAPPA_IP_WEIGHTED 1
+
+/**
+ * `EmpyreanAutoWindow::kappa_source`: the window holds no record of its
+ * body; nothing to escalate on.
+ */
+#define EMPYREAN_AUTO_KAPPA_NO_RECORD 2
+
+/**
+ * `EmpyreanAutoWindow::kappa_source`: the second pass did not compute it.
+ */
+#define EMPYREAN_AUTO_KAPPA_NOT_COMPUTED 3
+
+/**
+ * `EmpyreanAutoDecision::mc_legs`: only rows at or after the input epoch.
+ */
+#define EMPYREAN_AUTO_LEGS_FORWARD 0
+
+/**
+ * `EmpyreanAutoDecision::mc_legs`: only rows before the input epoch.
+ */
+#define EMPYREAN_AUTO_LEGS_BACKWARD 1
+
+/**
+ * `EmpyreanAutoDecision::mc_legs`: both.
+ */
+#define EMPYREAN_AUTO_LEGS_BOTH 2
+
+/**
+ * `EmpyreanAutoRowBasis::base`: the gate stayed closed: first order.
+ */
+#define EMPYREAN_AUTO_BASE_GATE_CLOSED 0
+
+/**
+ * `EmpyreanAutoRowBasis::base`: the second pass ran and the row lies outside
+ * every window: first order.
+ */
+#define EMPYREAN_AUTO_BASE_OUTSIDE_EVERY_WINDOW 1
+
+/**
+ * `EmpyreanAutoRowBasis::base`: the row lies inside a window and carries the
+ * window's rung.
+ */
+#define EMPYREAN_AUTO_BASE_INSIDE_WINDOW 2
+
+/**
+ * `EmpyreanAutoRowBasis::base`: a retained split precedes the row: the
+ * Gaussian mixture.
+ */
+#define EMPYREAN_AUTO_BASE_AFTER_SPLIT 3
+
+/**
+ * `EmpyreanAutoRowBasis::base`: a generation seam with no close-approach
+ * ladder: first order.
+ */
+#define EMPYREAN_AUTO_BASE_SEAM_WITHOUT_LADDER 4
+
+/**
+ * `EmpyreanAutoRowBasis::climb`: nothing climbed the row; it was certified.
+ */
+#define EMPYREAN_AUTO_CLIMB_NONE 0
+
+/**
+ * `EmpyreanAutoRowBasis::climb`: the row's own expansion verdict condemned
+ * it.
+ */
+#define EMPYREAN_AUTO_CLIMB_ROW_VERDICT 1
+
+/**
+ * `EmpyreanAutoRowBasis::climb`: a component of the row's mixture was not
+ * certified; `climb_component` and `climb_index` say which and why.
+ */
+#define EMPYREAN_AUTO_CLIMB_COMPONENT_VERDICT 2
+
+/**
+ * `EmpyreanAutoRowBasis::climb`: the row lies past an encounter at which the rung's own
+ * uncertainty gave too large a probability that the object was destroyed (reached the
+ * loss surface, the body's surface plus its modelled atmosphere);
+ * `climb_encounter_epoch_mjd_tdb`, `climb_body` and `climb_destruction_probability` say
+ * where and how much.
+ */
+#define EMPYREAN_AUTO_CLIMB_ROWS_PAST_POSSIBLE_DESTRUCTION 3
+
+/**
+ * `EmpyreanAutoRowBasis::climb`: the row lies past a perigee of a captured
+ * object at which the moment rung has no disc, so the destruction
+ * probability there was not measured; `climb_encounter_epoch_mjd_tdb` and
+ * `climb_body` say where. `climb_destruction_probability` is NaN: not
+ * measured is never zero.
+ */
+#define EMPYREAN_AUTO_CLIMB_DESTRUCTION_PROBABILITY_NOT_MEASURED 4
 
 /**
  * Success.
@@ -157,7 +390,7 @@ typedef struct Session Session;
 /**
  * Identity guard (a): the handle was NOT built from the ephemeris data the
  * passed context holds (`Arc` identity). The handle would otherwise serve
- * physics from a foreign kernel set — rebuild it against this context.
+ * physics from a foreign kernel set; rebuild it against this context.
  */
 #define EMPYREAN_BUILTSYSTEM_DATA_MISMATCH -20
 
@@ -184,12 +417,12 @@ typedef struct Session Session;
 /**
  * Identity guard (c): the context's ephemeris data was mutated (a kernel
  * load) after the handle was built. The handle refuses to serve results
- * assembled from since-replaced kernels — rebuild it.
+ * assembled from since-replaced kernels; rebuild it.
  */
 #define EMPYREAN_BUILTSYSTEM_STALE -24
 
 /**
- * Guard (0): the *config* — not the handle — would move the frozen key
+ * Guard (0): the *config*, not the handle, would move the frozen key
  * during the call, so no handle could be followed to the end of it.
  * Today this is `EmpyreanODConfig::auto_force_model`, which lets an OD
  * fit re-pick its own force-model tier part-way through. Nothing about
@@ -229,6 +462,13 @@ typedef struct Session Session;
 #define EMPYREAN_KERNEL_KIND_OBSCODES 4
 
 /**
+ * Earth-orientation uncertainty table: the IERS 14 C04 file (`eopc04.1962-now`)
+ * or the IERS Rapid Service file (`finals2000A.all`) that gives the UT1 and
+ * polar-motion sigmas the orbit-determination weight reads.
+ */
+#define EMPYREAN_KERNEL_KIND_EOP_SIGMA 5
+
+/**
  * Loaded from a file on disk; `path`, `sha256`, and `bytes` are populated.
  */
 #define EMPYREAN_KERNEL_PROVENANCE_FILE 0
@@ -244,7 +484,224 @@ typedef struct Session Session;
 #define EMPYREAN_KERNEL_PROVENANCE_BUILT_IN 2
 
 /**
- * Row of the range (topocentric distance) partials, in AU per input unit.
+ * A plane's uncertainty is delivered: no refusal.
+ */
+#define EMPYREAN_PLANE_REFUSAL_NONE 0
+
+/**
+ * `DeliveredPlaneRefusal::PlaneUnavailable`: the record formed no target
+ * plane; `plane_disc_refusal` names the disc refusal.
+ */
+#define EMPYREAN_PLANE_REFUSAL_PLANE_UNAVAILABLE 1
+
+/**
+ * `DeliveredPlaneRefusal::NominalThroughBodyCentre`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_NOMINAL_THROUGH_BODY_CENTRE 2
+
+/**
+ * `DeliveredPlaneRefusal::LinearUnformed`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_LINEAR_UNFORMED 3
+
+/**
+ * `DeliveredPlaneRefusal::SecondOrderRefused`; `plane_disc_refusal` names it.
+ */
+#define EMPYREAN_PLANE_REFUSAL_SECOND_ORDER_REFUSED 4
+
+/**
+ * `DeliveredPlaneRefusal::SecondOrderUnformed`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_SECOND_ORDER_UNFORMED 5
+
+/**
+ * `DeliveredPlaneRefusal::RungNotRun`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_RUNG_NOT_RUN 6
+
+/**
+ * `DeliveredPlaneRefusal::Mixture`: the mixture's plane or split was withheld
+ * (the engine's reason is in `plane_refusal_message`).
+ */
+#define EMPYREAN_PLANE_REFUSAL_MIXTURE 7
+
+/**
+ * `DeliveredPlaneRefusal::SigmaPoint`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_SIGMA_POINT 8
+
+/**
+ * `DeliveredPlaneRefusal::MonteCarlo`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_MONTE_CARLO 9
+
+/**
+ * `DeliveredPlaneRefusal::BodyNotInTable`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_BODY_NOT_IN_TABLE 10
+
+/**
+ * `DeliveredPlaneRefusal::NominalPlane`; `plane_disc_refusal` names it.
+ */
+#define EMPYREAN_PLANE_REFUSAL_NOMINAL_PLANE 11
+
+/**
+ * `DeliveredPlaneRefusal::DiscRadiusUnavailable`.
+ */
+#define EMPYREAN_PLANE_REFUSAL_DISC_RADIUS_UNAVAILABLE 12
+
+/**
+ * `DeliveredPlaneRefusal::NoCovarianceDeclared`: the orbit declares no
+ * covariance, so the plane is the nominal plane alone.
+ */
+#define EMPYREAN_PLANE_REFUSAL_NO_COVARIANCE_DECLARED 13
+
+/**
+ * Not applicable: the refusal names no disc refusal.
+ */
+#define EMPYREAN_DISC_REFUSAL_NOT_APPLICABLE -1
+
+/**
+ * `DiscRefusal::NearParabolicEncounter`.
+ */
+#define EMPYREAN_DISC_REFUSAL_NEAR_PARABOLIC_ENCOUNTER 0
+
+/**
+ * `DiscRefusal::SphereOfInfluenceUnavailable`.
+ */
+#define EMPYREAN_DISC_REFUSAL_SPHERE_OF_INFLUENCE_UNAVAILABLE 1
+
+/**
+ * `DiscRefusal::BodyRadiusUnavailable`.
+ */
+#define EMPYREAN_DISC_REFUSAL_BODY_RADIUS_UNAVAILABLE 2
+
+/**
+ * `DiscRefusal::InvalidRadiusOverride`.
+ */
+#define EMPYREAN_DISC_REFUSAL_INVALID_RADIUS_OVERRIDE 3
+
+/**
+ * `DiscRefusal::CrossingCurvatureUnavailable`.
+ */
+#define EMPYREAN_DISC_REFUSAL_CROSSING_CURVATURE_UNAVAILABLE 4
+
+/**
+ * `DiscRefusal::EvaluationEventAccelerationUnavailable`.
+ */
+#define EMPYREAN_DISC_REFUSAL_EVALUATION_EVENT_ACCELERATION_UNAVAILABLE 5
+
+/**
+ * `DiscRefusal::EvaluationEventJerkUnavailable`.
+ */
+#define EMPYREAN_DISC_REFUSAL_EVALUATION_EVENT_JERK_UNAVAILABLE 6
+
+/**
+ * `DiscRefusal::EventVarianceNotPositive`.
+ */
+#define EMPYREAN_DISC_REFUSAL_EVENT_VARIANCE_NOT_POSITIVE 7
+
+/**
+ * `DiscRefusal::EvaluationStateOffEvent`.
+ */
+#define EMPYREAN_DISC_REFUSAL_EVALUATION_STATE_OFF_EVENT 8
+
+/**
+ * `DiscRefusal::SolvedWidthUnsupported`.
+ */
+#define EMPYREAN_DISC_REFUSAL_SOLVED_WIDTH_UNSUPPORTED 9
+
+/**
+ * `DiscRefusal::OpposedPlaneNormals`.
+ */
+#define EMPYREAN_DISC_REFUSAL_OPPOSED_PLANE_NORMALS 10
+
+/**
+ * `DiscRefusal::DegenerateMissGeometry`.
+ */
+#define EMPYREAN_DISC_REFUSAL_DEGENERATE_MISS_GEOMETRY 11
+
+/**
+ * `DiscRefusal::DegenerateTargetPlaneCovariance`.
+ */
+#define EMPYREAN_DISC_REFUSAL_DEGENERATE_TARGET_PLANE_COVARIANCE 12
+
+/**
+ * `DiscRefusal::NonFiniteTargetPlaneStatistics`.
+ */
+#define EMPYREAN_DISC_REFUSAL_NON_FINITE_TARGET_PLANE_STATISTICS 13
+
+/**
+ * `DiscRefusal::SecondOrderBracketTooWide`.
+ */
+#define EMPYREAN_DISC_REFUSAL_SECOND_ORDER_BRACKET_TOO_WIDE 14
+
+/**
+ * `DiscRefusal::BPlaneReferenceUnavailable`.
+ */
+#define EMPYREAN_DISC_REFUSAL_BPLANE_REFERENCE_UNAVAILABLE 15
+
+/**
+ * `DiscRefusal::SecondOrderBracketUnavailable`.
+ */
+#define EMPYREAN_DISC_REFUSAL_SECOND_ORDER_BRACKET_UNAVAILABLE 16
+
+/**
+ * `DiscRefusal::QuadratureNotConverged`.
+ */
+#define EMPYREAN_DISC_REFUSAL_QUADRATURE_NOT_CONVERGED 17
+
+/**
+ * `DiscRefusal::OutsideRigorousBounds`.
+ */
+#define EMPYREAN_DISC_REFUSAL_OUTSIDE_RIGOROUS_BOUNDS 18
+
+/**
+ * `DiscRefusal::PlaneFrameUnsupported`: the target plane was asked for in a
+ * frame whose pole the engine does not hold fixed (only ICRF and
+ * EclipticJ2000 are served).
+ */
+#define EMPYREAN_DISC_REFUSAL_PLANE_FRAME_UNSUPPORTED 19
+
+/**
+ * `EmpyreanEvent::plane_region`: the asymptotic b-plane.
+ */
+#define EMPYREAN_PLANE_REGION_BPLANE_DISC 0
+
+/**
+ * `EmpyreanEvent::plane_region`: the periapsis plane of a bound approach.
+ */
+#define EMPYREAN_PLANE_REGION_PERIAPSIS_PLANE_DISC 1
+
+/**
+ * `EmpyreanEvent::plane_region`: the nominal passes through the body centre.
+ */
+#define EMPYREAN_PLANE_REGION_CERTAIN_IMPACT 2
+
+/**
+ * `EmpyreanEvent::plane_region`: a sampled periapsis.
+ */
+#define EMPYREAN_PLANE_REGION_SAMPLED_PERIAPSIS 3
+
+/**
+ * `EmpyreanEvent::plane_region`: no plane was formed;
+ * `plane_disc_refusal` names why.
+ */
+#define EMPYREAN_PLANE_REGION_UNRESOLVED 4
+
+/**
+ * `EmpyreanEvent::plane_state_point`: the state is the periapsis.
+ */
+#define EMPYREAN_PLANE_STATE_PERIAPSIS 0
+
+/**
+ * `EmpyreanEvent::plane_state_point`: the state is the inbound crossing of
+ * the body's b-plane reference radius.
+ */
+#define EMPYREAN_PLANE_STATE_INBOUND_REFERENCE_CROSSING 1
+
+/**
+ * Row of the range (topocentric distance) partials, in au per input unit.
  */
 #define EMPYREAN_SENSITIVITY_ROW_RANGE 0
 
@@ -259,7 +716,7 @@ typedef struct Session Session;
 #define EMPYREAN_SENSITIVITY_ROW_DEC 2
 
 /**
- * Row of the range-rate partials, in AU/day per input unit.
+ * Row of the range-rate partials, in au/day per input unit.
  */
 #define EMPYREAN_SENSITIVITY_ROW_VRANGE 3
 
@@ -334,11 +791,40 @@ typedef struct Session Session;
 #define EMPYREAN_EPHEMERIS_FAILURE_UNSUPPORTED_METHOD 9
 
 /**
+ * No finite backward light-time pad exists for the orbit's state: refused
+ * before any propagation or light-time solve runs. The message names the
+ * reason. A distinct code, so a channel can tell it from the other
+ * aberration failures without reading text.
+ */
+#define EMPYREAN_EPHEMERIS_FAILURE_NO_FINITE_LIGHT_TIME_PAD 10
+
+/**
  * Any other carried per-orbit failure, including a variant added by a newer
  * engine (`EphemerisGenerationError` is `#[non_exhaustive]`). The full cause
  * is on the message; nothing is hidden.
  */
 #define EMPYREAN_EPHEMERIS_FAILURE_OTHER 99
+
+/**
+ * B-plane row uncertainty status: the plane's covariance is delivered
+ * (`cov_b_plane` and the ellipse fields are finite).
+ */
+#define EMPYREAN_BPLANE_UNCERTAINTY_DELIVERED 0
+
+/**
+ * B-plane row uncertainty status: the orbit declared no covariance, so the
+ * row carries the nominal encounter only (the engine's nominal plane): the
+ * covariance, ellipse and linear-probability fields are NaN and
+ * `plane_refusal` is `EMPYREAN_PLANE_REFUSAL_NO_COVARIANCE_DECLARED`.
+ */
+#define EMPYREAN_BPLANE_UNCERTAINTY_NO_COVARIANCE_DECLARED 1
+
+/**
+ * B-plane row uncertainty status: the orbit carries a covariance but the
+ * engine delivered no plane uncertainty for this row (it withheld it); the
+ * covariance and ellipse fields are NaN, never a fabricated zero.
+ */
+#define EMPYREAN_BPLANE_UNCERTAINTY_WITHHELD 2
 
 /**
  * Packed joint refused: the three axis bitsets break an `AxisLayout` invariant.
@@ -389,6 +875,122 @@ typedef struct Session Session;
  * Packed joint refused: an unrecognized `asserted_source` companion discriminant.
  */
 #define EMPYREAN_PUSH_UNKNOWN_ASSERTED_SOURCE -49
+
+/**
+ * A mixture component the engine flew but whose validity index it could
+ * not state cannot be exported: refused by name, carrying the component's
+ * status in the message. The reserved range -40 to -49 is full, so this
+ * code sits after `EMPYREAN_TRANSFORM_COVARIANCE_UNSUPPORTED` (-50).
+ */
+#define EMPYREAN_PUSH_COMPONENT_WITHOUT_VALIDITY_INDEX -51
+
+/**
+ * A packed joint refused because it lies past a Gaussian-mixture split one
+ * of whose captured components struck the body: the mixture cannot
+ * represent the probability that component carried, so no covariance
+ * describes the row. The split epoch, body, component and periapsis
+ * altitude are in the message.
+ */
+#define EMPYREAN_PUSH_ROW_PAST_STRUCK_COMPONENT -52
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: no index is carried. Zero, so a
+ * zero-initialized struct reads as not applicable.
+ */
+#define EMPYREAN_EXPANSION_INDEX_NOT_APPLICABLE 0
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: the index was formed; `kind` names which
+ * and `first` / `second` carry its value or values.
+ */
+#define EMPYREAN_EXPANSION_INDEX_FORMED 1
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: the run propagated no curvature for
+ * this row, so there is nothing to index.
+ */
+#define EMPYREAN_EXPANSION_INDEX_NO_CURVATURE_PROPAGATED 2
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: curvature was propagated but the chain
+ * this row was read from did not retain it at the solved width.
+ */
+#define EMPYREAN_EXPANSION_INDEX_CURVATURE_NOT_RETAINED 3
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: the expansion assessment for this
+ * row's orbit failed.
+ */
+#define EMPYREAN_EXPANSION_INDEX_ASSESSMENT_FAILED 4
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: the linear position block is not
+ * positive definite, so the whitened index cannot be formed.
+ */
+#define EMPYREAN_EXPANSION_INDEX_POSITION_BLOCK_NOT_POSITIVE_DEFINITE 5
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: the linear velocity block is not
+ * positive definite.
+ */
+#define EMPYREAN_EXPANSION_INDEX_VELOCITY_BLOCK_NOT_POSITIVE_DEFINITE 6
+
+/**
+ * `EmpyreanExpansionIndex::verdict`: both linear blocks are not positive
+ * definite.
+ */
+#define EMPYREAN_EXPANSION_INDEX_BOTH_BLOCKS_NOT_POSITIVE_DEFINITE 7
+
+/**
+ * `EmpyreanExpansionIndex::kind`: not a formed index (`verdict` is not
+ * `FORMED`).
+ */
+#define EMPYREAN_NONLINEARITY_KIND_NONE 0
+
+/**
+ * `first` is the position-block index, `second` the velocity-block index.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_STATE_EXPANSION_WHITENED 1
+
+/**
+ * `first` is the xi-axis curvature, `second` the zeta-axis curvature.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_TARGET_PLANE_CURVATURE 2
+
+/**
+ * `first` is the longitude-axis index, `second` the latitude-axis index.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_SKY_CURVATURE 3
+
+/**
+ * `first` is the delay-axis index, `second` the Doppler-axis index.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_DELAY_DOPPLER_CURVATURE 4
+
+/**
+ * `first` is the periapsis-distance index; `second` is NaN.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_PERIAPSIS_DISTANCE_CURVATURE 5
+
+/**
+ * `first` is the target-plane entropy gain (nats); `second` is NaN.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_TARGET_PLANE_ENTROPY_GAIN 6
+
+/**
+ * `first` is the summed target-plane curvature; `second` is NaN.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_TARGET_PLANE_CURVATURE_SUMMED 7
+
+/**
+ * `first` is the position trace growth of a mixture component; `second` is NaN.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_POSITION_TRACE_GROWTH 8
+
+/**
+ * `first` is the event-time expansion index; `second` is NaN.
+ */
+#define EMPYREAN_NONLINEARITY_KIND_EVENT_TIME_EXPANSION 9
 
 /**
  * All correlation-space eigenvalues positive; `cov_min_eig_corr` is NaN.
@@ -447,10 +1049,69 @@ typedef struct Session Session;
 #define EMPYREAN_JOINT_ASSERTED_SOURCE_EXTERNAL_FILE 1
 
 /**
- * No asserted source — the value `asserted_source` carries on any joint
+ * No asserted source: the value `asserted_source` carries on any joint
  * whose `provenance` is not `ASSERTED`.
  */
 #define EMPYREAN_JOINT_ASSERTED_SOURCE_NONE 255
+
+/**
+ * No refusal: the last `empyrean_split_gaussian` call on this thread did not
+ * refuse its input.
+ */
+#define EMPYREAN_SPLIT_ERROR_NONE 0
+
+/**
+ * `k` was zero: a split must produce at least one component.
+ */
+#define EMPYREAN_SPLIT_ERROR_INVALID_K 1
+
+/**
+ * `k` exceeds the splitting library's widest entry (`max`).
+ */
+#define EMPYREAN_SPLIT_ERROR_K_ABOVE_LIBRARY 2
+
+/**
+ * The split direction is the zero vector or holds a NaN or infinity.
+ */
+#define EMPYREAN_SPLIT_ERROR_INVALID_DIRECTION 3
+
+/**
+ * The mean or the covariance holds a NaN or infinity.
+ */
+#define EMPYREAN_SPLIT_ERROR_NON_FINITE_INPUT 4
+
+/**
+ * The covariance has negative variance along the split direction.
+ */
+#define EMPYREAN_SPLIT_ERROR_NEGATIVE_VARIANCE_ALONG_DIRECTION 5
+
+/**
+ * The variance along the split direction is too small to deflate by
+ * without overflow.
+ */
+#define EMPYREAN_SPLIT_ERROR_DEGENERATE_VARIANCE_ALONG_DIRECTION 6
+
+/**
+ * The observer-stamp coding: NONE (a TDB epoch) = 0, UTC = 1, UT = 2.
+ *
+ * **Not the `EmpyreanTimeScale` coding**, which is UTC = 0, TDB = 1,
+ * UT = 2. The two integer codings describe the same scales with different
+ * values, and passing an `EmpyreanTimeScale` code as a stamp scale converts
+ * the epoch with the wrong scale and raises no error.
+ *
+ * No stamp: the observer was built from a TDB epoch.
+ */
+#define EMPYREAN_OBSERVER_STAMP_NONE 0
+
+/**
+ * The observation time was stated in UTC (at or after 1960-01-01).
+ */
+#define EMPYREAN_OBSERVER_STAMP_UTC 1
+
+/**
+ * The observation time was stated in UT (before 1960-01-01).
+ */
+#define EMPYREAN_OBSERVER_STAMP_UT 2
 
 /**
  * Round-trip time-delay measurement: `delay_seconds` / `rms_delay_microseconds`
@@ -465,20 +1126,20 @@ typedef struct Session Session;
 #define EMPYREAN_RADAR_KIND_DOPPLER 1
 
 /**
- * Covariance-trust verdict: the call path ran no trust gate — absence
+ * Covariance-trust verdict: the call path ran no trust gate; absence
  * of a verdict is NOT trust (e.g. `empyrean_refine`, session paths).
  */
 #define EMPYREAN_COVARIANCE_TRUST_NOT_EVALUATED 0
 
 /**
  * Covariance-trust verdict: no intervening close approach and a
- * 6-state solve — the linear covariance may be used as delivered.
+ * 6-state solve; the linear covariance may be used as delivered.
  */
 #define EMPYREAN_COVARIANCE_TRUST_TRUSTED 1
 
 /**
  * Covariance-trust verdict: a close approach (or high-nonlinearity
- * crossing) lies inside the covariance validity window — do not
+ * crossing) lies inside the covariance validity window; do not
  * extrapolate the linear covariance across it.
  */
 #define EMPYREAN_COVARIANCE_TRUST_ENCOUNTER_INTERVENES 2
@@ -541,7 +1202,7 @@ typedef struct Session Session;
 
 /**
  * Damping exceeded the driver's cap while rejecting trials: no
- * improving step exists from that point at any μ. Not a convergence —
+ * improving step exists from that point at any μ. Not a convergence,
  * but see [`EMPYREAN_SOLVER_STOP_STALLED_DELIVERED`], the verdict when
  * such a point is nonetheless statistically stationary. The μ that
  * exceeded the cap is [`EmpyreanODResult::mu_final`].
@@ -559,25 +1220,14 @@ typedef struct Session Session;
  * No solver criterion latched, and the iterate was delivered anyway by
  * the stable-stall acceptance. The numbers that earned it are the
  * `stall_*` fields on [`EmpyreanODResult`], including
- * [`EmpyreanODResult::stall_underlying_stop`] — what the solver itself
+ * [`EmpyreanODResult::stall_underlying_stop`]: what the solver itself
  * reported before the acceptance overrode the verdict.
  */
 #define EMPYREAN_SOLVER_STOP_STALLED_DELIVERED 7
 
 /**
- * The Schur (nuisance-block) loop's own step test: the step's quadratic
- * form under the Schur complement \\(S\\) fell below
- * [`EmpyreanODConfig::convergence_tol`]. Deliberately not
- * [`EMPYREAN_SOLVER_STOP_STEP_TOLERANCE`] — that loop runs no
- * accept/reject and forms its step norm under a different system.
- * [`EmpyreanODResult::gn_step_qnorm`] is published on this path only at
- * solved width ≤ 6, where the loop runs undamped.
- */
-#define EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE 8
-
-/**
  * The solver reported a termination this engine build does not know how
- * to name — the optimizer grew a variant ahead of the mapping.
+ * to name; the optimizer grew a variant ahead of the mapping.
  *
  * Never folded into one of the codes above, and never reported as
  * [`EMPYREAN_SOLVER_STOP_NOT_REPORTED`]: a stop that fired but cannot
@@ -586,6 +1236,19 @@ typedef struct Session Session;
  * lies.
  */
 #define EMPYREAN_SOLVER_STOP_UNRECOGNIZED 9
+
+/**
+ * The published solve was polished by exact undamped Gauss-Newton steps and
+ * ended above the convergence tolerance because the steps stopped
+ * contracting (two in a row did not lower the step decrement fourfold, one
+ * did not lower it, an exact evaluation failed, or the step budget ran
+ * out). That is all it states: it does not say why the steps did not
+ * contract. A convergence, delivered with no chi-squared gate, but not one
+ * of the solver's own criteria: the criterion that latched was the
+ * statistical one and not the one asked for. The last step that was kept
+ * is the delivered point.
+ */
+#define EMPYREAN_SOLVER_STOP_NOISE_FLOOR 10
 
 /**
  * Observation passed all rejection criteria (or evaluate did not run rejection).
@@ -603,11 +1266,6 @@ typedef struct Session Session;
 #define EMPYREAN_REJECTION_SIGMA_CLIP 2
 
 /**
- * Rejected by Cook's distance threshold (Layer 2).
- */
-#define EMPYREAN_REJECTION_COOKS_DISTANCE 3
-
-/**
  * Rejected by information-aware adaptive criterion (Layer 3).
  */
 #define EMPYREAN_REJECTION_ADAPTIVE 4
@@ -618,21 +1276,21 @@ typedef struct Session Session;
 #define EMPYREAN_REJECTION_UNSUPPORTED_OBSERVATORY 5
 
 /**
- * Rejected by Carpino–Milani–Chesley (2003) χ²-with-hysteresis scheme.
+ * Rejected by Carpino-Milani-Chesley (2003) χ²-with-hysteresis scheme.
  */
 #define EMPYREAN_REJECTION_CMC2003 6
 
 /**
  * Skipped because the observation mode is `RAD` (radar). scott's
- * optical-only fitter can't fold radar range / Doppler measurements
- * — radar observations are surfaced with NaN residuals and this code.
+ * optical-only fitter can't fold radar range / Doppler measurements;
+ * radar observations are surfaced with NaN residuals and this code.
  */
 #define EMPYREAN_REJECTION_RADAR_UNSUPPORTED 7
 
 /**
  * Skipped because the observation mode is `OCC` (stellar
  * occultation). scott's optical-only fitter can't fold occultation
- * chord timings — occultation observations are surfaced with NaN
+ * chord timings; occultation observations are surfaced with NaN
  * residuals and this code.
  */
 #define EMPYREAN_REJECTION_OCCULTATION_UNSUPPORTED 8
@@ -640,7 +1298,7 @@ typedef struct Session Session;
 /**
  * The observation belongs to an opposition group / sub-arc that
  * could not be reconciled with the converged fit. The observation
- * is not necessarily noisy — it is incompatible with the dynamical
+ * is not necessarily noisy; it is incompatible with the dynamical
  * regime of the in-arc fit (e.g. cross-Hill-sphere transition,
  * chaotic-capture interior, regime change between pre- and
  * post-encounter geometry).
@@ -658,8 +1316,8 @@ typedef struct Session Session;
 
 /**
  * The propagation retained no Jacobian / STM at this observation's
- * epoch, so the observation contributed no row to the normal equations
- * — it was never part of the fit and its per-obs χ² is NaN.
+ * epoch, so the observation contributed no row to the normal equations;
+ * it was never part of the fit and its per-obs χ² is NaN.
  */
 #define EMPYREAN_REJECTION_MISSING_JACOBIAN 11
 
@@ -683,16 +1341,16 @@ typedef struct Session Session;
 
 /**
  * The observation was never absorbed into the fit: it reached no
- * iteration that could have used it. Distinct from a rejection — no
- * criterion was ever tested against it — and distinct from
+ * iteration that could have used it. Distinct from a rejection (no
+ * criterion was ever tested against it) and distinct from
  * [`EMPYREAN_REJECTION_NOT_EVALUATED`], which means the call path ran
  * no rejection pass at all.
  */
 #define EMPYREAN_REJECTION_NEVER_ABSORBED 14
 
 /**
- * The observation names a **per-observation site** — the roving-observer
- * codes `247` / `270` and the occultation code `275` — whose position
+ * The observation names a **per-observation site**, the roving-observer
+ * codes `247` / `270` and the occultation code `275`, whose position
  * travels with each observation, so the MPC publishes no planetodetic
  * constants for it and there is nothing to look up.
  *
@@ -708,19 +1366,25 @@ typedef struct Session Session;
 #define EMPYREAN_REJECTION_PER_OBSERVATION_SITE_REQUIRED 15
 
 /**
- * Rejected by the blunder gate — the Carpino–Milani–Chesley (2003)
+ * Rejected by the blunder gate: the Carpino-Milani-Chesley (2003)
  * hysteresis mechanics run at blunder scale (\\(\chi^2\\) 100 / 81:
  * reject past \\(10\sigma\\), recover below \\(9\sigma\\)). Distinct from
  * [`EMPYREAN_REJECTION_CMC2003`] (the same mechanics at outlier
  * \\(3\sigma\\) scale): a row tagged here failed a \\(10\sigma\\) test, so
- * it is a data error — a transcription slip, a misidentification, another
- * object's row — not a statistical outlier under the fitted model. It is
+ * it is a data error (a transcription slip, a misidentification, another
+ * object's row), not a statistical outlier under the fitted model. It is
  * the rejection half of the robust recipe Student-t plus blunder
  * rejection: the heavy-tailed law absorbs the tail of the error
  * distribution, this gate removes what is not drawn from that
  * distribution at all.
  */
 #define EMPYREAN_REJECTION_BLUNDER 16
+
+/**
+ * The MPC marks the observation deprecated: it is no fit input and comes
+ * back as a stub, not selected.
+ */
+#define EMPYREAN_REJECTION_DEPRECATED_OBSERVATION 17
 
 /**
  * Rejection was not evaluated for this observation (e.g. evaluate path).
@@ -734,7 +1398,7 @@ typedef struct Session Session;
 #define EMPYREAN_REJECTION_KIND_ADAPTIVE 0
 
 /**
- * Carpino–Milani–Chesley (2003) χ²-with-hysteresis. Uses
+ * Carpino-Milani-Chesley (2003) χ²-with-hysteresis. Uses
  * `chi2_rej` / `chi2_rec` (the upper / lower hysteresis thresholds).
  */
 #define EMPYREAN_REJECTION_KIND_CMC2003 1
@@ -742,7 +1406,7 @@ typedef struct Session Session;
 /**
  * The blunder gate: the [`EMPYREAN_REJECTION_KIND_CMC2003`] hysteresis
  * mechanics at blunder scale (\\(\chi^2\\) 100 / 81). Carries no
- * thresholds of its own — the `chi2_*` fields are ignored — because
+ * thresholds of its own (the `chi2_*` fields are ignored), because
  * "blunder" is deliberately one fixed thing on every fit. Removes data
  * errors and leaves every statistical outlier in the fit; a row it
  * removes is tagged [`EMPYREAN_REJECTION_BLUNDER`]. The recommended
@@ -754,7 +1418,7 @@ typedef struct Session Session;
  * Engine default: the caller expresses no opinion and the engine decides
  * whether rejection runs (today it runs [`kind`](EmpyreanRejectionConfig::kind)).
  * The zero-initialized value. A non-Gaussian [`EmpyreanNoiseModel`] with
- * `enabled` left here is refused — the engine will not silently choose.
+ * `enabled` left here is refused; the engine will not silently choose.
  */
 #define EMPYREAN_REJECTION_ENABLED_DEFAULT 0
 
@@ -770,9 +1434,9 @@ typedef struct Session Session;
 
 /**
  * The classical Gaussian (normal) error law. Default; runs no
- * iteratively-reweighted least-squares pass — every `robust_weight` is
- * `1.0` and the covariance is the ordinary Gauss–Newton posterior.
- * [`EmpyreanNoiseModel::nu`] must be unset (0.0 or NaN) — a finite `nu`
+ * iteratively-reweighted least-squares pass; every `robust_weight` is
+ * `1.0` and the covariance is the ordinary Gauss-Newton posterior.
+ * [`EmpyreanNoiseModel::nu`] must be unset (0.0 or NaN); a finite `nu`
  * paired with this tag is refused, never silently dropped.
  */
 #define EMPYREAN_NOISE_MODEL_GAUSSIAN 0
@@ -799,18 +1463,18 @@ typedef struct Session Session;
 
 /**
  * Which information matrix the fit inverts for the posterior covariance
- * under a non-Gaussian [`EmpyreanNoiseModel`]. **Observed** information —
+ * under a non-Gaussian [`EmpyreanNoiseModel`]. **Observed** information:
  * the negative Hessian of the robust log-likelihood at the solution
  * (Efron & Hinkley 1978); the default. It conditions on which rows this
  * fit down-weighted; its per-row rank-1 correction can push it
  * non-positive-definite, which is refused by name and never repaired.
- * Both choices reduce to the Gauss–Newton normal matrix under the
+ * Both choices reduce to the Gauss-Newton normal matrix under the
  * Gaussian law.
  */
 #define EMPYREAN_COVARIANCE_INFORMATION_OBSERVED 0
 
 /**
- * **Expected** (Fisher) information — a scalar multiple of the Gaussian
+ * **Expected** (Fisher) information: a scalar multiple of the Gaussian
  * normal matrix, always positive definite when that is, but blind to
  * which rows were down-weighted. The named option, not the default.
  */
@@ -824,7 +1488,7 @@ typedef struct Session Session;
 
 /**
  * A station rule a preset constructor installed from a published floors
- * table (VFCC2017 / NEODyS).
+ * table (VFCC2017).
  */
 #define EMPYREAN_SIGMA_SOURCE_PRESET 1
 
@@ -835,7 +1499,7 @@ typedef struct Session Session;
 #define EMPYREAN_SIGMA_SOURCE_LAYER 2
 
 /**
- * [`EmpyreanWeightingConfig::default_sigma_arcsec`] — neither the record
+ * [`EmpyreanWeightingConfig::default_sigma_arcsec`]: neither the record
  * nor any rule supplied a σ, or, under the floor policy, applied as the
  * fallback floor.
  */
@@ -849,36 +1513,66 @@ typedef struct Session Session;
 #define EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED 4
 
 /**
- * The engine reported a σ-provenance the ABI does not model — a variant
+ * The engine reported a σ-provenance the ABI does not model: a variant
  * added upstream after this ABI was generated (scott's
  * [`SigmaSource`](scott::weighting::SigmaSource) is `#[non_exhaustive]`).
  * Reported as its own code so an unknown branch is never misreported as
- * [`EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED`] — a row weighted by an unknown
+ * [`EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED`]: a row weighted by an unknown
  * branch was still weighted. Its appearance means this ABI is older than
  * the engine and should be regenerated.
  */
 #define EMPYREAN_SIGMA_SOURCE_UNKNOWN 5
 
 /**
- * No weighting preset — the engine's explicit **uniform** primitive. Only
+ * The row stated its own type, or no VFCC2017 rule weighted it (a skipped
+ * stub, a radar row, a station rule of the caller's).
+ */
+#define EMPYREAN_TYPE_READING_NONE 0
+
+/**
+ * The row states ADES `mode` `UNK` and is read as photographic, the paper's
+ * rule by epoch.
+ */
+#define EMPYREAN_TYPE_READING_UNK_AS_PHOTOGRAPHIC 1
+
+/**
+ * A reading the engine names that this ABI has no code for (a variant added
+ * upstream after this ABI was generated). Never reported as
+ * [`EMPYREAN_TYPE_READING_NONE`].
+ */
+#define EMPYREAN_TYPE_READING_UNRECOGNIZED 2
+
+/**
+ * No weighting preset: the engine's explicit **uniform** primitive. Only
  * `additional_layers` contribute rules; with an empty list every row is
- * weighted at `default_sigma_arcsec` with no floors
- * (`SigmaPolicy::DefaultOnly`) and reports its σ source as `default`. It
+ * weighted at `default_sigma_arcsec` whatever sigma the row states
+ * (`SigmaPolicy::Replace`, unless `sigma_policy` names another) and reports
+ * its σ source as `default`. It
  * does NOT substitute a station-floors preset: a caller who wants VFCC2017
  * floors must request `EMPYREAN_WEIGHTING_PRESET_VFCC2017`.
  */
 #define EMPYREAN_WEIGHTING_PRESET_NONE 0
 
 /**
- * VFCC2017 — Vereš, Farnocchia, Chesley & Chamberlin 2017 station floors +
- * nightly de-weighting. The production default.
+ * VFCC2017: the Vereš, Farnocchia, Chesley & Chamberlin (2017) weighting
+ * scheme as the paper states it: its station and catalogue rules, by
+ * observation type, and its nightly law for CCD-class rows (the preset's
+ * own last layer), and nothing else: the paper alone. A row of a station
+ * the paper does not list (the James Webb Space Telescope, station 274) is
+ * weighted at the paper's satellite floor of 1.5 arcsec whatever σ it
+ * states; a caller who wants the engine's default requests
+ * `EMPYREAN_WEIGHTING_PRESET_EMPYREAN`.
  */
 #define EMPYREAN_WEIGHTING_PRESET_VFCC2017 1
 
 /**
- * NEODyS production preset.
+ * empyrean: the engine's default weighting. The VFCC2017 rules and nightly
+ * law of `EMPYREAN_WEIGHTING_PRESET_VFCC2017`, with empyrean's stated-sigma
+ * rule for the James Webb Space Telescope (station 274, floor 0.010
+ * arcsec) ahead of them. The default of every channel, with no layer
+ * added.
  */
-#define EMPYREAN_WEIGHTING_PRESET_NEODYS 2
+#define EMPYREAN_WEIGHTING_PRESET_EMPYREAN 3
 
 /**
  * `\sigma = \text{reported}` if present, else `\sigma = \text{rule}`.
@@ -891,11 +1585,77 @@ typedef struct Session Session;
 #define EMPYREAN_SIGMA_POLICY_FLOOR 1
 
 /**
+ * `\sigma = \text{rule}`: the rule's sigma replaces a reported one
+ * wholesale. Only for data whose stated sigmas are known to be wrong.
+ */
+#define EMPYREAN_SIGMA_POLICY_REPLACE 2
+
+/**
+ * [`EmpyreanWeightingLayer::sigma_scope`]: a station rule's sigma applies to
+ * every matched row, assigning it to a row that states none. The engine's
+ * own default and the zero value.
+ */
+#define EMPYREAN_SIGMA_SCOPE_EVERY_ROW 0
+
+/**
+ * [`EmpyreanWeightingLayer::sigma_scope`]: a station rule's sigma applies
+ * only to rows that state a sigma (both `rmsRA` and `rmsDec`); a row that
+ * states none falls through to the next rule or the default sigma. Scale and
+ * error-law resolution are unaffected.
+ */
+#define EMPYREAN_SIGMA_SCOPE_STATED_ONLY 1
+
+/**
+ * [`EmpyreanWeightingLayer::nightly_scheme`]: the paper's law (Veres et al.
+ * 2017): sigma unchanged for a night of four rows or fewer, then
+ * `\sigma\sqrt{N/4}`. The default and the zero value.
+ */
+#define EMPYREAN_NIGHTLY_SCHEME_PAPER 0
+
+/**
+ * [`EmpyreanWeightingLayer::nightly_scheme`]: the older full-batch law,
+ * `\sigma\sqrt{N}` for a night of `N` rows.
+ */
+#define EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH 1
+
+/**
+ * [`EmpyreanRejectionConfig::schedule`]: the engine's own choice (worst row
+ * first, falling back by its swamping test). The default and the zero value.
+ */
+#define EMPYREAN_REJECTION_REQUEST_SCHEDULE_ENGINE 0
+
+/**
+ * [`EmpyreanRejectionConfig::schedule`]: remove the worst row first, one row
+ * per pass.
+ */
+#define EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST 1
+
+/**
+ * [`EmpyreanRejectionConfig::schedule`]: remove every row over its gate at
+ * once.
+ */
+#define EMPYREAN_REJECTION_REQUEST_SCHEDULE_SIMULTANEOUS 2
+
+/**
  * `kind` discriminator on [`EmpyreanWeightingLayer`].
  */
 #define EMPYREAN_WEIGHTING_LAYER_OBSERVATORY_RULE 0
 
 #define EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING 1
+
+/**
+ * [`EmpyreanWeightingLayer::nightly_scope`]: the nightly law batches and
+ * deweights every optical row. The engine's own default and the zero value.
+ */
+#define EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW 0
+
+/**
+ * [`EmpyreanWeightingLayer::nightly_scope`]: the nightly law batches and
+ * deweights only the CCD-class rows (ADES `mode` `CCD`, `TDI` or `CMO`), as
+ * the paper states it and as the VFCC2017 preset installs it. A row of any
+ * other type, or of none, is neither counted in a batch nor deweighted.
+ */
+#define EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS 1
 
 /**
  * Debiasing-table identity tag. Currently EFCC2020 only.
@@ -924,12 +1684,12 @@ typedef struct Session Session;
 
 /**
  * Frozen storage width of the solved-parameter covariance matrix. Set
- * once at v0.9.0-rc.0 and never widened — there is no runtime
+ * once at v0.9.0-rc.0 and never widened; there is no runtime
  * `abi_version` negotiation, so the inline `matrix[W][W]` is baked into
  * the struct size. `20` is scott's STRUCTURAL maximum (6 state + 3
  * Marsden + 1 DT + 1 AMRAT + 3 thrust segments × 3). scott v1.14.0 today
  * caps the actually-producible width at 17 (`MAX_SOLVE_WIDTH`; its solve
- * guard rejects anything wider), so columns 17..20 are RESERVE — held for
+ * guard rejects anything wider), so columns 17..20 are RESERVE, held for
  * whatever axis combination scott may later admit past width 17, and zero
  * until then. (A 3-segment thrust solve already fits below 17; the reserve
  * is for the widest joint solves, not a specific axis.) A parameter beyond
@@ -940,7 +1700,7 @@ typedef struct Session Session;
 
 /**
  * `u32` sentinel for an absent slot tag (C has no `Option`). Consumers
- * MUST read the slot tags — a width alone is ambiguous (width 9 is
+ * MUST read the slot tags; a width alone is ambiguous (width 9 is
  * Marsden OR one-segment thrust).
  */
 #define EMPYREAN_SLOT_NONE 4294967295
@@ -960,7 +1720,7 @@ typedef struct Session Session;
 
 /**
  * The axis is not estimated but is uncertain, and that uncertainty
- * reaches the state through its measurement partials — Schmidt–Kalman
+ * reaches the state through its measurement partials, Schmidt-Kalman
  * consider analysis (Tapley, Byron D., Schutz, Bob E., and Born,
  * George H., *Statistical Orbit Determination*, Elsevier Academic
  * Press, 2004, ch. 6, "Consider Covariance Analysis").
@@ -970,12 +1730,12 @@ typedef struct Session Session;
 /**
  * The largest number of thrust Δv correction segments one fit can
  * declare, and the length of every per-segment thrust array on this
- * ABI — the dispositions, the Δv corrections, and their posterior
+ * ABI, the dispositions, the Δv corrections, and their posterior
  * covariances.
  *
  * A literal rather than an alias of the engine's own constant, because
  * cbindgen resolves array lengths textually and cannot see through a
- * crate it does not parse — an aliased value emits a header that names
+ * crate it does not parse: an aliased value emits a header that names
  * a macro it never defines. A compile-time assertion in the library's
  * own source keeps the literal honest: it fails the build the day the
  * engine's maximum moves, which is exactly when this ABI needs a fresh
@@ -1003,20 +1763,20 @@ typedef struct Session Session;
  * different release, and the remedy is to rebuild against that
  * release's header or to repoint at the matching engine. A difference
  * is therefore no longer evidence that a frozen struct moved, and an
- * equal value is what licenses the layouts below — `dlsym` resolves on
+ * equal value is what licenses the layouts below: `dlsym` resolves on
  * symbol name alone, and the names are stable across releases while the
  * shapes behind them are not, so a mismatch allowed to proceed reads
  * the caller's arguments through the wrong layout instead of failing.
  *
  * # The covariance surface
  *
- * An orbit's full uncertainty — the (6 + P) × (6 + P) joint over the state and
+ * An orbit's full uncertainty, the (6 + P) × (6 + P) joint over the state and
  * every solved parameter (the Marsden non-gravitational coefficients, the
- * non-grav time delay, the SRP area-to-mass ratio and each thrust Δv segment)
- * — is carried by ONE self-describing `EmpyreanPackedJoint`: three axis
+ * non-grav time delay, the SRP area-to-mass ratio and each thrust Δv segment),
+ * is carried by ONE self-describing `EmpyreanPackedJoint`: three axis
  * bitsets, a packed lower triangle, and the tagged side columns that name what
  * the joint describes. It is the single covariance home at this ABI, input and
- * output, at every width — on input it rides `EmpyreanOrbit.covariance`
+ * output, at every width; on input it rides `EmpyreanOrbit.covariance`
  * (caller-owned, borrowed for the call), and every result carries the same
  * struct (library-owned, released with its parent result).
  *
@@ -1027,7 +1787,7 @@ typedef struct Session Session;
  * generous relative tolerance is refused by name, never reconciled toward one.
  *
  * The packed triangle is in the coordinate's own element space and angular
- * unit — the angular state rows and columns in **degrees** for the angular
+ * unit, the angular state rows and columns in **degrees** for the angular
  * representations (unscaled for Cartesian), the same convention as the flat
  * 6×6, so the ABI carries one unit convention rather than two. Each boundary
  * converts between this degree basis and the engine's radian basis by the
@@ -1039,25 +1799,25 @@ typedef struct Session Session;
  * **The tag families.** The joint's side columns are read on output against
  * four value sets, and a fifth tags a mixture component:
  *
- * - `EMPYREAN_JOINT_QUALITY_*` — the covariance's definiteness
+ * - `EMPYREAN_JOINT_QUALITY_*`: the covariance's definiteness
  *   (positive-definite; positive-semidefinite, with the numerical rank and the
  *   null-axis bitset; indefinite; or repaired to positive-semidefinite);
- * - `EMPYREAN_JOINT_FUNCTIONAL_*` — which second moment the axes describe
+ * - `EMPYREAN_JOINT_FUNCTIONAL_*`: which second moment the axes describe
  *   (state, reception-epoch sky, or delay / Doppler);
- * - `EMPYREAN_JOINT_PROVENANCE_*` — whether the engine derived the moment or it
+ * - `EMPYREAN_JOINT_PROVENANCE_*`: whether the engine derived the moment or it
  *   was asserted by an external source at ingestion;
- * - `EMPYREAN_JOINT_ASSERTED_SOURCE_*` — which external source asserted it,
+ * - `EMPYREAN_JOINT_ASSERTED_SOURCE_*`: which external source asserted it,
  *   meaningful only for an asserted joint and otherwise the `_NONE` sentinel,
  *   so an SBDB-sourced orbit re-fed to the engine keeps its provenance and
  *   source instead of being silently re-tagged;
- * - `EMPYREAN_MIXTURE_COMPONENT_STATUS_*` — how one adaptive-Gaussian-mixture
+ * - `EMPYREAN_MIXTURE_COMPONENT_STATUS_*`: how one adaptive-Gaussian-mixture
  *   component resolved at a close approach (resolved, curvature-refused,
  *   unresolved, or failed).
  *
  * **Refusals carry their reason by code.** Every boundary that turns a
- * caller-supplied packed joint into an engine covariance — a direct push,
+ * caller-supplied packed joint into an engine covariance (a direct push,
  * every batch builder, the OD / ephemeris / impact inputs AND the orbit file
- * writers — refuses a malformed wire row with a per-variant code in the
+ * writers) refuses a malformed wire row with a per-variant code in the
  * reserved block −40 … −49, one per failure axis (the `EMPYREAN_PUSH_*`
  * codes), never a single code with the detail only in the message.
  * `empyrean_transform_orbits` transports the whole joint through the
@@ -1069,7 +1829,7 @@ typedef struct Session Session;
  * There are no separate per-parameter covariance fields on this ABI: a solved
  * parameter's non-grav, SRP or thrust prior and posterior variance ride the
  * joint's own axes, never a scalar beside it. The third-order covariance kind
- * is removed — its tag value (2) is left unassigned, and a caller passing it is
+ * is removed; its tag value (2) is left unassigned, and a caller passing it is
  * refused by name.
  *
  * **The version scheme.** The C ABI carries the distribution's own
@@ -1078,7 +1838,7 @@ typedef struct Session Session;
  * whether or not any boundary type changed: the ABI is versioned by the
  * release that ships it, not by an independent counter.
  *
- * **The scheme begins with 0.10.0**, which reports `1000` — the
+ * **The scheme begins with 0.10.0**, which reports `1000`, the
  * smallest value it can produce. Every release before it reported the
  * retired independent counter instead; its last published value is 2,
  * shipped by v0.9.0. That is why values below 1000 are counter-era and
@@ -1087,7 +1847,7 @@ typedef struct Session Session;
  * **Only the base version is encoded.** The pre-release suffix is not:
  * `0.10.0-rc.1` and `0.10.0` both report `1000`. So this number
  * separates one version from another, and never a version from its own
- * pre-releases — if a boundary type moves inside a pre-release cycle,
+ * pre-releases: if a boundary type moves inside a pre-release cycle,
  * the handshake will not catch the mismatch and both sides have to be
  * rebuilt together. Across the pre-releases of a single version, the
  * artifact or tag that was installed is the only thing that identifies
@@ -1095,7 +1855,7 @@ typedef struct Session Session;
  *
  * The distribution's own release string is not exported. A consumer
  * identifies the build it is running by the artifact or tag it
- * installed; `empyrean_version_string()` reports something else — the
+ * installed; `empyrean_version_string()` reports something else: the
  * build provenance of the closed-source engine crates behind this
  * boundary, not this distribution's version.
  *
@@ -1103,25 +1863,25 @@ typedef struct Session Session;
  * [`EmpyreanEventConfig`](crate::propagate::EmpyreanEventConfig) grew
  * 40 → 56 bytes by value, shifting every field after `events` in
  * [`EmpyreanPropagationConfig`](crate::propagate::EmpyreanPropagationConfig)
- * (296 → 312) and
+ * (256 → 272) and
  * [`EmpyreanEphemerisConfig`](crate::ephemeris::EmpyreanEphemerisConfig)
- * (320 → 336); this is a layout break and `EMPYREAN_ABI_VERSION` must
+ * (264 → 280); this is a layout break and `EMPYREAN_ABI_VERSION` must
  * move with the next version bump.
  *
  * The shifted offsets, for a consumer re-deriving a hand-mirrored
  * struct: `diagnostics` 160→176, `num_threads` 200→216, `advanced`
  * 208→224, `ephemeris_overlap_policy` 288→304, and
  * `compute_diagnostics` 312→328. Re-derive the whole layout rather than
- * appending to it — writing `num_threads` at its old offset lands
+ * appending to it: writing `num_threads` at its old offset lands
  * inside `diagnostics` with no diagnostic of any kind. Recompiling
  * against the current header is the fix; a caller compiled against the
  * 0.10.0 header and this library refuse each other at load by the version
  * handshake.
  *
- * The release's other boundary additions —
+ * The release's other boundary additions,
  * [`empyrean_error_location`](crate::empyrean_error_location),
  * [`empyrean_error_location_free`](crate::empyrean_error_location_free)
- * and [`EmpyreanErrorLocation`](crate::EmpyreanErrorLocation) — which
+ * and [`EmpyreanErrorLocation`](crate::EmpyreanErrorLocation), which
  * take nothing away from any existing layout; they ship under this
  * cycle's number, 1100.
  */
@@ -1151,7 +1911,7 @@ typedef struct Session Session;
  * Anchor the fitted orbit at the IOD epoch (the epoch the initial-
  * orbit determination produced). Matches OrbFit's `epoch.eq0` and
  * find_orb's "anchor at most recent good fit" pattern. Useful for
- * multi-year arcs whose mid-arc target lies in a chaotic interval —
+ * multi-year arcs whose mid-arc target lies in a chaotic interval:
  * keeps the integrator anchor inside the IOD opposition window.
  */
 #define EMPYREAN_OUTPUT_EPOCH_IOD_EPOCH 3
@@ -1163,6 +1923,431 @@ typedef struct Session Session;
 #define EMPYREAN_REPRESENTATION_COMETARY 2
 
 #define EMPYREAN_REPRESENTATION_SPHERICAL 3
+
+/**
+ * The row was debiased, or the fit never weighted it.
+ */
+#define EMPYREAN_NOT_DEBIASED_NONE 0
+
+/**
+ * Debiasing was switched off in the configuration.
+ */
+#define EMPYREAN_NOT_DEBIASED_DEBIASING_OFF 1
+
+/**
+ * The row states no star catalogue.
+ */
+#define EMPYREAN_NOT_DEBIASED_NO_CATALOGUE 2
+
+/**
+ * The row states a catalogue the MPC's list does not name.
+ */
+#define EMPYREAN_NOT_DEBIASED_CATALOGUE_UNKNOWN 3
+
+/**
+ * The catalogue is one JPL's table does not debias.
+ */
+#define EMPYREAN_NOT_DEBIASED_CATALOGUE_NOT_DEBIASED_BY_JPL 4
+
+/**
+ * The catalogue is a reference catalogue: the frame itself, with no bias.
+ */
+#define EMPYREAN_NOT_DEBIASED_REFERENCE_CATALOGUE 5
+
+/**
+ * The catalogue has no entry in the loaded table.
+ */
+#define EMPYREAN_NOT_DEBIASED_CATALOGUE_NOT_IN_TABLE 6
+
+/**
+ * The table has no value for the row's sky cell.
+ */
+#define EMPYREAN_NOT_DEBIASED_NO_VALUE_FOR_SKY_CELL 7
+
+/**
+ * A reason the engine names that this ABI has no code for. Never
+ * [`EMPYREAN_NOT_DEBIASED_NONE`].
+ */
+#define EMPYREAN_NOT_DEBIASED_UNRECOGNIZED 8
+
+/**
+ * [`EmpyreanODResult::delivery`]: the fit was solved at the date asked.
+ */
+#define EMPYREAN_DELIVERY_SOLVED 0
+
+/**
+ * [`EmpyreanODResult::delivery`]: the date asked lay outside the data; the
+ * orbit is the engine's flight of the posterior to it.
+ */
+#define EMPYREAN_DELIVERY_TRANSPORTED 1
+
+/**
+ * [`EmpyreanODResult::weighting_table`]: a chain the caller assembled.
+ */
+#define EMPYREAN_WEIGHTING_TABLE_CUSTOM 1
+
+/**
+ * [`EmpyreanODResult::weighting_table`]: the VFCC2017 rules as the paper
+ * states them.
+ */
+#define EMPYREAN_WEIGHTING_TABLE_VFCC2017 2
+
+/**
+ * [`EmpyreanODResult::weighting_table`]: the VFCC2017 rules with empyrean's
+ * stated-sigma rule for station 274 ahead of them.
+ */
+#define EMPYREAN_WEIGHTING_TABLE_EMPYREAN 3
+
+/**
+ * A capture check this build has no code for.
+ */
+#define EMPYREAN_CAPTURE_CHECK_UNRECOGNIZED 0
+
+/**
+ * The fitted orbit is bound to a planet: `capture_body_naif_id`,
+ * `capture_epoch_mjd_tdb` and `capture_found` are set.
+ */
+#define EMPYREAN_CAPTURE_CHECK_BOUND 1
+
+/**
+ * The fitted orbit is bound to no planet over the span of its rows.
+ */
+#define EMPYREAN_CAPTURE_CHECK_NOT_BOUND 2
+
+/**
+ * The check could not be made: `capture_failure_kind` and
+ * `capture_failure_detail` say why; the gravity-only fit is delivered.
+ */
+#define EMPYREAN_CAPTURE_CHECK_FAILED 3
+
+/**
+ * Where the bound state was found: a value this build has no code for.
+ */
+#define EMPYREAN_CAPTURE_FOUND_UNRECOGNIZED 0
+
+/**
+ * At the fit's epoch.
+ */
+#define EMPYREAN_CAPTURE_FOUND_FIT_EPOCH 1
+
+/**
+ * At a capture event of the propagation over the arc.
+ */
+#define EMPYREAN_CAPTURE_FOUND_CAPTURE_EVENT 2
+
+/**
+ * At the end of the arc.
+ */
+#define EMPYREAN_CAPTURE_FOUND_ARC_END 3
+
+/**
+ * A model this build has no code for.
+ */
+#define EMPYREAN_NON_GRAV_CANDIDATE_MODEL_UNRECOGNIZED 0
+
+/**
+ * Gravity only.
+ */
+#define EMPYREAN_NON_GRAV_CANDIDATE_MODEL_GRAVITY_ONLY 1
+
+/**
+ * A1 alone under a radial law (`law_*`).
+ */
+#define EMPYREAN_NON_GRAV_CANDIDATE_MODEL_RADIAL 2
+
+/**
+ * An outcome this build has no code for.
+ */
+#define EMPYREAN_CANDIDATE_OUTCOME_UNRECOGNIZED 0
+
+/**
+ * The candidate was delivered.
+ */
+#define EMPYREAN_CANDIDATE_OUTCOME_KEPT 1
+
+/**
+ * The data did not call for it.
+ */
+#define EMPYREAN_CANDIDATE_OUTCOME_NOT_SIGNIFICANT 2
+
+/**
+ * Refused by name: see `refusal`.
+ */
+#define EMPYREAN_CANDIDATE_OUTCOME_REFUSED 3
+
+/**
+ * Its fit did not converge: see `non_convergence`.
+ */
+#define EMPYREAN_CANDIDATE_OUTCOME_DID_NOT_CONVERGE 4
+
+/**
+ * A refusal this build has no code for.
+ */
+#define EMPYREAN_CANDIDATE_REFUSAL_UNRECOGNIZED 0
+
+/**
+ * The likelihood ratio and the Wald statistic disagreed on significance:
+ * `likelihood_ratio`, `wald`.
+ */
+#define EMPYREAN_CANDIDATE_REFUSAL_STATISTICS_DISAGREE 1
+
+/**
+ * A1 larger than any compact body of the fitted brightness could feel:
+ * `magnitude`.
+ */
+#define EMPYREAN_CANDIDATE_REFUSAL_IMPLAUSIBLE_MAGNITUDE 2
+
+/**
+ * The brightness was unknown: `reason`, `detail`.
+ */
+#define EMPYREAN_CANDIDATE_REFUSAL_BRIGHTNESS_UNKNOWN 3
+
+/**
+ * The two fits could not be scored on one row set: `reason`, `detail`.
+ */
+#define EMPYREAN_CANDIDATE_REFUSAL_UNSCORED 4
+
+/**
+ * The over-dispersion could not be formed.
+ */
+#define EMPYREAN_CANDIDATE_REFUSAL_CORRELATION_SCALE_UNAVAILABLE 5
+
+/**
+ * A non-convergence this build has no code for.
+ */
+#define EMPYREAN_CANDIDATE_NON_CONVERGENCE_UNRECOGNIZED 0
+
+/**
+ * A fit of the candidate failed: `reason` (the stage), `detail`.
+ */
+#define EMPYREAN_CANDIDATE_NON_CONVERGENCE_FIT 1
+
+/**
+ * The alternation did not settle in `refits` refits.
+ */
+#define EMPYREAN_CANDIDATE_NON_CONVERGENCE_NOT_SETTLED 2
+
+/**
+ * A field of the captured record that does not apply to its kind.
+ */
+#define EMPYREAN_CAPTURED_NOT_APPLICABLE -1
+
+/**
+ * A test this build has no code for (an engine variant added after this
+ * release). Never a valid specific test.
+ */
+#define EMPYREAN_NON_GRAV_TEST_UNRECOGNIZED 0
+
+/**
+ * The capped likelihood ratio of the gravity-only fit and the wider fit
+ * on one row set.
+ */
+#define EMPYREAN_NON_GRAV_TEST_CAPPED_LIKELIHOOD_RATIO 1
+
+/**
+ * The Wald test of the solved coefficients against zero, when the
+ * gravity-only fit stalled.
+ */
+#define EMPYREAN_NON_GRAV_TEST_WALD 2
+
+/**
+ * The judgement was formed: no unscored cause.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_NOT_APPLICABLE -1
+
+/**
+ * An unscored cause this build has no code for.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_UNRECOGNIZED 0
+
+/**
+ * The two fits returned different numbers of optical rows.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_ROW_COUNT 1
+
+/**
+ * The two fits' optical rows at one position carry different ids.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_ROW_ID 2
+
+/**
+ * An optical row admitted by one fit and not the other.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_ADMISSION 3
+
+/**
+ * An optical row whose chi-square is not finite while rejection did not run.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_NON_FINITE_ROW 4
+
+/**
+ * The two fits returned different numbers of radar rows.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_COUNT 5
+
+/**
+ * The two fits' radar rows at one position disagree.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_ID 6
+
+/**
+ * A radar row's chi-square is not finite under one of the fits.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_RADAR_CHI2 7
+
+/**
+ * The radar rows could not be built.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROWS 8
+
+/**
+ * No optical row was admitted.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_NO_ADMITTED_ROWS 9
+
+/**
+ * The wider fit solved a number of Marsden coefficients the test is not
+ * defined for.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_COEFFICIENTS 10
+
+/**
+ * The wider fit carries no solved covariance.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_NO_COVARIANCE 11
+
+/**
+ * The solved coefficients' covariance is not positive definite.
+ */
+#define EMPYREAN_NON_GRAV_UNSCORED_COVARIANCE 12
+
+/**
+ * The correction was not attempted because the trust region had not
+ * stalled. Fields: `count` (consecutive propagated rejections), `other_count`
+ * (the threshold).
+ */
+#define EMPYREAN_GEODESIC_DECLINE_NOT_STALLED 1
+
+/**
+ * The fit solves parameters beyond the six state components. Field:
+ * `count` (the solved width).
+ */
+#define EMPYREAN_GEODESIC_DECLINE_FORCE_MODEL_PARAMETERS_SOLVED 2
+
+/**
+ * The trial's step does not change the state it would evaluate.
+ */
+#define EMPYREAN_GEODESIC_DECLINE_STEP_BELOW_STATE_RESOLUTION 3
+
+/**
+ * The solve carries no frozen force-model handle to fly the curvature on.
+ */
+#define EMPYREAN_GEODESIC_DECLINE_SYSTEM_UNAVAILABLE 4
+
+/**
+ * No committed evaluation has supplied the geometry the flight needs.
+ */
+#define EMPYREAN_GEODESIC_DECLINE_NO_COMMITTED_GEOMETRY 5
+
+/**
+ * The curvature flight struck a body before an observation. Fields:
+ * `epoch_mjd_tdb` (the observation), `event_epoch_mjd_tdb` (the impact),
+ * `body_naif_id`.
+ */
+#define EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PAST_IMPACT 6
+
+/**
+ * As 6, with no orientation kernel for the struck body. Adds `bpc_loaded`.
+ */
+#define EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_WITHOUT_BPC 7
+
+/**
+ * An observation lies before the flight's own backward-leg surface egress.
+ * Fields: `epoch_mjd_tdb`, `event_epoch_mjd_tdb` (the egress), `body_naif_id`.
+ */
+#define EMPYREAN_GEODESIC_DECLINE_OBSERVATION_BEFORE_EGRESS 8
+
+/**
+ * As 8, with no orientation kernel for the body. Adds `bpc_loaded`.
+ */
+#define EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_BEFORE_EGRESS_WITHOUT_BPC 9
+
+/**
+ * A body id field that does not apply to the decline's kind.
+ */
+#define EMPYREAN_NAIF_ID_NOT_APPLICABLE INT32_MIN
+
+/**
+ * A TT minus UT1 correlation-window offset.
+ */
+#define EMPYREAN_NUISANCE_COLUMN_TT_MINUS_UT1_WINDOW 1
+
+/**
+ * A station's right-ascension bias.
+ */
+#define EMPYREAN_NUISANCE_COLUMN_STATION_RA 2
+
+/**
+ * A station's declination bias.
+ */
+#define EMPYREAN_NUISANCE_COLUMN_STATION_DEC 3
+
+/**
+ * A station's timing bias.
+ */
+#define EMPYREAN_NUISANCE_COLUMN_STATION_TIMING 4
+
+/**
+ * Seconds.
+ */
+#define EMPYREAN_NUISANCE_UNIT_SECONDS 1
+
+/**
+ * Arcseconds.
+ */
+#define EMPYREAN_NUISANCE_UNIT_ARCSEC 2
+
+/**
+ * The orbit was marginalized over when the offset was reported.
+ */
+#define EMPYREAN_OFFSET_CONDITIONING_MARGINALIZED 1
+
+/**
+ * The orbit was held fixed when the offset was reported.
+ */
+#define EMPYREAN_OFFSET_CONDITIONING_FIXED 2
+
+/**
+ * Rejection did not run.
+ */
+#define EMPYREAN_REJECTION_SCHEDULE_NOT_RUN 1
+
+/**
+ * Every pass removed at most its worst row.
+ */
+#define EMPYREAN_REJECTION_SCHEDULE_WORST_FIRST 2
+
+/**
+ * Passes removed every row over the gate; see
+ * `EmpyreanODResult::rejection_schedule_from_pass`.
+ */
+#define EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS 3
+
+/**
+ * No prior entered the delivered fit.
+ */
+#define EMPYREAN_PRIOR_OUTCOME_UNUSED 1
+
+/**
+ * The delivered fit was solved with the supplied prior.
+ */
+#define EMPYREAN_PRIOR_OUTCOME_APPLIED 2
+
+/**
+ * The prior failed the consistency check and the delivered fit was solved
+ * without it.
+ */
+#define EMPYREAN_PRIOR_OUTCOME_DROPPED_AS_INCONSISTENT 3
 
 /**
  * The object delivered a fit; `error` is null.
@@ -1189,7 +2374,7 @@ typedef struct Session Session;
 /**
  * The loaded Earth-orientation (BPC) coverage does not span the
  * observations. An **engine-configuration** failure, not a property of
- * the data — the three-Earth-kernel set must be present.
+ * the data: the three-Earth-kernel set must be present.
  */
 #define EMPYREAN_OD_FAILURE_EARTH_ORIENTATION_COVERAGE 4
 
@@ -1232,8 +2417,8 @@ typedef struct Session Session;
 /**
  * An input row carries no object identifier (`permID` / `provID` /
  * `trkSub` all absent). This is a whole-batch grouping refusal
- * (scott #126), so it surfaces at the CALL level — the
- * [`EMPYREAN_DETERMINE_BATCH_ABORT`] return naming the offending rows —
+ * (scott #126), so it surfaces at the CALL level (the
+ * [`EMPYREAN_DETERMINE_BATCH_ABORT`] return naming the offending rows),
  * not per object; the code is defined here only to keep
  * [`determine_error_code`] exhaustive, so a stray per-object occurrence
  * would be named rather than misreported.
@@ -1248,12 +2433,20 @@ typedef struct Session Session;
  * against a default geometry while reporting success. The message names
  * the offending code and its observation index. Split from the generic
  * [`EMPYREAN_OD_FAILURE_OBSERVER_CONSTRUCTION`] catch-all so the one
- * failure a caller fixes by registering a code — rather than by loading a
- * kernel or supplying per-observation coordinates — is named on its own
+ * failure a caller fixes by registering a code, rather than by loading a
+ * kernel or supplying per-observation coordinates, is named on its own
  * axis. Mirrors
  * `scott::determine::DetermineError::UnknownObservatoryCode`.
  */
 #define EMPYREAN_OD_FAILURE_UNKNOWN_OBSERVATORY_CODE 12
+
+/**
+ * The influence pass refused a self-consistency law the published
+ * per-observation diagnostics must satisfy, so the fit is not delivered.
+ * The message names the law. Mirrors
+ * `scott::determine::DetermineError::Influence`.
+ */
+#define EMPYREAN_OD_FAILURE_INFLUENCE 13
 
 /**
  * No specific OD error: a delivered fit, or a failure classified under a
@@ -1290,11 +2483,6 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_EPHEMERIS_GENERATION 5
 
 /**
- * The normal matrix is singular — no state correction can be solved.
- */
-#define EMPYREAN_OD_ERROR_SINGULAR_NORMAL_MATRIX 6
-
-/**
  * No observations carried valid Jacobians / STMs to fit against.
  */
 #define EMPYREAN_OD_ERROR_NO_VALID_OBSERVATIONS 7
@@ -1307,7 +2495,7 @@ typedef struct Session Session;
 
 /**
  * The solve did not reach a deliverable iterate (read the message for the
- * solver stop — the iteration budget is usually not the cause).
+ * solver stop; the iteration budget is usually not the cause).
  */
 #define EMPYREAN_OD_ERROR_NOT_CONVERGED 9
 
@@ -1323,7 +2511,7 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_NON_FINITE_TRIAL_COSTS 11
 
 /**
- * A full evaluation at the initial point was non-finite or negative —
+ * A full evaluation at the initial point was non-finite or negative:
  * no valid reference state to retreat to.
  */
 #define EMPYREAN_OD_ERROR_NON_FINITE_EVALUATION 12
@@ -1335,7 +2523,7 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_PERIHELION_EPOCH_REQUIRES_HELIOCENTRIC 13
 
 /**
- * Nearest-perihelion resolution produced a non-finite time — the orbit
+ * Nearest-perihelion resolution produced a non-finite time; the orbit
  * is too near parabolic for the two-body \\(t_p = t - M/n\\).
  */
 #define EMPYREAN_OD_ERROR_PERIHELION_EPOCH_NON_FINITE 14
@@ -1352,8 +2540,8 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_INVALID_SOLVER_CONFIG 16
 
 /**
- * A solver knob was set that names a code path this engine no longer has
- * — the request, not the value, is the problem.
+ * A solver knob was set that names a code path this engine no longer has:
+ * the request, not the value, is the problem.
  */
 #define EMPYREAN_OD_ERROR_RETIRED_SOLVER_KNOB 17
 
@@ -1393,7 +2581,7 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_NON_GRAV_DT_MISSING 23
 
 /**
- * A DT solve was requested but its variance is absent — the column is
+ * A DT solve was requested but its variance is absent; the column is
  * unconstrained and unobservable without it.
  */
 #define EMPYREAN_OD_ERROR_DT_PRIOR_MISSING 24
@@ -1411,7 +2599,7 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_SRP_PARAMS_MISSING 26
 
 /**
- * An AMRAT solve was requested but its variance is absent — the column
+ * An AMRAT solve was requested but its variance is absent; the column
  * is unconstrained and unobservable without it.
  */
 #define EMPYREAN_OD_ERROR_AMRAT_PRIOR_MISSING 27
@@ -1430,8 +2618,9 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_ARC_TRUNCATION_DISABLED 29
 
 /**
- * An observation's reported σ (ADES `rmsRA` / `rmsDec`) is non-finite or
- * non-positive.
+ * An observation's reported uncertainty (ADES `rmsRA` / `rmsDec`, or the
+ * time's `rmsTime` / `precTime`) is non-finite or non-positive. The
+ * message names the row, its `obsID` and the value.
  */
 #define EMPYREAN_OD_ERROR_INVALID_OBSERVATION_UNCERTAINTY 30
 
@@ -1447,7 +2636,7 @@ typedef struct Session Session;
 
 /**
  * The loaded Earth-orientation (BPC) coverage does not span the
- * observations — an engine-configuration failure, not a data property.
+ * observations: an engine-configuration failure, not a data property.
  */
 #define EMPYREAN_OD_ERROR_EARTH_ORIENTATION_COVERAGE_INCOMPLETE 33
 
@@ -1471,7 +2660,7 @@ typedef struct Session Session;
 
 /**
  * Transforming the Cartesian fit into the requested representation
- * failed — the orbit is degenerate for it (e.g. Keplerian with
+ * failed; the orbit is degenerate for it (e.g. Keplerian with
  * \\(e \ge 1\\)).
  */
 #define EMPYREAN_OD_ERROR_DEGENERATE_REPRESENTATION 37
@@ -1483,7 +2672,7 @@ typedef struct Session Session;
 
 /**
  * A non-Gaussian noise model was configured with outlier rejection left
- * at the engine default — a trimmed-t fit by accident, refused rather
+ * at the engine default (a trimmed-t fit by accident), refused rather
  * than chosen silently.
  */
 #define EMPYREAN_OD_ERROR_NOISE_MODEL_REJECTION_UNSET 39
@@ -1556,7 +2745,7 @@ typedef struct Session Session;
 
 /**
  * An observation names an observatory code that cannot be resolved to an
- * observer — the single-fit (`evaluate` / `refine`) surfacing of the same
+ * observer: the single-fit (`evaluate` / `refine`) surfacing of the same
  * refusal a batch `determine` reports as
  * [`EMPYREAN_OD_FAILURE_UNKNOWN_OBSERVATORY_CODE`]. A hard refusal, never
  * a deselect; the message names the offending code and its observation
@@ -1575,7 +2764,7 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_INVALID_WEIGHTING_CONFIG 50
 
 /**
- * An observation's assembled 2×2 weight matrix is non-finite — the last
+ * An observation's assembled 2×2 weight matrix is non-finite: the last
  * guard before the solve's Cholesky factorization, so a poisoned weight
  * is refused by name here rather than crashed on. The message names the
  * offending observation. Mirrors
@@ -1594,7 +2783,7 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_WEIGHT_MATRIX_NOT_POSITIVE_DEFINITE 52
 
 /**
- * A solved parameter axis the observations carry no information on — a
+ * A solved parameter axis the observations carry no information on: a
  * converged fit that would otherwise publish the prior back as a
  * posterior, or a non-finite solved estimate. Refused by name rather
  * than returning a prior echo under a posterior's name. The message
@@ -1605,10 +2794,815 @@ typedef struct Session Session;
 #define EMPYREAN_OD_ERROR_SOLVED_AXIS_UNCONSTRAINED 53
 
 /**
+ * A caller orbit is stated in a frame the entry conversion cannot rotate to
+ * ICRF, so it is refused before any fit work. Mirrors
+ * `scott::od::ODError::SeedFrameNotRotatableToICRF`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_FRAME_NOT_ROTATABLE_TO_ICRF 54
+
+/**
+ * A caller orbit is stated about an origin that cannot be resolved against
+ * the solar-system barycentre at its epoch, so it is refused before any fit
+ * work. Mirrors `scott::od::ODError::SeedOriginNotResolvableToSSB`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_ORIGIN_NOT_RESOLVABLE_TO_SSB 55
+
+/**
+ * A caller orbit stated in elements cannot be converted to Cartesian, so it
+ * is refused before any fit work. Mirrors
+ * `scott::od::ODError::SeedRepresentationNotConvertible`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_REPRESENTATION_NOT_CONVERTIBLE 56
+
+/**
+ * A caller orbit's covariance cannot be re-expressed in Cartesian ICRF about
+ * the barycentre, so it is refused before any fit work. Mirrors
+ * `scott::od::ODError::SeedJointNotTransportable`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_JOINT_NOT_TRANSPORTABLE 57
+
+/**
+ * The loaded data hold no gravitational parameter for a body an element
+ * conversion needs one for. Mirrors
+ * `scott::od::ODError::MissingGravitationalParameter`.
+ */
+#define EMPYREAN_OD_ERROR_MISSING_GRAVITATIONAL_PARAMETER 58
+
+/**
+ * An origin a fitted state must be stated about cannot be resolved against
+ * the barycentre at that state's epoch. Mirrors
+ * `scott::od::ODError::OriginNotResolvable`.
+ */
+#define EMPYREAN_OD_ERROR_ORIGIN_NOT_RESOLVABLE 59
+
+/**
+ * The engine refused the geodesic-acceleration curvature flight for a
+ * configuration-class reason. Mirrors
+ * `scott::od::ODError::CurvatureFlightRefused`.
+ */
+#define EMPYREAN_OD_ERROR_CURVATURE_FLIGHT_REFUSED 60
+
+/**
+ * The matrix the solve inverts is not determined by the data and the prior
+ * (it is rank deficient); no state correction can be solved. Replaces the
+ * retired singular-normal-matrix code 6. Mirrors
+ * `scott::od::ODError::RankDeficientNormalMatrix`.
+ */
+#define EMPYREAN_OD_ERROR_RANK_DEFICIENT_NORMAL_MATRIX 61
+
+/**
+ * The fit has no positive residual degrees of freedom, so it has no honest
+ * reduced chi-square to scale its influence diagnostics against. Mirrors
+ * `scott::od::ODError::NonPositiveDegreesOfFreedom`.
+ */
+#define EMPYREAN_OD_ERROR_NON_POSITIVE_DEGREES_OF_FREEDOM 62
+
+/**
+ * A rejection removal would leave too few rows to carry the fit, so it is
+ * refused rather than made. Mirrors
+ * `scott::od::ODError::RejectionFloorReached`.
+ */
+#define EMPYREAN_OD_ERROR_REJECTION_FLOOR_REACHED 63
+
+/**
+ * A rejection run's selection was still changing after the engine's pass
+ * cap. Mirrors `scott::od::ODError::RejectionDidNotSettle`.
+ */
+#define EMPYREAN_OD_ERROR_REJECTION_DID_NOT_SETTLE 64
+
+/**
+ * The requested non-gravitational model is not a usable law. Mirrors
+ * `scott::od::ODError::InvalidNonGravModel`.
+ */
+#define EMPYREAN_OD_ERROR_INVALID_NON_GRAV_MODEL 65
+
+/**
+ * An explicit non-gravitational model was given with a solve-for set that
+ * solves no non-gravitational coefficient. Mirrors
+ * `scott::od::ODError::NonGravModelWithoutNonGravFit`.
+ */
+#define EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITHOUT_NON_GRAV_FIT 66
+
+/**
+ * An explicit non-gravitational model differs from the law the starting
+ * orbit declares while the solve holds a declared coefficient fixed. Mirrors
+ * `scott::od::ODError::NonGravModelWithUnsolvedCoefficient`.
+ */
+#define EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITH_UNSOLVED_COEFFICIENT 67
+
+/**
+ * A starting orbit declares a covariance on a non-gravitational block that
+ * the solve neither solves nor considers. Mirrors
+ * `scott::od::ODError::DeclaredCovarianceNeedsConsider`.
+ */
+#define EMPYREAN_OD_ERROR_DECLARED_COVARIANCE_NEEDS_CONSIDER 68
+
+/**
+ * A thrust segment is solved or considered but the orbit carries no prior
+ * for it. Mirrors `scott::od::ODError::ThrustSegmentPriorMissing`.
+ */
+#define EMPYREAN_OD_ERROR_THRUST_SEGMENT_PRIOR_MISSING 69
+
+/**
+ * A Marsden coefficient is solved or considered but the orbit's uncertainty
+ * carries no prior for it. Mirrors
+ * `scott::od::ODError::MarsdenPriorMissing`.
+ */
+#define EMPYREAN_OD_ERROR_MARSDEN_PRIOR_MISSING 70
+
+/**
+ * The rows inside the seed window that the seed did not use could not be
+ * fitted together with the rows it used. Mirrors
+ * `scott::od::ODError::SeedWindowRowsNotAbsorbed`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_WINDOW_ROWS_NOT_ABSORBED 71
+
+/**
+ * The fit could not be carried to the requested output epoch: the transfer
+ * or the confirmation solve there failed. Mirrors
+ * `scott::od::ODError::OutputEpochConfirmation`.
+ */
+#define EMPYREAN_OD_ERROR_OUTPUT_EPOCH_CONFIRMATION 72
+
+/**
+ * The output-epoch confirmation converged to a posterior that disagrees with
+ * the fit it confirms. Mirrors
+ * `scott::od::ODError::ConfirmationPosteriorDisagrees`.
+ */
+#define EMPYREAN_OD_ERROR_CONFIRMATION_POSTERIOR_DISAGREES 73
+
+/**
+ * The fit converged but the evaluation of the supplied rows against the
+ * delivered orbit failed. Mirrors `scott::od::ODError::PostFitEvaluation`.
+ */
+#define EMPYREAN_OD_ERROR_POST_FIT_EVALUATION 74
+
+/**
+ * An optical row states an observer position in a system whose origin the
+ * engine cannot resolve. Mirrors
+ * `scott::od::ODError::ObserverPositionWithoutCentre`.
+ */
+#define EMPYREAN_OD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE 75
+
+/**
+ * The default configuration asked for the catalog debiasing and its table is
+ * not on disk or does not parse. Mirrors
+ * `scott::od::ODError::DebiasingTableMissing`.
+ */
+#define EMPYREAN_OD_ERROR_DEBIASING_TABLE_MISSING 76
+
+/**
+ * The trajectory of the evaluated state passes through a body before an
+ * observation the fit needs. Mirrors
+ * `scott::od::ODError::TrajectoryImpactsBody`.
+ */
+#define EMPYREAN_OD_ERROR_TRAJECTORY_IMPACTS_BODY 77
+
+/**
+ * The orbit's declared covariance carries a solved-parameter axis that has
+ * no force record to attach to. Mirrors
+ * `scott::od::ODError::ParameterAxisWithoutForceRecord`.
+ */
+#define EMPYREAN_OD_ERROR_PARAMETER_AXIS_WITHOUT_FORCE_RECORD 78
+
+/**
+ * A thrust arc names a central body the force model cannot resolve as its
+ * steering centre. Mirrors
+ * `scott::od::ODError::ThrustCentralBodyUnresolved`.
+ */
+#define EMPYREAN_OD_ERROR_THRUST_CENTRAL_BODY_UNRESOLVED 79
+
+/**
+ * A thrust segment carries a correction covariance at an index the canonical
+ * axis table holds no columns for. Mirrors
+ * `scott::od::ODError::ThrustSegmentOutsideAxisTable`.
+ */
+#define EMPYREAN_OD_ERROR_THRUST_SEGMENT_OUTSIDE_AXIS_TABLE 80
+
+/**
+ * The engine transferred the fit's state to the output epoch but withheld
+ * its covariance, for a named reason. Mirrors
+ * `scott::od::ODError::TransferredCovarianceWithheld`.
+ */
+#define EMPYREAN_OD_ERROR_TRANSFERRED_COVARIANCE_WITHHELD 81
+
+/**
+ * The influence pass refused a self-consistency law the published
+ * diagnostics must satisfy, so the fit is not delivered. Mirrors
+ * `scott::od::ODError::Influence`.
+ */
+#define EMPYREAN_OD_ERROR_INFLUENCE 82
+
+/**
+ * The nuisance (Schur) layer refused: a prior it cannot use, or a component
+ * of the nuisance information it cannot invert. Mirrors
+ * `scott::od::ODError::Nuisance`.
+ */
+#define EMPYREAN_OD_ERROR_NUISANCE 83
+
+/**
+ * A fitted row lacks the sky-motion rates its station-timing nuisance block
+ * needs. Mirrors `scott::od::ODError::TimingRatesMissing`.
+ */
+#define EMPYREAN_OD_ERROR_TIMING_RATES_MISSING 84
+
+/**
+ * The outer fixed point over the timing terms of the observation weight did
+ * not settle. Mirrors `scott::od::ODError::TimingInflationNotConverged`.
+ */
+#define EMPYREAN_OD_ERROR_TIMING_INFLATION_NOT_CONVERGED 85
+
+/**
+ * A ground row lies outside the Earth-orientation sigma table, so its UT1
+ * and pole sigma cannot be read. Mirrors
+ * `scott::od::ODError::EOPSigmaNotCovered`.
+ */
+#define EMPYREAN_OD_ERROR_EOP_SIGMA_NOT_COVERED 86
+
+/**
+ * A ground row needs the Earth-orientation sigma table and no such table is
+ * loaded. Mirrors `scott::od::ODError::EOPSigmaTableMissing`.
+ */
+#define EMPYREAN_OD_ERROR_EOP_SIGMA_TABLE_MISSING 87
+
+/**
+ * The engine refused a light-time solve for an observation. Mirrors
+ * `scott::od::ODError::ObservationLightTime`.
+ */
+#define EMPYREAN_OD_ERROR_OBSERVATION_LIGHT_TIME 88
+
+/**
+ * A row of the wrong observable kind was handed to an entry that reads one
+ * kind only. Mirrors `scott::od::ODError::ObservableKindMismatch`.
+ */
+#define EMPYREAN_OD_ERROR_OBSERVABLE_KIND_MISMATCH 89
+
+/**
+ * A fit asked for a date outside its data was solved, but the engine's flight
+ * of the posterior to the date failed; the fit stood. The slot's category is
+ * the cause's own (convergence for a refused flight, a withheld covariance or
+ * a row past a nominal impact; unrecognised for a refusal this build has no
+ * name for) and its detail names the date and the cause. Mirrors
+ * `scott::od::ODError::OutputEpochTransport`.
+ */
+#define EMPYREAN_OD_ERROR_OUTPUT_EPOCH_TRANSPORT 93
+
+/**
+ * An orbit handed to a fit or a refine as its prior carries an uncertainty
+ * that is not a first-order row (a Monte Carlo, sigma-point, second-order or
+ * mixture row): refused by name. Refit from the previous fit's `posterior`.
+ * Category invalid argument (-1). Mirrors
+ * `scott::od::ODError::SampledCovarianceAsPrior`.
+ */
+#define EMPYREAN_OD_ERROR_SAMPLED_COVARIANCE_AS_PRIOR 94
+
+/**
+ * Radar rows were handed to the differential correction with no optical row.
+ * Mirrors `scott::od::ODError::RadarOnly`.
+ */
+#define EMPYREAN_OD_ERROR_RADAR_ONLY 90
+
+/**
+ * An optical row states no observation type, or one the VFCC2017 weighting
+ * does not weight, and the weighting is the paper's. Mirrors
+ * `scott::od::ODError::ObservationTypeRefused`. The typed fields (row index,
+ * observation id, station, mode) ride the failed slot's
+ * [`EmpyreanOdErrorDetail`].
+ */
+#define EMPYREAN_OD_ERROR_OBSERVATION_TYPE_REFUSED 91
+
+/**
+ * `scott::od::ODError::FlightRowRefused`: a flight the fit reads a map or a
+ * covariance from has none at the epoch it was flown to. The typed fields
+ * (the orbit, the stage, the epochs, the body, and for a struck component its
+ * index and periapsis altitude) are in [`EmpyreanOdErrorDetail`], whose
+ * `code` names the refusal (`EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT` to
+ * `EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED`).
+ */
+#define EMPYREAN_OD_ERROR_FLIGHT_ROW_REFUSED 92
+
+/**
+ * A rejection pass would refit a row selection an earlier pass of the same
+ * schedule already fitted, in the same radar-test state; the schedule would
+ * cycle. The rows are named by observation id in the message. Mirrors
+ * `scott::od::ODError::RejectionCycled`.
+ */
+#define EMPYREAN_OD_ERROR_REJECTION_CYCLED 95
+
+/**
+ * A fit asked to read its priors from the seed's parameters
+ * (`seed_prior` = parameters) was given no seed orbit. Mirrors
+ * `scott::od::ODError::SeedPriorWithoutSeed`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_PRIOR_WITHOUT_SEED 96
+
+/**
+ * A fit asked to read its priors from the seed's parameters declares no
+ * variance on any solved or considered non-state axis of its seed, so there is
+ * nothing to read. Mirrors `scott::od::ODError::SeedPriorDeclaresNoParameter`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_PRIOR_DECLARES_NO_PARAMETER 97
+
+/**
+ * `seed_prior` = parameters was given to a refine or a differential
+ * correction, which already read their prior from the orbit they are handed.
+ * Mirrors `scott::od::ODError::SeedPriorOnRefine`.
+ */
+#define EMPYREAN_OD_ERROR_SEED_PRIOR_ON_REFINE 98
+
+/**
+ * An engine error this release does not name: `ODError` is
+ * `#[non_exhaustive]`, so a variant added after this build maps here with its
+ * message intact. Never a named cause: add the variant to the table when it
+ * appears.
+ */
+#define EMPYREAN_OD_ERROR_UNRECOGNIZED 255
+
+/**
+ * A warning kind this build has no code for (an engine variant added
+ * after this release). Never a valid specific kind.
+ */
+#define EMPYREAN_OD_WARNING_UNRECOGNIZED 0
+
+/**
+ * A declared-unidentifiable slot carried prior cross terms that were
+ * dropped. Fields: `orbit_id`, `index` (the slot), `count` (terms).
+ */
+#define EMPYREAN_OD_WARNING_MASKED_SLOT_CROSS_DROPPED 1
+
+/**
+ * `Auto` uncertainty resolved to the first-order fit. No payload.
+ */
+#define EMPYREAN_OD_WARNING_AUTO_UNCERTAINTY_RESOLVED_TO_FIRST_ORDER 2
+
+/**
+ * A propagation warning relayed from a stage of the fit. Fields:
+ * `stage`, `kind`, `orbit_id` (null when none), `detail`.
+ */
+#define EMPYREAN_OD_WARNING_ENGINE_WARNING 3
+
+/**
+ * The post-fit photometric fit failed; the orbit is delivered without
+ * photometry. Fields: `kind` (the failure's variant name), `detail`.
+ */
+#define EMPYREAN_OD_WARNING_PHOTOMETRIC_FIT_FAILED 4
+
+/**
+ * The supplied prior was inconsistent with the data and was dropped.
+ * Fields: `orbit_id`, `index` (the group), `detail` (the statistic).
+ */
+#define EMPYREAN_OD_WARNING_PRIOR_DROPPED_AS_INCONSISTENT 5
+
+/**
+ * The cap on rows removed stopped rejection with rows still over their
+ * gate. Fields: `count` (removed), `other_count` (still over the gate).
+ */
+#define EMPYREAN_OD_WARNING_REJECTION_CAP_REACHED 6
+
+/**
+ * The Earth-capture check could not classify a fitted state. Fields:
+ * `orbit_id`, `detail` (the epoch, MJD TDB).
+ */
+#define EMPYREAN_OD_WARNING_EARTH_CAPTURE_UNDETERMINED 7
+
+/**
+ * A station's stated-sigma weighting rule skipped rows that state no
+ * sigma. Fields: `obs_code`, `count` (rows).
+ */
+#define EMPYREAN_OD_WARNING_STATED_SIGMA_RULE_SKIPPED 8
+
+/**
+ * The initial orbit's window held more than one indistinguishable
+ * solution. Field: `count` (the other distinct solutions).
+ */
+#define EMPYREAN_OD_WARNING_MULTIPLE_SOLUTIONS 9
+
+/**
+ * The initial orbit's seed was refused on its window and the refusal was
+ * softened. Fields: `seed_gate_quantity`, `fractional_sigma` (NaN when
+ * the gate read none), `threshold`, `count` (window rows),
+ * `other_count` (arc rows).
+ */
+#define EMPYREAN_OD_WARNING_SEED_GATE_SOFTENED 10
+
+/**
+ * A stretch of the arc the fit discarded on at least two nights, so the
+ * fit's covariance is wrong inside the arc. Fields: `from_mjd_tdb`,
+ * `to_mjd_tdb`, `count` (rows removed), `other_count` (nights), `reasons`
+ * (each rejection reason with its row count, most rows first).
+ */
+#define EMPYREAN_OD_WARNING_ARC_BLOCK_DISCARDED 11
+
+/**
+ * The captured-object model could not tell whether the orbit is bound to
+ * a planet; no radial candidate was tried. Fields: `kind` (the failure's
+ * variant name), `detail` (its text).
+ */
+#define EMPYREAN_OD_WARNING_CAPTURE_CHECK_FAILED 12
+
+/**
+ * The `Auto` output epoch could not read the arc from the fitted orbit
+ * (the force model could not be assembled, the flight over the arc
+ * failed, or the arc had no observation epochs), so it resolved as the
+ * middle of the arc, as the lower-level paths do. The epoch is still
+ * inside the data. Fields: `orbit_id`, `detail` (why the rule could not
+ * read the arc).
+ */
+#define EMPYREAN_OD_WARNING_OUTPUT_EPOCH_AUTO_RESOLVED_AS_MID_ARC 13
+
+/**
+ * The covariance trust gate could not run (no observations to span, the
+ * force model could not be assembled, or the flight over the arc
+ * failed): the fit's `covariance_trust` is absent and the covariance is
+ * neither trusted nor flagged. Not a statement that it is good. Fields:
+ * `orbit_id`, `detail`.
+ */
+#define EMPYREAN_OD_WARNING_COVARIANCE_TRUST_NOT_JUDGED 14
+
+/**
+ * A radar row the fit cannot test: its leverage leaves no redundancy to read
+ * a residual from. Fields: `detail` (the row's observation id), `statistic`
+ * (its leverage), `bound` (its minimal detectable bias, s for a delay and Hz
+ * for a Doppler shift; infinite when untestable).
+ */
+#define EMPYREAN_OD_WARNING_RADAR_ROW_UNTESTABLE 15
+
+/**
+ * Radar rows over their gates read as a misfit of the model and were kept and
+ * flagged, not removed. Fields: `row_ids` (the rows), `statistic` (the
+ * largest in-fit statistic among them), `count` (the independent tracks),
+ * `other_count` (the strikes counted).
+ */
+#define EMPYREAN_OD_WARNING_RADAR_MISFIT_NOT_REMOVED 16
+
+/**
+ * Radar rows a single blunder cannot tell apart left the fit together.
+ * Fields: `row_ids` (the rows, the worst first), `values` (each row's
+ * correlation with the worst, aligned with `row_ids`), `count` (the tracks).
+ */
+#define EMPYREAN_OD_WARNING_RADAR_ROWS_INSEPARABLE 17
+
+/**
+ * Every radar row was removed. Fields: `row_ids`.
+ */
+#define EMPYREAN_OD_WARNING_EVERY_RADAR_ROW_REMOVED 18
+
+/**
+ * The rejection removed radar rows another selection explains the data about
+ * as well as. Fields: `row_ids` (the removed rows), `other_row_ids` (the rows
+ * the data may as well take out), `count` (the tracks).
+ */
+#define EMPYREAN_OD_WARNING_RADAR_BLUNDERS_AMBIGUOUS 19
+
+/**
+ * Radar removals that could be a missing force, beside a radar family that
+ * passes. Fields: `row_ids` (the removed rows), `count` (the tracks),
+ * `statistic` (the family chi-square with every radar row in), `bound` (the
+ * bar it is held to), `other_count` (1 when a refine raised it, which never
+ * escalates to a wider model, and 0 when a determination did).
+ */
+#define EMPYREAN_OD_WARNING_RADAR_REMOVALS_COULD_BE_MISSING_FORCE 20
+
+/**
+ * A determination's delivered fit was solved with the supplied prior and the
+ * prior's consistency check could not be formed: the data constrain no state
+ * direction with the solved parameters profiled. Fields: `orbit_id`, `index`
+ * (the observation group), `row_ids` (the axes the prior leaves without a
+ * prior, by name).
+ */
+#define EMPYREAN_OD_WARNING_PRIOR_USED_UNTESTED 21
+
+/**
+ * A discarded row that carries no rejection decision (see
+ * [`EmpyreanDiscardReason::rejection`]).
+ */
+#define EMPYREAN_DISCARD_REASON_NO_DECISION -2
+
+/**
+ * The seed gate read no quantity (a seed the window does not determine).
+ */
+#define EMPYREAN_SEED_GATE_QUANTITY_NONE 0
+
+/**
+ * The gate read the semi-major axis.
+ */
+#define EMPYREAN_SEED_GATE_QUANTITY_SEMI_MAJOR_AXIS 1
+
+/**
+ * The gate read the perihelion distance.
+ */
+#define EMPYREAN_SEED_GATE_QUANTITY_PERIHELION_DISTANCE 2
+
+/**
+ * A quantity this build has no code for.
+ */
+#define EMPYREAN_SEED_GATE_QUANTITY_UNRECOGNIZED 3
+
+/**
+ * A seed-gate field that does not apply to the warning's kind (the
+ * quantity of any other kind) reads
+ * [`EMPYREAN_SEED_GATE_QUANTITY_NOT_APPLICABLE`].
+ */
+#define EMPYREAN_SEED_GATE_QUANTITY_NOT_APPLICABLE -1
+
+/**
+ * A count field that does not apply to the warning's kind. A real count
+ * is never this value.
+ */
+#define EMPYREAN_COUNT_NOT_APPLICABLE UINT64_MAX
+
+/**
+ * No initial-orbit failure.
+ */
+#define EMPYREAN_IOD_ERROR_NONE 0
+
+/**
+ * The lines of sight are nearly coplanar. No fields.
+ */
+#define EMPYREAN_IOD_ERROR_DEGENERATE_GEOMETRY 1
+
+/**
+ * The Lambert arc between the trial ranges has no solution. No fields.
+ */
+#define EMPYREAN_IOD_ERROR_NO_SOLUTION 2
+
+/**
+ * The object came out behind the observer. No fields.
+ */
+#define EMPYREAN_IOD_ERROR_NEGATIVE_SLANT_RANGE 3
+
+/**
+ * The f and g refinement did not converge. `count_a` = iterations.
+ */
+#define EMPYREAN_IOD_ERROR_NO_CONVERGENCE 4
+
+/**
+ * The universal anomaly solve failed. `text` = the solver's message.
+ */
+#define EMPYREAN_IOD_ERROR_CHI_SOLVE_FAILED 5
+
+/**
+ * Fewer than three observations. `count_a` = observations held.
+ */
+#define EMPYREAN_IOD_ERROR_INSUFFICIENT_OBSERVATIONS 6
+
+/**
+ * No apparition holds three observations. `count_a` = nights of the
+ * best-ranked apparition, `real_a` = its span in days.
+ */
+#define EMPYREAN_IOD_ERROR_INSUFFICIENT_NIGHTS 7
+
+/**
+ * The seed was refused by the gate. `quantity` = `EMPYREAN_SEED_GATE_QUANTITY_*`
+ * (NONE when the gate read none), `real_a` = fractional sigma of the
+ * semi-major axis, `real_b` = its sigma in au, `real_c` = |a| in au,
+ * `real_d` = the threshold, `real_e` = the read fractional sigma of the
+ * gated quantity (NaN when it read no finite value).
+ */
+#define EMPYREAN_IOD_ERROR_POORLY_CONSTRAINED_ORBIT 8
+
+/**
+ * The two-body refinement failed. `text` = its message.
+ */
+#define EMPYREAN_IOD_ERROR_REFINEMENT_FAILED 9
+
+/**
+ * The Gauss and Herget configurations name different origins.
+ * `origin_a` = expected, `origin_b` = the Gauss origin, `origin_c` = the
+ * Herget origin (NAIF ids; `EMPYREAN_NAIF_ID_NOT_APPLICABLE` for an origin
+ * with none).
+ */
+#define EMPYREAN_IOD_ERROR_ORIGIN_CONFIG_MISMATCH 10
+
+/**
+ * A reported observation uncertainty (ADES `rmsRA` / `rmsDec`, or the
+ * time's `rmsTime` / `precTime`) is non-finite or non-positive. `text` =
+ * the engine's description of it, naming the row, its `obsID` and the
+ * value.
+ */
+#define EMPYREAN_IOD_ERROR_INVALID_OBSERVATION_UNCERTAINTY 11
+
+/**
+ * A row is of a kind initial-orbit determination does not read.
+ * `count_a` = the row, `family_expected` and `family_found` =
+ * `EMPYREAN_IOD_FAMILY_*`.
+ */
+#define EMPYREAN_IOD_ERROR_OBSERVABLE_KIND_MISMATCH 12
+
+/**
+ * An observer position was given without a centre. `count_a` = the row,
+ * `text` = the system, `text_b` = the observation id (null when none).
+ */
+#define EMPYREAN_IOD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE 13
+
+/**
+ * The window does not determine the two-body state. `count_a` = rank,
+ * `count_b` = width, `real_a` = smallest eigenvalue, `real_b` = eta,
+ * `real_c` = the cut.
+ */
+#define EMPYREAN_IOD_ERROR_UNDETERMINED_SEED 14
+
+/**
+ * No Herget basin converged. `count_a` = attempts.
+ */
+#define EMPYREAN_IOD_ERROR_HERGET_NOT_CONVERGED 15
+
+/**
+ * The Herget grid held no range. No fields.
+ */
+#define EMPYREAN_IOD_ERROR_HERGET_GRID_HAS_NO_RANGE 16
+
+/**
+ * A normal matrix was singular. `solver` = `EMPYREAN_IOD_SOLVER_*`,
+ * `count_a` = the iteration.
+ */
+#define EMPYREAN_IOD_ERROR_SINGULAR_NORMAL_MATRIX 17
+
+/**
+ * No candidate fits the window. `count_a` = candidates, `real_a` = the
+ * limit, `real_b` = the curvature signal to noise.
+ */
+#define EMPYREAN_IOD_ERROR_NO_CANDIDATE_FITS_WINDOW 18
+
+/**
+ * No candidate was generated. `count_a` = candidates, `count_b` = generator
+ * failures, `real_b` = the curvature signal to noise.
+ */
+#define EMPYREAN_IOD_ERROR_NO_CANDIDATE_GENERATED 19
+
+/**
+ * The request was refused. `nested_od_error_code` = `EMPYREAN_OD_ERROR_*`.
+ */
+#define EMPYREAN_IOD_ERROR_REQUEST_REFUSED 20
+
+/**
+ * Systematic ranging gave no sample. `origin_a` = the origin, `real_a` =
+ * the smallest range, `real_b` = the largest (au), `count_a` = grid points,
+ * `count_b` = admissible, `count_c` = converged.
+ */
+#define EMPYREAN_IOD_ERROR_NO_RANGING_SAMPLE 21
+
+/**
+ * The observations are of a perturber. `origin_a` = the body, `real_a` =
+ * the reduced chi-square.
+ */
+#define EMPYREAN_IOD_ERROR_OBSERVATIONS_OF_PERTURBER 22
+
+/**
+ * A variant this build has no code for; `error` carries its message and
+ * `text` repeats it.
+ */
+#define EMPYREAN_IOD_ERROR_UNRECOGNIZED 255
+
+/**
+ * The observation family of an `OBSERVABLE_KIND_MISMATCH`.
+ */
+#define EMPYREAN_IOD_FAMILY_OPTICAL 0
+
+/**
+ * Radar.
+ */
+#define EMPYREAN_IOD_FAMILY_RADAR 1
+
+/**
+ * A family this build has no code for.
+ */
+#define EMPYREAN_IOD_FAMILY_UNRECOGNIZED 2
+
+/**
+ * The solver of a `SINGULAR_NORMAL_MATRIX`: the two-body refinement.
+ */
+#define EMPYREAN_IOD_SOLVER_TWO_BODY_REFINEMENT 0
+
+/**
+ * A solver this build has no code for.
+ */
+#define EMPYREAN_IOD_SOLVER_UNRECOGNIZED 1
+
+/**
+ * No typed fields beyond the category. Every other `EMPYREAN_OD_DETAIL_*`
+ * names the failure whose fields the record carries.
+ */
+#define EMPYREAN_OD_DETAIL_NONE 0
+
+/**
+ * An optical row states no observation type (no ADES `mode`, or a blank
+ * one) under the VFCC2017 weighting. Fields: `row`, `obs_id` (null when the
+ * row has none), `obs_code`, `mode` (null: the row states none).
+ */
+#define EMPYREAN_OD_DETAIL_NO_OBSERVATION_TYPE 1
+
+/**
+ * An optical row states a type the paper does not weight. Fields: `row`,
+ * `obs_id` (null when the row has none), `obs_code`, `mode`.
+ */
+#define EMPYREAN_OD_DETAIL_TYPE_NOT_IN_PAPER 2
+
+/**
+ * A flight asked for a row past the flown orbit's own surface impact.
+ * Fields: `orbit_id`, `stage`, `epoch_mjd_tdb` (the epoch asked),
+ * `event_epoch_mjd_tdb` (the impact), `body_origin`.
+ */
+#define EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT 3
+
+/**
+ * A flight asked for a row before the flown orbit's own backward-leg surface
+ * egress. Fields: as [`EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT`], with
+ * `event_epoch_mjd_tdb` the egress.
+ */
+#define EMPYREAN_OD_DETAIL_ROW_BEFORE_NOMINAL_EGRESS 4
+
+/**
+ * A flight asked for a row of a Gaussian mixture past a split one of whose
+ * components struck the body. Fields: as above, with `event_epoch_mjd_tdb`
+ * the split, plus `component` (the struck component's position in the split)
+ * and `periapsis_altitude_km` (its own periapsis altitude above the solid
+ * surface, negative below it).
+ */
+#define EMPYREAN_OD_DETAIL_ROW_PAST_STRUCK_COMPONENT 5
+
+/**
+ * The engine refused the row for a reason this build does not recognise.
+ * Fields: `orbit_id`, `stage`, `epoch_mjd_tdb`, and the engine's own text in
+ * `message`.
+ */
+#define EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED 6
+
+/**
+ * The engine's flight of a fit's posterior to the date asked failed; the fit
+ * stood. Fields: `target_epoch_mjd_tdb` (the date asked), `message` (the
+ * cause's text), `source_code` (the `EMPYREAN_OD_DETAIL_*` code of the cause,
+ * [`EMPYREAN_OD_DETAIL_NONE`] when it carries no fields of its own) and the
+ * cause's own fields (`orbit_id`, `stage`, `epoch_mjd_tdb`, ...), exactly as
+ * that code states them.
+ */
+#define EMPYREAN_OD_DETAIL_OUTPUT_EPOCH_TRANSPORT 7
+
+/**
+ * A prior that is not a first-order row. Fields: `orbit_id`, `kind` (the
+ * `EMPYREAN_COVARIANCE_KIND_*` of its uncertainty) and `epoch_mjd_tdb` (the
+ * epoch its row is stated at).
+ */
+#define EMPYREAN_OD_DETAIL_SAMPLED_COVARIANCE_AS_PRIOR 8
+
+/**
+ * No engine category: the slot was delivered, or its failure is
+ * distribution-side (result marshaling) and carries no engine cause, the
+ * message holding the detail.
+ */
+#define EMPYREAN_ERROR_CATEGORY_NONE 0
+
+/**
+ * A failure this build has no category for (an engine variant newer than
+ * this build): never one of the known axes `-1` to `-5`, always with its
+ * message in [`EmpyreanOdErrorDetail::message`].
+ */
+#define EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED -6
+
+/**
+ * An outcome this build has no code for. Never a valid specific outcome.
+ */
+#define EMPYREAN_ALTERNATE_OUTCOME_UNRECOGNIZED 0
+
+/**
+ * The candidate's cold-start fit was delivered and is a distinct
+ * solution: `result` is populated, `delta_chi2` is set.
+ */
+#define EMPYREAN_ALTERNATE_OUTCOME_DELIVERED 1
+
+/**
+ * The candidate's fit is the same orbit as one flown before it:
+ * `distance2` is set, no fit is carried.
+ */
+#define EMPYREAN_ALTERNATE_OUTCOME_SAME_SOLUTION 2
+
+/**
+ * The candidate's cold start was refused: `error` and `od_error_code`.
+ */
+#define EMPYREAN_ALTERNATE_OUTCOME_REFUSED 3
+
+/**
+ * `seed_prior`: nothing the seed declares is read as a prior (the default).
+ */
+#define EMPYREAN_SEED_PRIOR_STARTING_POINT 0
+
+/**
+ * `seed_prior`: the variances the seed declares on a solved or considered
+ * non-state axis are that axis's prior.
+ */
+#define EMPYREAN_SEED_PRIOR_PARAMETERS 1
+
+/**
+ * `force_model_used` for a tier the engine reports and this release has no
+ * code for. Refused by every decoder above this layer.
+ */
+#define EMPYREAN_FORCE_MODEL_TIER_UNRECOGNIZED -1
+
+/**
  * The whole batch ran but **no** object produced a fit.
  *
- * `results_out` is still fully populated — every slot carries its
- * per-object `error` / `error_code` — and MUST be released with
+ * `results_out` is still fully populated (every slot carries its
+ * per-object `error` / `error_code`) and MUST be released with
  * [`empyrean_determine_results_free`]. This is a distinct code from the
  * batch-level abort ([`EMPYREAN_DETERMINE_BATCH_ABORT`], `-3`), which
  * writes nothing.
@@ -1621,7 +3615,7 @@ typedef struct Session Session;
  * free.
  *
  * Raised (scott #126) when an observation row carries no object
- * identifier (`permID` / `provID` / `trkSub` all absent) — historically
+ * identifier (`permID` / `provID` / `trkSub` all absent); historically
  * such rows were silently skipped, making the batch look complete while
  * ignoring input data (the no-hidden-fallbacks failure mode). The recorded
  * [`empyrean_last_error`] message names the offending optical / radar row
@@ -1630,7 +3624,220 @@ typedef struct Session Session;
 #define EMPYREAN_DETERMINE_BATCH_ABORT -3
 
 /**
- * [`EmpyreanCovarianceMetrics::log_det`] is delivered — the finite
+ * The code of an absent enumerated value on a result slot.
+ */
+#define EMPYREAN_FIT_PATH_CODE_ABSENT -1
+
+/**
+ * The law came from the request ([`NonGravModelSource::Explicit`]):
+ * `"explicit"`.
+ */
+#define EMPYREAN_NON_GRAV_MODEL_SOURCE_EXPLICIT 1
+
+/**
+ * `Auto` took the law the starting orbit declared: `"starting_orbit"`.
+ */
+#define EMPYREAN_NON_GRAV_MODEL_SOURCE_STARTING_ORBIT 2
+
+/**
+ * `Auto` chose the law by comparing the two presets on the astrometry:
+ * `"fit_comparison"`.
+ */
+#define EMPYREAN_NON_GRAV_MODEL_SOURCE_FIT_COMPARISON 3
+
+/**
+ * `Auto` fell back to the inverse-square default: `"default"`.
+ */
+#define EMPYREAN_NON_GRAV_MODEL_SOURCE_DEFAULT 4
+
+/**
+ * The observation family a score describes: optical astrometry.
+ */
+#define EMPYREAN_OBSERVATION_FAMILY_OPTICAL 1
+
+/**
+ * The observation family a score describes: radar.
+ */
+#define EMPYREAN_OBSERVATION_FAMILY_RADAR 2
+
+/**
+ * Water-ice decisively fits better and is delivered:
+ * `"water_ice_decisive"`.
+ */
+#define EMPYREAN_NON_GRAV_VERDICT_WATER_ICE_DECISIVE 1
+
+/**
+ * Inverse-square decisively fits better: `"inverse_square_decisive"`.
+ */
+#define EMPYREAN_NON_GRAV_VERDICT_INVERSE_SQUARE_DECISIVE 2
+
+/**
+ * Neither law is decisive, inverse-square is delivered: `"not_decisive"`.
+ */
+#define EMPYREAN_NON_GRAV_VERDICT_NOT_DECISIVE 3
+
+/**
+ * The comparison was refused before a verdict: `"refused"`. `reason` is set.
+ */
+#define EMPYREAN_NON_GRAV_VERDICT_REFUSED 4
+
+/**
+ * The second fit failed: `"failed"`. `reason` is set.
+ */
+#define EMPYREAN_NON_GRAV_VERDICT_FAILED 5
+
+/**
+ * A ladder merge of a kind a later engine added: not named by this build.
+ */
+#define EMPYREAN_LADDER_MERGE_KIND_UNRECOGNIZED 0
+
+/**
+ * The rows inside the seed window's span that the seed did not use:
+ * `"seed_window_rows"`.
+ */
+#define EMPYREAN_LADDER_MERGE_KIND_SEED_WINDOW_ROWS 1
+
+/**
+ * A 30-day chunk of rows before or after the seed window:
+ * `"outward_chunk"`.
+ */
+#define EMPYREAN_LADDER_MERGE_KIND_OUTWARD_CHUNK 2
+
+/**
+ * The trigger declined and no extra fit ran: `"not_triggered"`.
+ */
+#define EMPYREAN_TRUNCATION_OUTCOME_NOT_TRIGGERED 1
+
+/**
+ * The wider fit was a significant improvement and was delivered:
+ * `"delivered"`.
+ */
+#define EMPYREAN_TRUNCATION_OUTCOME_DELIVERED 2
+
+/**
+ * The wider fit was refused and the narrow fit delivered: `"refused"`.
+ * `message` is the reason.
+ */
+#define EMPYREAN_TRUNCATION_OUTCOME_REFUSED 3
+
+/**
+ * The wider fit errored and the narrow fit was delivered: `"failed"`.
+ * `message` is the error.
+ */
+#define EMPYREAN_TRUNCATION_OUTCOME_FAILED 4
+
+/**
+ * [`EmpyreanPlanPossibleDestruction::leg`]: the encounter lies after the prior's
+ * epoch.
+ */
+#define EMPYREAN_PLAN_LEG_FORWARD 0
+
+/**
+ * [`EmpyreanPlanPossibleDestruction::leg`]: the encounter lies before the prior's
+ * epoch.
+ */
+#define EMPYREAN_PLAN_LEG_BACKWARD 1
+
+/**
+ * [`EmpyreanEscalationTrigger::kind`]: the measurement-map curvature probe
+ * crossed its threshold (`kappa_probe`).
+ */
+#define EMPYREAN_ESCALATION_TRIGGER_MEASUREMENT_CURVATURE 0
+
+/**
+ * [`EmpyreanEscalationTrigger::kind`]: the transport-map curvature condemned
+ * the transport (`kappa_2`, `kappa_3`; NaN where not measured).
+ */
+#define EMPYREAN_ESCALATION_TRIGGER_TRANSPORT_CURVATURE 1
+
+/**
+ * [`EmpyreanEscalationTrigger::kind`]: an encounter may have destroyed the object with a
+ * probability too large for a Gaussian (`epoch`, `body`, `destruction_probability`,
+ * `destruction_probability_upper`).
+ */
+#define EMPYREAN_ESCALATION_TRIGGER_DESTRUCTION_PROBABILITY 2
+
+/**
+ * [`EmpyreanEscalationTrigger::kind`]: a node of the flown sigma-point set
+ * left free flight on a loss surface (the body's surface plus its modelled
+ * atmosphere) (`node`, `epoch`, `body`).
+ */
+#define EMPYREAN_ESCALATION_TRIGGER_SIGMA_NODE_STRUCK 3
+
+/**
+ * [`EmpyreanEscalationTrigger::kind`]: the engine's own `Auto` certification
+ * climbed a row; `climb` and its fields say why, as on a fit's row basis.
+ */
+#define EMPYREAN_ESCALATION_TRIGGER_ENGINE_CERTIFICATION 4
+
+/**
+ * [`EmpyreanPlanningWarning::code`]: a Monte Carlo candidate was folded over
+ * the survivors only (`stage`, `candidate_index`, `epoch`, the three sample
+ * counts).
+ */
+#define EMPYREAN_PLANNING_WARNING_MONTE_CARLO_CONDITIONED_ON_SURVIVAL 1
+
+/**
+ * [`EmpyreanPlanningWarning::code`]: members that egressed a surface on the
+ * backward leg were removed (`members_conditioned`, `members_total`, `epoch`
+ * the egress, `body`).
+ */
+#define EMPYREAN_PLANNING_WARNING_MONTE_CARLO_CONDITIONED_ON_PHYSICAL_HISTORY 2
+
+/**
+ * [`EmpyreanPlanningWarning::code`]: products of a moment rung are past an encounter that
+ * may have destroyed the object with a probability too large for a Gaussian (`epoch`,
+ * `onset_epoch`, `body`, `destruction_probability`, `destruction_probability_upper`,
+ * `rung`, `products`).
+ */
+#define EMPYREAN_PLANNING_WARNING_PRODUCTS_PAST_POSSIBLE_DESTRUCTION 3
+
+/**
+ * [`EmpyreanPlanningWarning::code`]: products of a moment rung are past a
+ * perigee at which the rung has no disc, so the destruction probability there
+ * is not measured (`epoch`, `body`, `rung`, `products`).
+ * `destruction_probability` and `destruction_probability_upper` are NaN: not
+ * measured is never zero.
+ */
+#define EMPYREAN_PLANNING_WARNING_PRODUCTS_DESTRUCTION_PROBABILITY_NOT_MEASURED 4
+
+/**
+ * [`EmpyreanPlanningWarning::stage`]: the fold.
+ */
+#define EMPYREAN_PLAN_STAGE_FOLD 0
+
+/**
+ * [`EmpyreanPlanningWarning::stage`]: the prior's report pair.
+ */
+#define EMPYREAN_PLAN_STAGE_PRIOR_PAIR 1
+
+/**
+ * [`EmpyreanPlanningWarning::stage`]: the posterior's report pair.
+ */
+#define EMPYREAN_PLAN_STAGE_POSTERIOR_PAIR 2
+
+/**
+ * [`EmpyreanPlanningWarning::stage`]: a candidate's prefix.
+ */
+#define EMPYREAN_PLAN_STAGE_CANDIDATE_PREFIX 3
+
+/**
+ * [`EmpyreanPlanProduct::kind`]: a candidate's products (`candidate_index`).
+ */
+#define EMPYREAN_PLAN_PRODUCT_CANDIDATE 0
+
+/**
+ * [`EmpyreanPlanProduct::kind`]: the prior and posterior at the report epoch.
+ */
+#define EMPYREAN_PLAN_PRODUCT_REPORT_PAIR 1
+
+/**
+ * [`EmpyreanPlanProduct::kind`]: the encounter block.
+ */
+#define EMPYREAN_PLAN_PRODUCT_ENCOUNTER_BLOCK 2
+
+/**
+ * [`EmpyreanCovarianceMetrics::log_det`] is delivered: the finite
  * \\(\ln\det\Sigma\\). [`EmpyreanCovarianceMetrics::log_det_withheld`]
  * carries this when `log_det` is a real number, never withheld.
  */
@@ -1662,7 +3869,7 @@ typedef struct Session Session;
 #define EMPYREAN_LOG_DET_WITHHELD_MIXTURE_MOMENT 3
 
 /**
- * Which gate closed a [`EmpyreanVisibilityWindow`] — the `closing_gate`
+ * Which gate closed a [`EmpyreanVisibilityWindow`]: the `closing_gate`
  * value set. `0` (`_NONE`) when the engine reported no closing gate; the
  * others mirror `scott::planning::Gate` one for one.
  */
@@ -1689,13 +3896,13 @@ typedef struct Session Session;
 #define EMPYREAN_GATE_DARKNESS 4
 
 /**
- * No gate closed it — the window ran to the end of its night (or of the
+ * No gate closed it; the window ran to the end of its night (or of the
  * surveyed span).
  */
 #define EMPYREAN_GATE_END_OF_NIGHT 5
 
 /**
- * How a night anchor's epoch was chosen — the
+ * How a night anchor's epoch was chosen: the
  * [`EmpyreanAnchor::policy`] value set. Mirrors
  * `scott::planning::AnchorPolicy`; the `ExplicitUTC` epoch itself rides on
  * [`EmpyreanAnchor::epoch_mjd_tdb`].
@@ -1708,7 +3915,7 @@ typedef struct Session Session;
 #define EMPYREAN_ANCHOR_POLICY_MIDNIGHT 1
 
 /**
- * The target's transit — its maximum altitude while the site is dark.
+ * The target's transit: its maximum altitude while the site is dark.
  */
 #define EMPYREAN_ANCHOR_POLICY_TRANSIT 2
 
@@ -1719,7 +3926,7 @@ typedef struct Session Session;
 #define EMPYREAN_ANCHOR_POLICY_EXPLICIT_UTC 3
 
 /**
- * A per-orbit [`EmpyreanVisibilityResult`] was delivered — its
+ * A per-orbit [`EmpyreanVisibilityResult`] was delivered: its
  * `error_code` is this, and its observatory data is populated.
  */
 #define EMPYREAN_PLANNING_ERROR_NONE 0
@@ -1821,20 +4028,106 @@ typedef struct Session Session;
 #define EMPYREAN_PLANNING_ERROR_NON_FINITE_PRIOR_COVARIANCE 19
 
 /**
- * A `[ObservatoryConfig]`'s twilight thresholds were invalid — not finite,
+ * A `[ObservatoryConfig]`'s twilight thresholds were invalid: not finite,
  * or not strictly descending (sunset > civil > nautical > astronomical).
  * (NEW in 0.11.0.)
  */
 #define EMPYREAN_PLANNING_ERROR_INVALID_OBSERVATORY_CONFIG 20
 
 /**
- * The local-solar-time conversion the night product keys on failed — an
+ * The local-solar-time conversion the night product keys on failed: an
  * epoch with no UTC representation. (NEW in 0.11.0.)
  */
 #define EMPYREAN_PLANNING_ERROR_NIGHT_TIME_CONVERSION 21
 
 /**
- * A planning error outside the visibility survey's reachable set — a fold,
+ * The prior is a sampled covariance (a Monte Carlo or sigma-point result
+ * carried as a prior): a plan reads the prior as a Gaussian and refuses a
+ * sampled one by name. `SampledCovarianceAsPrior`.
+ */
+#define EMPYREAN_PLANNING_ERROR_SAMPLED_COVARIANCE_AS_PRIOR 22
+
+/**
+ * A Monte Carlo member was destroyed before the epoch the plan reads,
+ * so no product at that epoch describes it.
+ * `MemberDestroyedBeforeEpoch`.
+ */
+#define EMPYREAN_PLANNING_ERROR_MEMBER_DESTROYED_BEFORE_EPOCH 23
+
+/**
+ * The flight that counts the destruction probability at an encounter
+ * failed. `DestructionProbabilityFlightFailed`.
+ */
+#define EMPYREAN_PLANNING_ERROR_DESTRUCTION_PROBABILITY_FLIGHT_FAILED 24
+
+/**
+ * Too few Monte Carlo members survive to read a covariance from them.
+ * `MonteCarloSurvivorsBelowFloor`.
+ */
+#define EMPYREAN_PLANNING_ERROR_MONTE_CARLO_SURVIVORS_BELOW_FLOOR 25
+
+/**
+ * A radar candidate names a station that is closed at the candidate's receive epoch (an Arecibo candidate on or after 2020-08-10, say).
+ * Mirrors `scott::planning::PlanningError::RadarStationClosed`.
+ */
+#define EMPYREAN_PLANNING_ERROR_RADAR_STATION_CLOSED 26
+
+/**
+ * A station's closing date is not a calendar date the engine can stamp.
+ * Mirrors `scott::planning::PlanningError::InvalidStationClosingDate`.
+ */
+#define EMPYREAN_PLANNING_ERROR_INVALID_STATION_CLOSING_DATE 27
+
+/**
+ * An optical candidate names a station that has no optical capability.
+ * Mirrors `scott::planning::PlanningError::NoOpticalCapability`.
+ */
+#define EMPYREAN_PLANNING_ERROR_NO_OPTICAL_CAPABILITY 28
+
+/**
+ * A candidate's sigma is not a finite positive number.
+ * Mirrors `scott::planning::PlanningError::InvalidCandidateSigma`.
+ */
+#define EMPYREAN_PLANNING_ERROR_INVALID_CANDIDATE_SIGMA 29
+
+/**
+ * A candidate names an astrometric catalogue the weighting does not know.
+ * Mirrors `scott::planning::PlanningError::UnknownCandidateCatalog`.
+ */
+#define EMPYREAN_PLANNING_ERROR_UNKNOWN_CANDIDATE_CATALOG 30
+
+/**
+ * A candidate's program code is not one the station's rules know.
+ * Mirrors `scott::planning::PlanningError::InvalidCandidateProgram`.
+ */
+#define EMPYREAN_PLANNING_ERROR_INVALID_CANDIDATE_PROGRAM 31
+
+/**
+ * The plan's weighting configuration is not valid.
+ * Mirrors `scott::planning::PlanningError::InvalidWeightingConfig`.
+ */
+#define EMPYREAN_PLANNING_ERROR_INVALID_WEIGHTING_CONFIG 32
+
+/**
+ * The weighting the plan uses refused a candidate's observation type.
+ * Mirrors `scott::planning::PlanningError::CandidateTypeRefused`.
+ */
+#define EMPYREAN_PLANNING_ERROR_CANDIDATE_TYPE_REFUSED 33
+
+/**
+ * A candidate's epoch has no UTC date the weighting can read.
+ * Mirrors `scott::planning::PlanningError::CandidateEpochUnstampable`.
+ */
+#define EMPYREAN_PLANNING_ERROR_CANDIDATE_EPOCH_UNSTAMPABLE 34
+
+/**
+ * A candidate asks for a noise model that is not Gaussian; a plan weights Gaussian rows only.
+ * Mirrors `scott::planning::PlanningError::NonGaussianCandidateNoiseModel`.
+ */
+#define EMPYREAN_PLANNING_ERROR_NON_GAUSSIAN_CANDIDATE_NOISE_MODEL 35
+
+/**
+ * A planning error outside the visibility survey's reachable set: a fold,
  * encounter-B-plane, output-epoch transport, second-order or sampled-rung
  * refusal that `empyrean_compute_visibility` does not exercise. The engine's
  * full typed cause is always carried in
@@ -1862,7 +4155,7 @@ typedef struct Session Session;
  * Steering-law selector tags for [`EmpyreanThrustArc::steering_law`].
  *
  * Mirrors [`empyrean_core::nongrav::SteeringLaw`]. The value is read as a
- * plain `int32_t` at the marshaling boundary and validated loudly — an
+ * plain `int32_t` at the marshaling boundary and validated loudly; an
  * unrecognized value is an error, never a silent default (the same tag
  * convention used by `EMPYREAN_PHASE_FUNCTION_*` / `EMPYREAN_INTEGRATOR_*`).
  * Which `EmpyreanThrustArc` steering-parameter slots are read depends on the
@@ -1890,6 +4183,26 @@ typedef struct Session Session;
 #define EMPYREAN_STEERING_LAW_INERTIAL_FIXED 2
 
 /**
+ * A thrust frame field (`EmpyreanThrustArc::steering_frame`,
+ * `EmpyreanOrbit::dv_frame`) that was never set. A zero-initialised struct
+ * holds it, and it is refused by name wherever the frame is read: no frame is
+ * ever assumed.
+ */
+#define EMPYREAN_THRUST_FRAME_UNSET 0
+
+/**
+ * The frame of a thrust direction or of a record's \\(\\Delta v\\)
+ * corrections is the ICRF.
+ */
+#define EMPYREAN_THRUST_FRAME_ICRF 1
+
+/**
+ * The frame of a thrust direction or of a record's \\(\\Delta v\\)
+ * corrections is the ecliptic of J2000.
+ */
+#define EMPYREAN_THRUST_FRAME_ECLIPTIC_J2000 2
+
+/**
  * Integrator backend tag for [`EmpyreanAdvancedIntegratorConfig::integrator`].
  *
  * - `0` = GR15 (Gauss-Radau 15, derived solely from Everhart 1985 and
@@ -1906,6 +4219,23 @@ typedef struct Session Session;
 #define EMPYREAN_INTEGRATOR_GR15 0
 
 #define EMPYREAN_INTEGRATOR_DOP853 1
+
+/**
+ * The default GR15 truncation-error tolerance of this distribution
+ * (relative b6): what `epsilon = 0.0` resolves to under
+ * `EMPYREAN_INTEGRATOR_GR15` in every configuration that carries an
+ * integrator choice, and what the orbit-determination and planning
+ * configurations resolve `epsilon = 0.0` to. The engine's own default is
+ * `1e-9`. It applies to GR15 only and never reaches DOP853.
+ */
+#define EMPYREAN_DEFAULT_GR15_EPSILON 1e-7
+
+/**
+ * The default DOP853 relative tolerance (paired with a fixed
+ * `atol = 1e-14`): what `epsilon = 0.0` resolves to under
+ * `EMPYREAN_INTEGRATOR_DOP853`. It is the engine's own default.
+ */
+#define EMPYREAN_DEFAULT_DOP853_EPSILON 1e-9
 
 /**
  * Tri-state tags for [`EmpyreanOriginSwitchingConfig::enabled`].
@@ -1943,8 +4273,8 @@ typedef struct Session Session;
  * default, so a config written before this field existed behaves
  * exactly as it did.
  *
- * Reachable from raw C only. Every layer above this one — the safe
- * wrapper, Python, the CLI — holds a resolved value and writes the
+ * Reachable from raw C only. Every layer above this one, the safe
+ * wrapper, Python, the CLI, holds a resolved value and writes the
  * explicit rung, so the benefit of this rung (a future engine default
  * reaching a caller with no ABI change) accrues to C callers alone.
  * The same is true of the other two `_DEFAULT` rungs below.
@@ -2016,17 +4346,24 @@ typedef struct Session Session;
 #define EMPYREAN_CAPTURE_CRITERION_ENERGY_ONLY 3
 
 /**
+ * A criterion this ABI has no tag for (reported on a delivered event
+ * only, never accepted in a config). Every decoder above this layer
+ * refuses it rather than folding it onto a concrete criterion.
+ */
+#define EMPYREAN_CAPTURE_CRITERION_UNRECOGNIZED 255
+
+/**
  * Substitute the perturber's SPK state and skip integration. The
  * historical behaviour and the `memset(0)` default.
  *
  * The SPK is the authoritative solution for that body, so the returned
- * states are exact *for the body itself* — but the caller's own initial
+ * states are exact *for the body itself*, but the caller's own initial
  * condition is discarded, and nothing is integrated, so there is no STM
  * and no sensitivity chain.
  *
  * **Optical ephemeris generation succeeds** under this policy: it is
- * served off the body's own SPK-backed trajectory — the best available
- * solution for that body — and the substitution is reported on the
+ * served off the body's own SPK-backed trajectory, the best available
+ * solution for that body, and the substitution is reported on the
  * result's warnings channel, naming the body and saying whether a
  * declared covariance was dropped. Those rows carry **no sky
  * covariance**: a covariance belongs to the caller's initial condition,
@@ -2038,7 +4375,7 @@ typedef struct Session Session;
  * body and both remedies.
  *
  * Pass [`EMPYREAN_EPHEMERIS_OVERLAP_POLICY_EXCLUDE_AND_INTEGRATE`] when
- * you need the caller's own initial condition propagated — a covariance
+ * you need the caller's own initial condition propagated: a covariance
  * transported to the observation epochs, a radar prediction, or
  * anything differential.
  */
@@ -2055,7 +4392,7 @@ typedef struct Session Session;
  *
  * Mirrors [`empyrean_core::propagation::CovarianceKind`]; carries the
  * kind that was actually produced for this (orbit, epoch). Always
- * concrete — never `Auto` — and tagged
+ * concrete, never `Auto`, and tagged
  * `EMPYREAN_COVARIANCE_KIND_LINEAR` everywhere except inside
  * [`UncertaintyMethod::Auto`]'s CA windows.
  */
@@ -2074,13 +4411,13 @@ typedef struct Session Session;
 
 /**
  * Sigma-point sample covariance: the second moment of the propagated
- * canonical 2N+1 sigma-point set. Deterministic and parameter-free —
+ * canonical 2N+1 sigma-point set. Deterministic and parameter-free;
  * no per-row payload.
  */
 #define EMPYREAN_COVARIANCE_KIND_SIGMA_POINT 5
 
 /**
- * The engine produced a covariance kind this ABI has no tag for — a
+ * The engine produced a covariance kind this ABI has no tag for: a
  * version-skew tripwire, not a kind.
  *
  * `CovarianceKind` is `#[non_exhaustive]` on the engine side, so a
@@ -2091,7 +4428,7 @@ typedef struct Session Session;
  * a row is tagged with this value. It is **not** a covariance kind a
  * caller can interpret: the matrix beside it is whatever the newer
  * engine produced, and the only correct response is to stop and update
- * the ABI. Both wrappers above this layer already do stop — the safe
+ * the ABI. Both wrappers above this layer already do stop: the safe
  * Rust wrapper's tag decode errors on any unrecognised value, and the
  * Python decode table has no entry for one.
  *
@@ -2124,7 +4461,7 @@ typedef struct Session Session;
 #define EMPYREAN_TAGGED_COV_NO_INITIAL_COVARIANCE -3
 
 /**
- * No dense trajectory — re-run with `advanced.cache_integrator_steps =
+ * No dense trajectory; re-run with `advanced.cache_integrator_steps =
  * true` (or `events.dense_output = true`).
  */
 #define EMPYREAN_TAGGED_COV_NO_DENSE_TRAJECTORY -4
@@ -2152,7 +4489,7 @@ typedef struct Session Session;
 
 /**
  * A sample-based epoch (sigma-point) has no stored covariance on its
- * propagated state — an internal bookkeeping error, surfaced rather
+ * propagated state, an internal bookkeeping error, surfaced rather
  * than degraded.
  */
 #define EMPYREAN_TAGGED_COV_SAMPLE_COVARIANCE_MISSING -9
@@ -2175,19 +4512,19 @@ typedef struct Session Session;
 #define EMPYREAN_TAGGED_COV_SAMPLE_ROW_EPOCH_MISMATCH -11
 
 /**
- * The engine refused with a failure this ABI has no code for — a
+ * The engine refused with a failure this ABI has no code for: a
  * version-skew tripwire, not a diagnosis.
  *
  * `CovarianceSeriesError` is `#[non_exhaustive]`, so an engine newer
  * than the codes above can refuse for a reason none of them names.
  * Reporting the nearest-looking specific code would send an operator to
- * the wrong remedy — "widen the coverage window" for a failure that has
- * nothing to do with coverage — so an unnamed refusal gets its own
+ * the wrong remedy, "widen the coverage window" for a failure that has
+ * nothing to do with coverage, so an unnamed refusal gets its own
  * code. The call failed and produced nothing either way; what this adds
  * is that the reason is unavailable at this ABI version, and the fix is
  * to give it a code of its own. Numbered beside
  * [`EMPYREAN_TAGGED_COV_PANIC`] because it is the same kind of
- * boundary condition — something the ABI could not describe — rather
+ * boundary condition, something the ABI could not describe, rather
  * than the next entry in the sequence of real, diagnosable failures.
  */
 #define EMPYREAN_TAGGED_COV_UNKNOWN -98
@@ -2198,29 +4535,53 @@ typedef struct Session Session;
 #define EMPYREAN_TAGGED_COV_PANIC -99
 
 /**
- * Mixture component status — resolved: the sub-propagation reached its
+ * No refusal: the row's covariance is delivered, or was never asked for.
+ */
+#define EMPYREAN_ROW_REFUSAL_NONE 0
+
+/**
+ * The row lies past the nominal's own surface impact: the object is on the
+ * struck body's surface there and no covariance describes it.
+ */
+#define EMPYREAN_ROW_REFUSAL_PAST_NOMINAL_IMPACT 1
+
+/**
+ * The row lies before the nominal's own backward-leg surface egress.
+ */
+#define EMPYREAN_ROW_REFUSAL_BEFORE_NOMINAL_EGRESS 2
+
+/**
+ * The row lies past a mixture split one of whose captured components struck
+ * the body: the mixture cannot represent the probability that component
+ * carried.
+ */
+#define EMPYREAN_ROW_REFUSAL_PAST_STRUCK_COMPONENT 3
+
+/**
+ * `Auto` found the row's covariance could not be trusted and could fly no Monte
+ * Carlo run to replace it, so the row is withheld rather than delivered at the
+ * rung it was condemned at. The warnings channel carries the engine's reason.
+ */
+#define EMPYREAN_ROW_REFUSAL_AUTO_MONTE_CARLO_UNAVAILABLE 4
+
+/**
+ * Mixture component status (resolved): the sub-propagation reached its
  * horizon cleanly.
  */
 #define EMPYREAN_MIXTURE_COMPONENT_STATUS_RESOLVED 0
 
 /**
- * Mixture component status — refused for curvature; carries the measured
- * `rho` in [`EmpyreanMixtureComponent::rho`].
- */
-#define EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVATURE_REFUSED 1
-
-/**
- * Mixture component status — still inside a zone at its horizon.
+ * Mixture component status: still inside a zone at its horizon.
  */
 #define EMPYREAN_MIXTURE_COMPONENT_STATUS_UNRESOLVED 2
 
 /**
- * Mixture component status — the sub-propagation failed.
+ * Mixture component status: the sub-propagation failed.
  */
 #define EMPYREAN_MIXTURE_COMPONENT_STATUS_FAILED 3
 
 /**
- * Mixture component status — refused because the sampled on-sky ensemble
+ * Mixture component status: refused because the sampled on-sky ensemble
  * overflowed the flat-sky linearization bound; carries the measured
  * angular `extent` in RADIANS in [`EmpyreanMixtureComponent::rho`] (the
  * side-value slot). Appended (villeneuve 1.26.0); the discriminant is
@@ -2228,6 +4589,20 @@ typedef struct Session Session;
  * `SkyLinearizationRefused` before `Unresolved`.
  */
 #define EMPYREAN_MIXTURE_COMPONENT_STATUS_SKY_LINEARIZATION_REFUSED 4
+
+/**
+ * Mixture component status: the component's curvature was refused but its
+ * first-order image stands, so it stays in the mixture and in its collapse
+ * at that image. Carries no side value.
+ */
+#define EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVED_DISC_REFUSED 5
+
+/**
+ * Mixture component status: the component's periapsis lies below the body's
+ * surface (it strikes), so the engine formed no moment for it: the component
+ * carries its weight and mean and no joint. Carries no side value.
+ */
+#define EMPYREAN_MIXTURE_COMPONENT_STATUS_PERIAPSIS_BELOW_SURFACE 6
 
 /**
  * Input orbit `k` was propagated and occupies its row block
@@ -2300,6 +4675,18 @@ typedef struct Session Session;
 #define EMPYREAN_PROPAGATE_FAILURE_OUTPUT_ASSEMBLY 8
 
 /**
+ * A thrust record or an orbit's thrust axes were refused for the frame they
+ * are stated in: an inertially fixed direction in a frame that is neither
+ * ICRF nor EclipticJ2000 (`ThrustDirectionFrameUnsupported`), a record with
+ * \\(\\Delta v\\) corrections and no `dv_frame`
+ * (`ThrustCorrectionFrameMissing`), a `dv_frame` or a joint's thrust axes in
+ * a frame that cannot be turned (`ThrustCorrectionFrameUnsupported`,
+ * `ThrustAxesFrameUnsupported`), or a record and a joint that disagree on
+ * the frame (`ThrustFrameDisagreement`). State the frame; none is assumed.
+ */
+#define EMPYREAN_PROPAGATE_FAILURE_THRUST_FRAME 9
+
+/**
  * Any other carried per-orbit failure, including a variant added by a newer
  * engine (`PropagationError` is `#[non_exhaustive]`). The full cause is on
  * `error_message`; nothing is hidden.
@@ -2311,9 +4698,614 @@ typedef struct Session Session;
  * input: these entry points transform the bare state only, and the engine's
  * coordinate transform does not transport a covariance. Use
  * [`empyrean_transform_orbits`], which carries the full packed joint. Not a
- * silent drop — refused by name with this code.
+ * silent drop, refused by name with this code.
  */
 #define EMPYREAN_TRANSFORM_COVARIANCE_UNSUPPORTED -50
+
+/**
+ * An integer field (frame, event, kind, flag) that does not apply to the
+ * warning's kind.
+ */
+#define EMPYREAN_WARNING_NOT_APPLICABLE -1
+
+/**
+ * A warning kind this build has no code for; read the message.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_UNRECOGNIZED 0
+
+/**
+ * A stop on an impact.
+ */
+#define EMPYREAN_STOP_EVENT_IMPACT 1
+
+/**
+ * A stop on atmospheric entry.
+ */
+#define EMPYREAN_STOP_EVENT_ATMOSPHERIC_ENTRY 2
+
+/**
+ * A stop on periapsis.
+ */
+#define EMPYREAN_STOP_EVENT_PERIAPSIS 3
+
+/**
+ * A stop on the start of a close approach.
+ */
+#define EMPYREAN_STOP_EVENT_CLOSE_APPROACH_START 4
+
+/**
+ * A stop on the end of a close approach.
+ */
+#define EMPYREAN_STOP_EVENT_CLOSE_APPROACH_END 5
+
+/**
+ * A member this build has no code for.
+ */
+#define EMPYREAN_MEMBER_FAILURE_UNRECOGNIZED 0
+
+/**
+ * The integrator's step fell below its floor.
+ */
+#define EMPYREAN_MEMBER_FAILURE_STEP_SIZE_TOO_SMALL 1
+
+/**
+ * The step budget ran out.
+ */
+#define EMPYREAN_MEMBER_FAILURE_MAX_STEPS_EXCEEDED 2
+
+/**
+ * The force model failed.
+ */
+#define EMPYREAN_MEMBER_FAILURE_FORCE_MODEL_ERROR 3
+
+/**
+ * The wall-time budget ran out.
+ */
+#define EMPYREAN_MEMBER_FAILURE_WALL_TIME_EXCEEDED 4
+
+/**
+ * A perturber's state was unavailable.
+ */
+#define EMPYREAN_MEMBER_FAILURE_MISSING_BODY_STATE 5
+
+/**
+ * The error estimate was not finite.
+ */
+#define EMPYREAN_MEMBER_FAILURE_NON_FINITE_ESTIMATE 6
+
+/**
+ * The state was not finite.
+ */
+#define EMPYREAN_MEMBER_FAILURE_NON_FINITE_STATE 7
+
+/**
+ * The dense-output step budget ran out.
+ */
+#define EMPYREAN_MEMBER_FAILURE_MAX_DENSE_STEPS_EXCEEDED 8
+
+/**
+ * The force model refused the state.
+ */
+#define EMPYREAN_MEMBER_FAILURE_FORCE_MODEL_REFUSAL 9
+
+/**
+ * Another integration failure.
+ */
+#define EMPYREAN_MEMBER_FAILURE_OTHER_INTEGRATION_ERROR 10
+
+/**
+ * A failure outside the integration.
+ */
+#define EMPYREAN_MEMBER_FAILURE_NON_INTEGRATION 11
+
+/**
+ * The member's own state was not finite.
+ */
+#define EMPYREAN_MEMBER_FAILURE_NON_FINITE_MEMBER 12
+
+/**
+ * The member stopped without a recorded destruction.
+ */
+#define EMPYREAN_MEMBER_FAILURE_STOPPED_WITHOUT_DESTRUCTION 13
+
+/**
+ * A contact the run may have missed.
+ */
+#define EMPYREAN_MEMBER_FAILURE_SUSPECTED_UNDETECTED_CONTACT 14
+
+/**
+ * A kind this build has no code for.
+ */
+#define EMPYREAN_DENSE_SOLVE_KIND_UNRECOGNIZED 0
+
+/**
+ * A zone crossing.
+ */
+#define EMPYREAN_DENSE_SOLVE_KIND_ZONE_CROSSING 1
+
+/**
+ * A periapsis.
+ */
+#define EMPYREAN_DENSE_SOLVE_KIND_PERIAPSIS 2
+
+/**
+ * The B-plane reference epoch.
+ */
+#define EMPYREAN_DENSE_SOLVE_KIND_B_PLANE_REFERENCE 3
+
+/**
+ * An atmosphere crossing.
+ */
+#define EMPYREAN_DENSE_SOLVE_KIND_ATMOSPHERE_CROSSING 4
+
+/**
+ * A surface crossing.
+ */
+#define EMPYREAN_DENSE_SOLVE_KIND_SURFACE_CROSSING 5
+
+/**
+ * An exit this build has no code for; the engine's name for it rides `label`.
+ */
+#define EMPYREAN_BISECTION_EXIT_UNRECOGNIZED 0
+
+/**
+ * The bisection converged.
+ */
+#define EMPYREAN_BISECTION_EXIT_CONVERGED 1
+
+/**
+ * The step-size budget ran out.
+ */
+#define EMPYREAN_BISECTION_EXIT_H_BUDGET 2
+
+/**
+ * The iteration cap was reached.
+ */
+#define EMPYREAN_BISECTION_EXIT_MAX_ITER 3
+
+/**
+ * A body state was unavailable.
+ */
+#define EMPYREAN_BISECTION_EXIT_BODY_STATE_UNAVAILABLE 4
+
+/**
+ * The field was not finite.
+ */
+#define EMPYREAN_BISECTION_EXIT_NON_FINITE_FIELD 5
+
+/**
+ * A refusal this build has no code for.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_UNRECOGNIZED 0
+
+/**
+ * The supplied joint is not positive semidefinite. Field: `detail`.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_PARAMETER_BLOCK_NOT_POSITIVE_SEMIDEFINITE 1
+
+/**
+ * The sigma-point set could not be constructed. Field: `detail`.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_SIGMA_POINT_CONSTRUCTION 2
+
+/**
+ * A sampled draw left a solved parameter's domain. Field: `detail`.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_SAMPLED_PARAMETER_OUT_OF_DOMAIN 3
+
+/**
+ * The state covariance is not positive definite. Fields: `value` (the
+ * smallest correlation-space eigenvalue), `axis` (the axis it loads on).
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_STATE_COVARIANCE_NOT_POSITIVE_DEFINITE 4
+
+/**
+ * The state covariance declares an axis exactly known. Field: `axis`.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_STATE_COVARIANCE_ZERO_VARIANCE_AXIS 5
+
+/**
+ * A row's covariance cannot be published with its provenance. Fields:
+ * `epoch`, `detail`.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_ROW_COVARIANCE_UNPUBLISHABLE 6
+
+/**
+ * A row carries a covariance with no chain to derive it from. Field: `epoch`.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_ROW_COVARIANCE_WITHOUT_PROVENANCE 7
+
+/**
+ * No mixture component survived the row. Fields: `epoch`,
+ * `n_components_total`, `n_failed`, `n_curvature_refused`,
+ * `n_sky_linearization_refused`.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_MIXTURE_NO_SURVIVING_COMPONENT 8
+
+/**
+ * Auto condemned rows and could fly no Monte Carlo run to climb them to.
+ * Fields: `epochs` (the rows), `detail` (why no run).
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_AUTO_MONTE_CARLO_UNAVAILABLE 9
+
+/**
+ * A sampled member carries no aberrated state at the row.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_SAMPLED_MEMBER_ABERRATED_STATE_MISSING 10
+
+/**
+ * The nominal carries no aberrated state to state the mean offset against.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_NOMINAL_ABERRATED_STATE_MISSING 11
+
+/**
+ * A sampled member's aberrated state is not finite at the row.
+ */
+#define EMPYREAN_COVARIANCE_REFUSAL_SAMPLED_MEMBER_ABERRATED_STATE_NON_FINITE 12
+
+/**
+ * `BPCFallbackToIAU`. Fields: `body` in `body`; `frame` in `frame`; `first_epoch` in `epoch`; `last_epoch` in `other_epoch`; `sample_count` in `count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_BPC_FALLBACK_TO_IAU 1
+
+/**
+ * `EncounterUnderResolved`. Fields: `orbit_id` in `orbit_id`; `n_steps` in `count`; `worst_error_over_epsilon` in `value`; `worst_epoch` in `epoch`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENCOUNTER_UNDER_RESOLVED 2
+
+/**
+ * `EnrichmentBPCOutOfRange`. Fields: `body` in `body`; `orbit_id` in `orbit_id`; `event_epoch` in `epoch`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENRICHMENT_BPC_OUT_OF_RANGE 3
+
+/**
+ * `EnrichmentBodyNotInCatalog`. Fields: `body` in `body`; `n_events` in `count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENRICHMENT_BODY_NOT_IN_CATALOG 4
+
+/**
+ * `EnrichmentDistanceThresholdSkip`. Fields: `body` in `body`; `n_events` in `count`; `threshold_radii` in `value`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENRICHMENT_DISTANCE_THRESHOLD_SKIP 5
+
+/**
+ * `EnrichmentPossibleImpactUnmatched`. Fields: `orbit_id` in `orbit_id`; `body` in `body`; `epoch` in `epoch`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENRICHMENT_POSSIBLE_IMPACT_UNMATCHED 6
+
+/**
+ * `ResolvedKindLengthMismatch`. Fields: `orbit_id` in `orbit_id`; `expected_chain_len` in `count`; `got_kinds_len` in `other_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_RESOLVED_KIND_LENGTH_MISMATCH 7
+
+/**
+ * `BackwardTriggerNotApplied`. Fields: `orbit_id` in `orbit_id`; `event` in `event`; `epoch` in `epoch`; `applied_trigger_epoch` in `other_epoch`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_BACKWARD_TRIGGER_NOT_APPLIED 8
+
+/**
+ * `SigmaPointCloudIncomplete`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `nodes_delivered` in `count`; `nodes_expected` in `other_count`; `nodes_impacted` in `third_count`; `nodes_failed` in `fourth_count`; `failed_node_indices` in `member_indices`; `failed_node_reasons` in `member_failures`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_SIGMA_POINT_CLOUD_INCOMPLETE 9
+
+/**
+ * `SigmaPointCloudNonFinite`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `nodes_delivered` in `count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_SIGMA_POINT_CLOUD_NON_FINITE 10
+
+/**
+ * `CovarianceWithheld`. Fields: `orbit_id` in `orbit_id`; `reason` in `refusal`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_COVARIANCE_WITHHELD 11
+
+/**
+ * `MonteCarloEnsembleIncomplete`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `samples_delivered` in `count`; `samples_expected` in `other_count`; `samples_impacted` in `third_count`; `samples_failed` in `fourth_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_ENSEMBLE_INCOMPLETE 12
+
+/**
+ * `MonteCarloEncounterUnseeded`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `leg_end` in `epoch`; `samples_with_close_approaches` in `count`; `samples_with_contacts` in `other_count`; `unresolved` in `third_count`; `failed` in `fourth_count`; `samples_expected` in `fifth_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_ENCOUNTER_UNSEEDED 13
+
+/**
+ * `EncounterTimingNotSeparable`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `sigma_t_days` in `value`; `neighbour_t_ca` in `other_epoch`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENCOUNTER_TIMING_NOT_SEPARABLE 14
+
+/**
+ * `EnsembleUnresolvedAtHorizon`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `method` in `label`; `unresolved` in `count`; `failed` in `other_count`; `resolved` in `third_count`; `total` in `fourth_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENSEMBLE_UNRESOLVED_AT_HORIZON 15
+
+/**
+ * `MixtureComponentCurvatureRefused`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `refused_leaves` in `count`; `refused_weight` in `value`; `total_leaves` in `other_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MIXTURE_COMPONENT_CURVATURE_REFUSED 16
+
+/**
+ * `MixtureComponentBudgetExhausted`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `depth` in `count`; `split_criterion` in `value`; `entropy_split_indicated` in `flag`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MIXTURE_COMPONENT_BUDGET_EXHAUSTED 17
+
+/**
+ * `CloseApproachZoneOriginUnreachable`. Fields: `orbit_id` in `orbit_id`; `origin` in `body`; `context` in `label`; `reason` in `detail`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_CLOSE_APPROACH_ZONE_ORIGIN_UNREACHABLE 18
+
+/**
+ * `MonteCarloNoSampledPeriapsis`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `nominal_miss_distance_km` in `value`; `resolved` in `count`; `total` in `other_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_NO_SAMPLED_PERIAPSIS 19
+
+/**
+ * `MonteCarloCrossingAmbiguous`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `member_index` in `index`; `reason` in `detail`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_CROSSING_AMBIGUOUS 20
+
+/**
+ * `EnsembleHorizonRefused`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `method` in `label`; `reason` in `detail`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ENSEMBLE_HORIZON_REFUSED 21
+
+/**
+ * `MixtureSplitRefused`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `depth` in `count`; `reason` in `detail`; `note` in `label`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MIXTURE_SPLIT_REFUSED 22
+
+/**
+ * `CloseApproachOpenAtHorizon`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_entry` in `epoch`; `last_distance_km` in `value`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_CLOSE_APPROACH_OPEN_AT_HORIZON 23
+
+/**
+ * `MonteCarloEnsembleBelowFloor`. Fields: `orbit_id` in `orbit_id`; `n_samples` in `count`; `floor` in `other_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_ENSEMBLE_BELOW_FLOOR 24
+
+/**
+ * `MonteCarloConditionedOnSurvival`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `samples_survived` in `count`; `samples_impacted` in `other_count`; `samples_expected` in `third_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_CONDITIONED_ON_SURVIVAL 25
+
+/**
+ * `MonteCarloConditionedOnPhysicalHistory`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `members_kept` in `count`; `members_removed` in `other_count`; `samples_expected` in `third_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_CONDITIONED_ON_PHYSICAL_HISTORY 26
+
+/**
+ * `MonteCarloMembersFailed`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `samples_failed` in `count`; `failed_member_indices` in `member_indices`; `failed_member_reasons` in `member_failures`; `samples_impacted` in `other_count`; `samples_expected` in `third_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_MEMBERS_FAILED 27
+
+/**
+ * `MonteCarloSurvivorsBelowFloor`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `samples_survived` in `count`; `samples_impacted` in `other_count`; `floor` in `third_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_SURVIVORS_BELOW_FLOOR 28
+
+/**
+ * `RowPastNominalImpact`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `impact_epoch` in `other_epoch`; `body_origin` in `body`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ROW_PAST_NOMINAL_IMPACT 29
+
+/**
+ * `PinnedStateWithoutBPC`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `impact_epoch` in `other_epoch`; `body_origin` in `body`; `bpc_loaded` in `flag`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_PINNED_STATE_WITHOUT_BPC 30
+
+/**
+ * `RowBeforeNominalEgress`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `egress_epoch` in `other_epoch`; `body_origin` in `body`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ROW_BEFORE_NOMINAL_EGRESS 31
+
+/**
+ * `PinnedStateBeforeEgressWithoutBPC`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `egress_epoch` in `other_epoch`; `body_origin` in `body`; `bpc_loaded` in `flag`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_PINNED_STATE_BEFORE_EGRESS_WITHOUT_BPC 32
+
+/**
+ * `SecondOrderRefusedAtCloseApproach`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `t_ca` in `epoch`; `reason` in `detail`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_SECOND_ORDER_REFUSED_AT_CLOSE_APPROACH 33
+
+/**
+ * `DenseEncounterMarginalRefusedForeignCache`. Fields: `orbit_id` in `orbit_id`; `cache_owner_orbit_id` in `other_orbit_id`; `n_nodes` in `count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_DENSE_ENCOUNTER_MARGINAL_REFUSED_FOREIGN_CACHE 34
+
+/**
+ * `DenseEncounterCovarianceUnpublishable`. Fields: `orbit_id` in `orbit_id`; `epoch` in `epoch`; `reason` in `detail`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_DENSE_ENCOUNTER_COVARIANCE_UNPUBLISHABLE 35
+
+/**
+ * `DenseEncounterSkippedNoTrajectory`. Fields: `orbit_id` in `orbit_id`; `n_close_approaches` in `count`; `n_encounter_spans` in `other_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_DENSE_ENCOUNTER_SKIPPED_NO_TRAJECTORY 36
+
+/**
+ * `StateCovarianceClampedToPositiveSemidefinite`. Fields: `orbit_id` in `orbit_id`; `min_correlation_eigenvalue` in `value`; `clamped_count` in `count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_STATE_COVARIANCE_CLAMPED_TO_POSITIVE_SEMIDEFINITE 37
+
+/**
+ * `ParameterJointClampedToPositiveSemidefinite`. Fields: `orbit_id` in `orbit_id`; `min_correlation_eigenvalue` in `value`; `clamped_count` in `count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_PARAMETER_JOINT_CLAMPED_TO_POSITIVE_SEMIDEFINITE 38
+
+/**
+ * `AutoCaptureWithoutLadderZone`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `segment_start` in `epoch`; `segment_end` in `other_epoch`; `n_suppressed_close_approaches` in `count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_AUTO_CAPTURE_WITHOUT_LADDER_ZONE 39
+
+/**
+ * `SigmaPointNodesFromEigenFactor`. Fields: `orbit_id` in `orbit_id`; `estimated_axes` in `count`; `numerical_rank` in `other_count`; `min_correlation_eigenvalue` in `value`; `clamped_count` in `third_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_SIGMA_POINT_NODES_FROM_EIGEN_FACTOR 40
+
+/**
+ * `MonteCarloMembersFromEigenFactor`. Fields: `orbit_id` in `orbit_id`; `estimated_axes` in `count`; `min_correlation_eigenvalue` in `value`; `clamped_count` in `other_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_MEMBERS_FROM_EIGEN_FACTOR 41
+
+/**
+ * `InputRecentredOnFirstMoment`. Fields: `orbit_id` in `orbit_id`; `kind` in `kind`; `shift` in `values`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_INPUT_RECENTRED_ON_FIRST_MOMENT 42
+
+/**
+ * `ExpansionAssessmentFailed`. Fields: `orbit_id` in `orbit_id`; `reason` in `detail`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_EXPANSION_ASSESSMENT_FAILED 43
+
+/**
+ * `CaptureTransitionUnconverged`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `epoch` in `epoch`; `exit` in `kind`/`label`; `residual` in `value`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_CAPTURE_TRANSITION_UNCONVERGED 44
+
+/**
+ * `DenseSolveBodyStateUnavailable`. Fields: `orbit_id` in `orbit_id`; `body_origin` in `body`; `kind` in `kind`; `epoch` in `epoch`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_DENSE_SOLVE_BODY_STATE_UNAVAILABLE 45
+
+/**
+ * `AutoMonteCarloTargetNotMet`. Fields: `orbit_id` in `orbit_id`; `n` in `count`; `achieved` in `value`; `tolerance` in `other_value`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_AUTO_MONTE_CARLO_TARGET_NOT_MET 46
+
+/**
+ * `RowsPastPossibleDestruction`. Fields: `orbit_id` in `orbit_id`; `encounter_epoch` in `epoch`; `body_origin` in `body`; `destruction_probability` (the best estimate) in `value`; `destruction_probability_upper` (the bound the decision reads, equal to `destruction_probability` unless the object is captured, or an encounter's target-plane covariance is stretched so far that its determinant is rounding error and the bound also covers the minor axis the rounding hides) in `other_value`; `onset_epoch` (the first perigee at which the bound is too large; the rows counted lie past it, which inside a capture can come before or after `epoch`) in `other_epoch`; `n_rows` in `count`; `n_perigees` in `other_count`.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_ROWS_PAST_POSSIBLE_DESTRUCTION 47
+
+/**
+ * `DestructionProbabilityNotMeasured`. Fields: `orbit_id` in `orbit_id`; `encounter_epoch` in `epoch`; `body_origin` in `body`; `method` (the rung the perigee was read at) in `kind`; `n_rows` in `count`. The destruction probability at this perigee was not measured, and is never to be read as zero: `Auto` climbs such rows to Monte Carlo.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_DESTRUCTION_PROBABILITY_NOT_MEASURED 48
+
+/**
+ * `ThrustCovarianceDisagreesWithRecord`. Fields: `orbit_id` in `orbit_id`;
+ * `segment` (the burn with the largest difference, its index in the record's
+ * correction covariances) in `index`; `sigma` (the largest excess of an entry
+ * of the record's block over the joint's own, beyond what a turn between the
+ * integration frames rounds, in sigma units) in `value`. The joint's own block
+ * flew; the record's was only compared with it.
+ */
+#define EMPYREAN_PROPAGATION_WARNING_THRUST_COVARIANCE_DISAGREES_WITH_RECORD 49
+
+/**
+ * `AutoUncertaintyResolvedToFirstOrder`. Fields: `entry_point` in `label`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_AUTO_UNCERTAINTY_RESOLVED_TO_FIRST_ORDER 101
+
+/**
+ * `SensitivityChainSkipped`. Fields: `row_index` in `index`; `orbit_id` in `orbit_id`; `obs_code` in `obs_code`; `reason` in `label`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_SENSITIVITY_CHAIN_SKIPPED 102
+
+/**
+ * `CacheUpdateSkipped`. Fields: `obs_code` in `obs_code`; `reason` in `label`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_CACHE_UPDATE_SKIPPED 103
+
+/**
+ * `CacheUpdateUsedCachedJoint`. Fields: `solved_width` in `count`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_CACHE_UPDATE_USED_CACHED_JOINT 104
+
+/**
+ * `CacheUpdateDeltaExceedsActiveWidth`. Fields: `active_width` in `count`; `delta_len` in `other_count`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_CACHE_UPDATE_DELTA_EXCEEDS_ACTIVE_WIDTH 105
+
+/**
+ * `EphemerisOverlapSubstitution`. Fields: `orbit_id` in `orbit_id`; `body_name` in `body_name`; `declared_covariance_dropped` in `flag`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_OVERLAP_SUBSTITUTION 106
+
+/**
+ * `EphemerisOverlapExcluded`. Fields: `orbit_id` in `orbit_id`; `body_name` in `body_name`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_OVERLAP_EXCLUDED 107
+
+/**
+ * `HorizonUndecidable`. Fields: `obs_code` in `obs_code`; `geocentric_radius_km` in `value`; `site_band_km` in `other_value`/`third_value`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_HORIZON_UNDECIDABLE 108
+
+/**
+ * `WideHessianPublicationRefused`. Fields: `orbit_id` in `orbit_id`; `active_width` in `count`; `from` in `frame`; `to` in `to_frame`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_WIDE_HESSIAN_PUBLICATION_REFUSED 109
+
+/**
+ * `SampledSkyRowLinearizationExceeded`. Fields: `orbit_id` in `orbit_id`; `obs_index` in `index`; `epoch` in `epoch`; `max_separation_rad` in `value`; `bound_rad` in `other_value`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_SAMPLED_SKY_ROW_LINEARIZATION_EXCEEDED 110
+
+/**
+ * `SampledSkyRowMemberNonFinite`. Fields: `orbit_id` in `orbit_id`; `obs_index` in `index`; `epoch` in `epoch`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_SAMPLED_SKY_ROW_MEMBER_NON_FINITE 111
+
+/**
+ * `SampledAberratedCovarianceWithheld`. Fields: `orbit_id` in `orbit_id`; `obs_index` in `index`; `epoch` in `epoch`; `reason` in `refusal`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_SAMPLED_ABERRATED_COVARIANCE_WITHHELD 112
+
+/**
+ * `WideHandInCovarianceWithheld`. Fields: `orbit_id` in `orbit_id`; `handed_in_width` in `count`; `trajectory_solved_width` in `other_count`; `trajectory_declares_joint` in `flag`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_WIDE_HAND_IN_COVARIANCE_WITHHELD 113
+
+/**
+ * `AutoMonteCarloTargetNotMet`. Fields: `orbit_id` in `orbit_id`; `n` in `count`; `achieved` in `value`; `tolerance` in `other_value`.
+ */
+#define EMPYREAN_EPHEMERIS_WARNING_AUTO_MONTE_CARLO_TARGET_NOT_MET 114
+
+/**
+ * Time scale tag for the time functions: the scales an MJD value or an
+ * ISO string can be read or written in.
+ *
+ * The integer contract is pinned: `0` is UTC, `1` is TDB, `2` is UT
+ * (Universal Time, for observation stamps before 1960-01-01 where UTC
+ * did not exist). A scale integer is mapped by explicit match, never
+ * cast, so an unknown value is a named error rather than a silent
+ * reinterpretation. The scale set is the engine's own: TAI and TT are
+ * not scales an epoch is stamped in here.
+ *
+ * **Not the observer-stamp coding.** `EMPYREAN_OBSERVER_STAMP_*` (used by
+ * `empyrean_get_observers_at` and the observer rows) is a second integer
+ * coding of the same scales with different values: NONE (which means TDB)
+ * = 0, UTC = 1, UT = 2, against this enum's UTC = 0, TDB = 1, UT = 2.
+ * The two are not interchangeable, and passing one family's code where the
+ * other is read converts the epoch with the wrong scale and raises no
+ * error (UTC and TDB differ by about 69 s).
+ */
+enum EmpyreanTimeScale
+#if __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+    /**
+     * Coordinated Universal Time (civil time, with leap seconds).
+     */
+    EMPYREAN_TIME_SCALE_UTC = 0,
+    /**
+     * Barycentric Dynamical Time, the scale every epoch the engine
+     * computes is expressed in, with no leap seconds.
+     */
+    EMPYREAN_TIME_SCALE_TDB = 1,
+    /**
+     * Universal Time, read as UT1 for stamps before 1960-01-01.
+     */
+    EMPYREAN_TIME_SCALE_UT = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum EmpyreanTimeScale EmpyreanTimeScale;
+#else
+typedef int32_t EmpyreanTimeScale;
+#endif // __STDC_VERSION__ >= 202311L
 
 /**
  * Opaque handle wrapping a pre-assembled force model plus the
@@ -2329,7 +5321,7 @@ struct EmpyreanBuiltSystem;
 
 /**
  * C FFI opaque handle. Internally an [`empyrean_core::Context`]; the
- * C header forward-declares `struct EmpyreanContext` — callers only
+ * C header forward-declares `struct EmpyreanContext`; callers only
  * see the pointer.
  *
  * # Thread safety
@@ -2338,14 +5330,14 @@ struct EmpyreanBuiltSystem;
  * threads**: one pointer may be handed to any number of concurrent
  * `empyrean_propagate` / `empyrean_generate_ephemeris` /
  * `empyrean_determine` calls without external locking. Build it once
- * and share it — construction is the expensive part (it loads the whole
+ * and share it; construction is the expensive part (it loads the whole
  * kernel set), and every constructor here is serialized internally
  * through this module's private `CONSTRUCT_LOCK` because the engine's
  * first-init kernel provisioning does writable-cache file I/O that is
  * not concurrency safe.
  *
- * The two `&mut`-shaped entry points — [`empyrean_context_with_spk`] and
- * [`empyrean_context_free`] — are the exceptions: they mutate or destroy
+ * The two `&mut`-shaped entry points, [`empyrean_context_with_spk`] and
+ * [`empyrean_context_free`], are the exceptions: they mutate or destroy
  * the context, so the caller must guarantee no other thread is using the
  * pointer for the duration of the call. `with_spk` takes the same
  * construction lock; `free` cannot.
@@ -2355,18 +5347,18 @@ typedef Context EmpyreanContext;
 /**
  * Options for [`empyrean_context_from_data_dir_with`].
  *
- * `memset(0)` — or passing a `NULL` pointer instead of the struct —
+ * `memset(0)`, or passing a `NULL` pointer instead of the struct,
  * selects exactly what [`empyrean_context_from_data_dir`] does. Set only
  * the fields you are changing.
  */
 struct EmpyreanDataDirOptions {
     /**
-     * Whether the constructor may reach the network — one of the
+     * Whether the constructor may reach the network: one of the
      * `EMPYREAN_DATA_REFRESH_*` constants. `0` = DEFAULT (on).
      */
     uint8_t refresh;
     /**
-     * Force-model tier whose kernel set is acquired and loaded — one of
+     * Force-model tier whose kernel set is acquired and loaded: one of
      * the `EMPYREAN_DATA_TIER_*` constants. `0` = DEFAULT (Standard).
      *
      * Note the deliberate offset from
@@ -2417,12 +5409,12 @@ struct EmpyreanEarthOrientationCoverage {
      */
     double end_mjd_tdb;
     /**
-     * Latest start the role allows — coverage must begin at or before this
+     * Latest start the role allows: coverage must begin at or before this
      * (MJD TDB). NaN for a role with no start-floor requirement (predict).
      */
     double required_floor_mjd_tdb;
     /**
-     * Earliest end the role allows — coverage must reach at or beyond this
+     * Earliest end the role allows: coverage must reach at or beyond this
      * (MJD TDB).
      */
     double required_horizon_mjd_tdb;
@@ -2455,7 +5447,7 @@ struct EmpyreanErrorLocation {
      */
     uintptr_t orbit_index;
     /**
-     * The epoch that identifies the failure, MJD TDB — the requested
+     * The epoch that identifies the failure, MJD TDB, the requested
      * output epoch when the failure is tied to one, otherwise the
      * offending orbit's own epoch. Read only when `has_epoch` is
      * non-zero.
@@ -2469,6 +5461,45 @@ struct EmpyreanErrorLocation {
      * Whether `epoch_mjd_tdb` carries a value.
      */
     uint8_t has_epoch;
+};
+
+/**
+ * The typed cause of the most recent observation-file refusal.
+ *
+ * Filled by [`empyrean_last_ades_error`]; release it with
+ * [`empyrean_ades_error_free`]. `line` is one-based and read only when
+ * `has_line` is non-zero. `column` is the ADES column the refusal names
+ * (the field of a bad value, the name an unknown header states), null
+ * when it names none; `value` is the text that could not be read, null
+ * when there is none. A cause that does not apply reads as absent, never
+ * as zero.
+ */
+struct EmpyreanAdesError {
+    /**
+     * `EMPYREAN_ADES_ERROR_*`; [`EMPYREAN_ADES_ERROR_NONE`] when the last
+     * error on this thread was not an observation-file refusal.
+     */
+    int32_t code;
+    /**
+     * Whether `line` carries a value.
+     */
+    uint8_t has_line;
+    /**
+     * One-based line of the refused record.
+     */
+    uint64_t line;
+    /**
+     * The column the refusal names, or null.
+     */
+    char *column;
+    /**
+     * The text that could not be read, or null.
+     */
+    char *value;
+    /**
+     * The reader's whole message.
+     */
+    char *message;
 };
 
 /**
@@ -2513,7 +5544,7 @@ struct EmpyreanVersions {
  * state covariance. An orbit's solved-parameter cross terms (the border,
  * the non-grav / thrust blocks) ride the orbit's one packed joint
  * (`EmpyreanPackedJoint`), not this
- * struct — so `empyrean_transform_coordinates`, which takes a bare
+ * struct, so `empyrean_transform_coordinates`, which takes a bare
  * `CoordinateState`, rotates the state covariance alone, never a joint.
  */
 struct CoordinateState {
@@ -2564,7 +5595,7 @@ struct EmpyreanThrustArc {
      */
     double isp_s;
     /**
-     * Steering-law selector — see the `EMPYREAN_STEERING_LAW_*` tag
+     * Steering-law selector; see the `EMPYREAN_STEERING_LAW_*` tag
      * constants. An unrecognized value errors loudly.
      */
     int32_t steering_law;
@@ -2593,10 +5624,50 @@ struct EmpyreanThrustArc {
      * Earth, `10` for the Sun). An unknown NAIF id errors loudly.
      */
     int32_t central_body_naif_id;
+    /**
+     * The frame `steering_direction` is stated in: `EMPYREAN_THRUST_FRAME_ICRF`
+     * or `EMPYREAN_THRUST_FRAME_ECLIPTIC_J2000`. Read only when
+     * `steering_law == INERTIAL_FIXED`, where `EMPYREAN_THRUST_FRAME_UNSET`
+     * (a zero-initialised struct) is refused by name: the direction has no
+     * default frame.
+     */
+    int32_t steering_frame;
 };
 
 /**
- * An orbit's full uncertainty as ONE self-describing packed joint — the
+ * An expansion or validity index with its kind: a value or a named reason.
+ *
+ * `verdict` says whether an index was formed and, if not, why not; `kind`
+ * (only when `verdict` is `EMPYREAN_EXPANSION_INDEX_FORMED`) says what the
+ * value or values mean; `first` and `second` hold them, NaN where the kind
+ * has one value or none was formed. A consumer reads `verdict` first; a NaN
+ * never stands for a reason.
+ */
+struct EmpyreanExpansionIndex {
+    /**
+     * An `EMPYREAN_EXPANSION_INDEX_*` verdict.
+     */
+    int32_t verdict;
+    /**
+     * An `EMPYREAN_NONLINEARITY_KIND_*` value; `0` unless formed.
+     */
+    int32_t kind;
+    /**
+     * The first (or only) value; NaN unless formed.
+     */
+    double first;
+    /**
+     * The second value, for the kinds that carry two; NaN otherwise.
+     */
+    double second;
+};
+/**
+ * No index carried.
+ */
+#define EmpyreanExpansionIndex_NOT_APPLICABLE (EmpyreanExpansionIndex){ .verdict = EMPYREAN_EXPANSION_INDEX_NOT_APPLICABLE, .kind = EMPYREAN_NONLINEARITY_KIND_NONE, .first = f64_NAN, .second = f64_NAN }
+
+/**
+ * An orbit's full uncertainty as ONE self-describing packed joint, the
  * single covariance home at the C ABI, input and output, at every width.
  *
  * # The axis table
@@ -2621,11 +5692,11 @@ struct EmpyreanThrustArc {
  * `tri` is the packed LOWER triangle of the `width × width` symmetric
  * joint, row-major with `(i, j) → i·(i+1)/2 + j` for `j ≤ i`, of
  * `width·(width+1)/2` doubles, in the coordinate's own element space and
- * angular unit — the SAME units as the flat
+ * angular unit, the SAME units as the flat
  * [`CoordinateState::covariance`](crate::CoordinateState::covariance), so
  * the ABI carries one unit convention, not two. The leading
- * \\(6 \times 6\\) is the state block: position / velocity rows are AU and
- * AU/day, the angular state rows and columns are in **degrees** for the
+ * \\(6 \times 6\\) is the state block: position / velocity rows are au and
+ * au/day, the angular state rows and columns are in **degrees** for the
  * angular representations (unscaled for Cartesian), and the parameter axes
  * (Marsden / DT / AMRAT / thrust) are always unscaled.
  *
@@ -2642,7 +5713,7 @@ struct EmpyreanThrustArc {
  * degrees → radians before building the prior, and the output marshaler
  * scales radians → degrees after reading the engine triangle. A
  * degree → engine → degree round trip therefore returns the supplied joint
- * within a scaling band — never bit-identical across the congruence.
+ * within a scaling band, never bit-identical across the congruence.
  *
  * The tagged side columns name what the joint describes: `kind` is the
  * derivation (the `EMPYREAN_COVARIANCE_KIND_*` tag); `quality` the
@@ -2651,19 +5722,19 @@ struct EmpyreanThrustArc {
  * `cov_min_eig_corr`); `functional` which second moment the axes describe
  * (0 = state); `provenance` whether the engine derived the moment
  * (0 = derived) or it was asserted at ingestion; `asserted_source` which
- * external source asserted it — an `EMPYREAN_JOINT_ASSERTED_SOURCE_*` value,
+ * external source asserted it, an `EMPYREAN_JOINT_ASSERTED_SOURCE_*` value,
  * meaningful ONLY when `provenance == EMPYREAN_JOINT_PROVENANCE_ASSERTED` and
  * otherwise the documented `_NONE` (255) value. A side value that does
  * not apply is `NaN` (floating), 0 or the `_NONE` sentinel, the ABI's
  * not-available convention.
- * `kind` and `quality` are read on OUTPUT only — the engine re-derives them
+ * `kind` and `quality` are read on OUTPUT only; the engine re-derives them
  * when it ingests a prior.
  *
  * # Ownership
  *
  * On a result the library owns `tri` and releases it with the parent
  * result (via the result's `*_free`); on an input orbit the caller owns it
- * and it is borrowed for the call — the same split as the other carrier
+ * and it is borrowed for the call; the same split as the other carrier
  * arrays.
  */
 struct EmpyreanPackedJoint {
@@ -2672,7 +5743,7 @@ struct EmpyreanPackedJoint {
      */
     uint32_t layout_present;
     /**
-     * Considered axes — a subset of `layout_present`.
+     * Considered axes: a subset of `layout_present`.
      */
     uint32_t layout_considered;
     /**
@@ -2694,11 +5765,11 @@ struct EmpyreanPackedJoint {
      */
     uintptr_t tri_len;
     /**
-     * The derivation tag — an `EMPYREAN_COVARIANCE_KIND_*` value.
+     * The derivation tag: an `EMPYREAN_COVARIANCE_KIND_*` value.
      */
     uint8_t kind;
     /**
-     * The definiteness tag — an `EMPYREAN_JOINT_QUALITY_*` value (0–3); see
+     * The definiteness tag: an `EMPYREAN_JOINT_QUALITY_*` value (0-3); see
      * the struct docs.
      */
     uint8_t quality;
@@ -2716,22 +5787,33 @@ struct EmpyreanPackedJoint {
      */
     double cov_min_eig_corr;
     /**
-     * Which second moment the axes describe — an `EMPYREAN_JOINT_FUNCTIONAL_*`
+     * Which second moment the axes describe: an `EMPYREAN_JOINT_FUNCTIONAL_*`
      * value (0 = state).
      */
     uint8_t functional;
     /**
-     * Whether the moment was derived or asserted — an
+     * Whether the moment was derived or asserted: an
      * `EMPYREAN_JOINT_PROVENANCE_*` value (0 = derived).
      */
     uint8_t provenance;
     /**
-     * Which external source asserted the moment — an
+     * Which external source asserted the moment: an
      * `EMPYREAN_JOINT_ASSERTED_SOURCE_*` value. Meaningful ONLY when
      * `provenance == EMPYREAN_JOINT_PROVENANCE_ASSERTED`; on any other joint
      * it carries the `EMPYREAN_JOINT_ASSERTED_SOURCE_NONE` (255) sentinel.
      */
     uint8_t asserted_source;
+    /**
+     * The expansion index the engine formed for this joint, its kind and
+     * value together: a value or a named reason, never a bare number with
+     * NaN for "why not". **Output only**: an input prior is untransported,
+     * and the engine stamps its index, so this field is ignored on input.
+     * `verdict == EMPYREAN_EXPANSION_INDEX_NOT_APPLICABLE` (zero, so a
+     * zero-initialized struct is safe) says no index is carried: a joint a
+     * caller built, or one the engine formed none for. An orbit read from a
+     * file carries the engine's untransported index (formed, zero).
+     */
+    struct EmpyreanExpansionIndex expansion_index;
 };
 
 /**
@@ -2745,15 +5827,15 @@ struct EmpyreanPackedJoint {
  * joint (its thrust axes). All-zero `a1/a2/a3` and `n_thrust_arcs == 0` is
  * a pure-gravity orbit.
  *
- * `a1/a2/a3` are the Marsden–Sekanina RTN coefficients (radial,
- * transverse, normal) in AU/day². `ng_alpha … ng_k` parameterize the
+ * `a1/a2/a3` are the Marsden-Sekanina RTN coefficients (radial,
+ * transverse, normal) in au/day². `ng_alpha … ng_k` parameterize the
  * g(r) distance-dependent scaling:
  * \\[ g(r) = \alpha \\, (r/r_0)^{-m} \\, (1 + (r/r_0)^n)^{-k} \\].
  * All-zeros for the g-function fields selects the inverse-square
  * default (Yarkovsky / SRP asteroid case): \\(\alpha = r_0 = 1\\),
  * \\(m = 2\\), \\(n = k = 0\\). Comets typically pass SBDB's
  * Marsden water-ice values
- * (\\(\alpha = 0.1113, r_0 = 2.808, m = 2.15, n = 5.093, k = 4.6142\\)).
+ * (\\(\alpha = 0.1112620426, r_0 = 2.808, m = 2.15, n = 5.093, k = 4.6142\\)).
  *
  * Photometry: when `phot_system` is one of the `EMPYREAN_PHASE_FUNCTION_*`
  * non-`NONE` constants, ephemeris generation produces apparent magnitude
@@ -2768,11 +5850,11 @@ struct EmpyreanPackedJoint {
 struct EmpyreanOrbit {
     struct CoordinateState state;
     /**
-     * Caller-supplied orbit identifier — primary key for joining
+     * Caller-supplied orbit identifier: primary key for joining
      * outputs (propagated states, events, ephemeris, B-planes, IP) to
      * the input row. NUL-terminated UTF-8. A null pointer or empty
      * string causes the C ABI to fabricate a positional `"orbit_{i}"`
-     * tag instead — set this whenever you want stable joins.
+     * tag instead; set this whenever you want stable joins.
      *
      * **Ownership:** read-only borrow from the caller; the C ABI does
      * not free it.
@@ -2805,7 +5887,7 @@ struct EmpyreanOrbit {
      */
     double ng_alpha;
     /**
-     * g(r) reference distance r₀ (AU).
+     * g(r) reference distance r₀ (au).
      */
     double ng_r0;
     /**
@@ -2824,7 +5906,7 @@ struct EmpyreanOrbit {
      * SBDB non-grav time delay in days. Use NaN for no delay (the
      * asteroid default and the Marsden water-ice default for comets
      * SBDB doesn't fit a delay for). Set to a finite value (positive
-     * or negative) when SBDB's `model_pars[]` exposes a `DT` field —
+     * or negative) when SBDB's `model_pars[]` exposes a `DT` field,
      * e.g. 67P (+45.7d), 46P/Wirtanen (−14.1d), 2I/Borisov (−65.1d).
      */
     double non_grav_dt;
@@ -2834,7 +5916,7 @@ struct EmpyreanOrbit {
      * `PhaseFunction` enum.
      *
      * Note that `EMPYREAN_PHASE_FUNCTION_HG` is `0`, so `memset(0)`
-     * selects HG rather than NONE — `h_mag` is what carries absence for
+     * selects HG rather than NONE; `h_mag` is what carries absence for
      * a zero-initialized orbit (see below).
      */
     int32_t phot_system;
@@ -2845,18 +5927,18 @@ struct EmpyreanOrbit {
      * Zero is what `memset(0)` leaves here, and no solar-system minor
      * body has H = 0 (Ceres, the brightest, is H ≈ 3.3), so treating it
      * as a magnitude would let a zero-initialized orbit claim HG
-     * photometry ~20 mag too bright — a fabrication that ephemeris
+     * photometry ~20 mag too bright, a fabrication that ephemeris
      * generation would predict from and the orbit writers would
      * persist. There is no way to request photometry with a literal H
      * of zero; supply the real absolute magnitude.
      */
     double h_mag;
     /**
-     * Slope parameter slot 1 — G (HG), G₁ (HG1G2), or G₁₂ (HG12).
+     * Slope parameter slot 1: G (HG), G₁ (HG1G2), or G₁₂ (HG12).
      */
     double slope1;
     /**
-     * Slope parameter slot 2 — G₂ (HG1G2 only); unused (0) for HG / HG12.
+     * Slope parameter slot 2: G₂ (HG1G2 only); unused (0) for HG / HG12.
      */
     double slope2;
     /**
@@ -2875,7 +5957,7 @@ struct EmpyreanOrbit {
      */
     uintptr_t n_thrust_arcs;
     /**
-     * Optional per-arc Δv corrections (AU/day), positional with
+     * Optional per-arc Δv corrections (au/day), positional with
      * [`thrust_arcs`](Self::thrust_arcs). Null / `n_dv_corrections == 0` ⇒
      * no targeting corrections. Supplying corrections without any arc is a
      * loud argument error.
@@ -2889,8 +5971,8 @@ struct EmpyreanOrbit {
     uintptr_t n_dv_corrections;
     /**
      * 1 when this orbit carries a solar-radiation-pressure force slot
-     * (`srp_amrat` + `srp_cr`); 0 otherwise. SRP is **never** value-inferred
-     * — this explicit switch is the only trigger, so a zero-init orbit
+     * (`srp_amrat` + `srp_cr`); 0 otherwise. SRP is **never** value-inferred;
+     * this explicit switch is the only trigger, so a zero-init orbit
      * carries no SRP even if `srp_amrat` happens to be non-zero, and a
      * non-zero `srp_amrat` with `has_srp == 0` is a loud argument error
      * rather than a silent apply. SRP is an additive slot, combinable with
@@ -2898,20 +5980,20 @@ struct EmpyreanOrbit {
      */
     uint8_t has_srp;
     /**
-     * Area-to-mass ratio AMRAT (m²/kg) — the SRP-effective, fittable
+     * Area-to-mass ratio AMRAT (m²/kg), the SRP-effective, fittable
      * parameter (Cr and reflectivity are absorbed into it, per the JPL AMR
      * convention). Only read when `has_srp == 1`; must be finite and > 0.
      */
     double srp_amrat;
     /**
-     * Radiation-pressure coefficient Cr (typically 1.0–2.0; 1.0 = total
-     * absorption). Fixed, never fitted — only the product Cr·AMRAT enters the
+     * Radiation-pressure coefficient Cr (typically 1.0-2.0; 1.0 = total
+     * absorption). Fixed, never fitted; only the product Cr·AMRAT enters the
      * dynamics, so a fitted AMRAT absorbs Cr. Only read when `has_srp == 1`;
      * must be finite and > 0.
      */
     double srp_cr;
     /**
-     * The orbit's full solved-parameter covariance as ONE packed joint —
+     * The orbit's full solved-parameter covariance as ONE packed joint,
      * the single covariance home at this ABI, carrying the state 6×6, the
      * Marsden / DT / AMRAT blocks, every thrust-segment block (a burn
      * prior), and all their cross terms. A `memset(0)` orbit has
@@ -2938,7 +6020,7 @@ struct EmpyreanOrbit {
      */
     uint8_t has_phot_covariance;
     /**
-     * Photometric 3×3 covariance over (H, slope1, slope2), row-major —
+     * Photometric 3×3 covariance over (H, slope1, slope2), row-major,
      * the same parameter order as `h_mag` / `slope1` / `slope2` above,
      * so which slope a row/column names follows `phot_system`. Only
      * read when `has_phot_covariance = 1`.
@@ -2950,43 +6032,53 @@ struct EmpyreanOrbit {
      * **Must be symmetric**, and every one of the nine entries finite.
      * The orbit file formats store only the six lower-triangle cells,
      * so an asymmetric matrix has no file representation and would come
-     * back truncated — the upper entry dropped rather than mirrored,
+     * back truncated, the upper entry dropped rather than mirrored,
      * silently changing the magnitude uncertainty across a write/read
      * round trip. An asymmetric or non-finite matrix is refused by
      * name (entry indices and parameter names) rather than repaired;
      * fill both sides of each off-diagonal term.
      */
     double phot_covariance[3][3];
+    /**
+     * The frame the orbit's `dv_corrections` are stated in:
+     * `EMPYREAN_THRUST_FRAME_ICRF` or `EMPYREAN_THRUST_FRAME_ECLIPTIC_J2000`.
+     * Read when `n_dv_corrections > 0`, where
+     * `EMPYREAN_THRUST_FRAME_UNSET` (a zero-initialised struct) is refused by
+     * name: the corrections have no default frame. A call that returns an
+     * orbit with the burns it solved for states the frame they are in.
+     */
+    int32_t dv_frame;
 };
 
 /**
  * Uncertainty-propagation method, mirroring
  * [`empyrean_core::propagation::UncertaintyMethod`] as a flat C struct.
- * Fields outside the active variant are ignored — set them to zero /
+ * Fields outside the active variant are ignored; set them to zero /
  * NaN.
  *
  * | tag | Variant | Active fields |
  * |-----|---------|---------------|
  * | 0   | First       | (none) |
  * | 1   | Second      | (none) |
- * | 2   | SigmaPoint  | `sp_n_sigma`, `sp_samples_per_plane` |
+ * | 2   | SigmaPoint  | (none: the engine's unscented set is parameter-free) |
  * | 3   | MonteCarlo  | `mc_n_samples`, `mc_seed_some` (1 = use `mc_seed`) |
- * | 4   | Auto        | `auto_threshold_first`, `auto_threshold_mixture`, `auto_threshold_ip_skip`, `auto_gmm_max_depth`, `auto_gmm_components_per_split` |
- * | 5   | Mixture     | `auto_threshold_mixture`, `auto_gmm_max_depth`, `auto_gmm_components_per_split` (top-level adaptive Gaussian mixture; reuses the AGM parameter slots shared with Auto — `tag` disambiguates) |
+ * | 4   | Auto        | (none: the engine chooses the method for each row from the data) |
+ * | 5   | Mixture     | `mixture_threshold`, `mixture_max_depth`, `mixture_components_per_split` (the adaptive Gaussian mixture) |
+ *
+ * Auto (tag 4) keeps first order where the linear covariance holds, takes
+ * second order or the Gaussian mixture inside a close-approach window
+ * whose linear impact probability opens a second pass, and climbs a row
+ * whose expansion cannot be trusted to Monte Carlo: 1,000 members, at
+ * least doubling until the moments settle to 0.1 in natural-log variance,
+ * at most 16,000. Such a row can take hundreds or thousands of times
+ * longer than a first-order one; any other tag keeps the cost fixed, and
+ * a zeroed struct is first order.
  */
 struct EmpyreanUncertaintyMethod {
     /**
-     * Variant tag — see `EMPYREAN_UNCERTAINTY_*` constants.
+     * Variant tag; see `EMPYREAN_UNCERTAINTY_*` constants.
      */
     uint8_t tag;
-    /**
-     * SigmaPoint: number of sigma deviations (default 1.0).
-     */
-    double sp_n_sigma;
-    /**
-     * SigmaPoint: points per coordinate-plane pair (default 8 → 120 total).
-     */
-    uint64_t sp_samples_per_plane;
     /**
      * MonteCarlo: number of random samples.
      */
@@ -3000,32 +6092,24 @@ struct EmpyreanUncertaintyMethod {
      */
     uint64_t mc_seed;
     /**
-     * Auto: first-order regime tuning parameter.
+     * Mixture: the split threshold on the nonlinearity index.
      */
-    double auto_threshold_first;
+    double mixture_threshold;
     /**
-     * Auto: adaptive-mixture regime tuning parameter.
+     * Mixture: maximum recursion depth of the adaptive split.
      */
-    double auto_threshold_mixture;
+    uint64_t mixture_max_depth;
     /**
-     * Auto: impact-probability tuning parameter for the higher-order pass.
+     * Mixture: components per split (odd).
      */
-    double auto_threshold_ip_skip;
-    /**
-     * Auto: adaptive-Gaussian-mixture maximum recursion depth.
-     */
-    uint64_t auto_gmm_max_depth;
-    /**
-     * Auto: adaptive-Gaussian-mixture components per split (odd).
-     */
-    uint64_t auto_gmm_components_per_split;
+    uint64_t mixture_components_per_split;
 };
 
 /**
  * Event-detection configuration. Mirrors
  * [`villeneuve::events::EventConfig`] (less the `enrichment` sub-config,
  * which carries internal nested data that doesn't translate cleanly
- * through C — it always uses upstream defaults).
+ * through C; it always uses upstream defaults).
  *
  * `body_filter_naif` is non-owning: caller must keep the array alive
  * for the duration of the propagation call. Pass `null` /
@@ -3034,7 +6118,7 @@ struct EmpyreanUncertaintyMethod {
  * # Two kinds of field, two zero conventions
  *
  * The five per-type flags are **filters** on what gets emitted, and
- * they read `0` as off, as they always have — a `memset(0)` config asks
+ * they read `0` as off, as they always have; a `memset(0)` config asks
  * for none of those five event types.
  *
  * The three tri-state `i32` fields at the tail are **not** filters: they
@@ -3043,7 +6127,7 @@ struct EmpyreanUncertaintyMethod {
  * population criterion). They therefore spend `0` on `_DEFAULT` and
  * shift their ladders by one, exactly as
  * [`EmpyreanDataDirOptions::refresh`](crate::EmpyreanDataDirOptions)
- * does — so a `memset(0)` config keeps meaning precisely what it meant
+ * does, so a `memset(0)` config keeps meaning precisely what it meant
  * before these fields existed, and a caller who wants a non-default
  * says so by name.
  */
@@ -3071,7 +6155,7 @@ struct EmpyreanEventConfig {
      */
     double dense_output_cadence_days;
     /**
-     * Master switch for per-substep event detection — see the
+     * Master switch for per-substep event detection; see the
      * `EMPYREAN_EVENT_DETECTION_*` constants. `0` = `_DEFAULT` (the
      * engine's own default, which is on).
      *
@@ -3080,13 +6164,13 @@ struct EmpyreanEventConfig {
      * detectors still run per accepted integrator substep and still
      * cost what they cost. Switching detection off installs no
      * observational detector at all and skips the per-substep dispatch
-     * entirely — measured at **1.5× faster** on a 64-orbit,
+     * entirely, measured at **1.5× faster** on a 64-orbit,
      * covariance-free, two-epoch Standard-tier batch.
      *
      * **State accuracy is unchanged**: the trajectory, the STM and the
      * dense output are bit-for-bit identical either way, because
      * detection is observation and not dynamics. Origin-switch zones do
-     * alter the integrated trajectory and are **not** governed here —
+     * alter the integrated trajectory and are **not** governed here,
      * they follow `EmpyreanAdvancedIntegratorConfig`'s origin-switching
      * field alone.
      *
@@ -3108,7 +6192,7 @@ struct EmpyreanEventConfig {
      */
     int32_t detection_enabled;
     /**
-     * Reference origin for dense encounter-trajectory output — see the
+     * Reference origin for dense encounter-trajectory output; see the
      * `EMPYREAN_DENSE_ORIGIN_*` constants. `0` = `_DEFAULT`
      * (body-centric). Read only when `dense_output` is on.
      *
@@ -3119,7 +6203,7 @@ struct EmpyreanEventConfig {
     int32_t dense_origin;
     /**
      * Criterion the capture detector applies when emitting
-     * capture start / end — see the `EMPYREAN_CAPTURE_CRITERION_*`
+     * capture start / end; see the `EMPYREAN_CAPTURE_CRITERION_*`
      * constants. `0` = `_DEFAULT` (the population criterion).
      *
      * This selects a **published definition of capture**, not a
@@ -3190,7 +6274,7 @@ struct EmpyreanDiagnosticsConfig {
  * does **not** disable trajectory splitting.
  *
  * At the C-ABI surface, the per-body opt-in list (`bodies` in
- * villeneuve) is not yet exposed — `EMPYREAN_ORIGIN_SWITCHING_ON`
+ * villeneuve) is not yet exposed; `EMPYREAN_ORIGIN_SWITCHING_ON`
  * selects all monitored bodies. File a request if per-body scoping
  * is needed from the C-ABI surface.
  */
@@ -3198,14 +6282,14 @@ struct EmpyreanOriginSwitchingConfig {
     /**
      * Trajectory-splitting policy. Tri-state, see
      * `EMPYREAN_ORIGIN_SWITCHING_*` constants:
-     * - `0 = DEFAULT` — use the upstream default (currently `ON`).
+     * - `0 = DEFAULT`: use the upstream default (currently `ON`).
      *   This is what `memset(0)` gives, matching the same sentinel
      *   convention used for `dt_min` / `dt_initial` / `epsilon` /
-     *   `hysteresis` etc. — external C consumers can zero-init the
+     *   `hysteresis` etc.; external C consumers can zero-init the
      *   config struct and get the right behavior automatically.
-     * - `1 = ON`  — force trajectory-splitting on (matches the prior
+     * - `1 = ON`: force trajectory-splitting on (matches the prior
      *   semantic for `enabled = 1`, backward-compatible).
-     * - `2 = OFF` — force trajectory-splitting off. (The prior
+     * - `2 = OFF`: force trajectory-splitting off. (The prior
      *   semantic for `enabled = 0` is now reachable only via this
      *   explicit value, since 0 now means DEFAULT.)
      *
@@ -3242,8 +6326,9 @@ struct EmpyreanAdvancedIntegratorConfig {
     int32_t integrator;
     /**
      * Truncation-error tolerance (relative b₆ for GR15, rtol for
-     * DOP853 paired with a fixed atol = 1e-14). 0.0 → upstream
-     * default (1e-9).
+     * DOP853 paired with a fixed atol = 1e-14). 0.0 → the integrator's
+     * own default: `EMPYREAN_DEFAULT_GR15_EPSILON` (1e-7) for GR15 and
+     * `EMPYREAN_DEFAULT_DOP853_EPSILON` (1e-9) for DOP853.
      */
     double epsilon;
     /**
@@ -3282,17 +6367,26 @@ struct EmpyreanAdvancedIntegratorConfig {
  * Mirrors [`villeneuve::propagation::PropagationConfig`] structurally:
  * shared scalar fields at the top, nested config bundles for events,
  * diagnostics, and integrator tuning. Sentinel rule for primitive
- * fields: `0` / `0.0` requests the upstream default; documented
- * negative-value sentinels retain their special meanings.
+ * fields: `0` / `0.0` requests the upstream default where the field's own
+ * text says so; documented negative-value sentinels retain their special
+ * meanings. It does **not** hold for `frame`: `0` is ICRF and `1` is
+ * EclipticJ2000, the default `empyrean_propagation_config_default()` sets,
+ * so a zeroed struct propagates in ICRF, not in the default frame. The
+ * same applies to `force_model` (`0` is Approximate, the default is 2).
+ * Start from the initialiser rather than from a zeroed struct.
  *
  * `stop_condition` and `events.enrichment` are not exposed at this
- * surface — both carry internal nested data that doesn't translate
+ * surface: both carry internal nested data that doesn't translate
  * cleanly. They use upstream defaults; reach for empyrean-core's
  * Rust API when they need to be overridden.
  */
 struct EmpyreanPropagationConfig {
     /**
-     * Force-model tier: 0=Approximate, 1=Basic, 2=Standard.
+     * Force-model tier: 0=Approximate (point-mass planets, Moon and Pluto,
+     * and the Sun's relativistic term), 1=Basic (Approximate + EIH general
+     * relativity + Sun J2), 2=Standard (Basic + 16 asteroid perturbers +
+     * Earth J2-J4). Every tier applies non-gravitational forces, radiation
+     * pressure and thrust when the orbit carries them.
      */
     int32_t force_model;
     /**
@@ -3315,7 +6409,8 @@ struct EmpyreanPropagationConfig {
      */
     uint8_t compute_stm;
     /**
-     * Output reference frame: 0=ICRF, 1=EclipticJ2000.
+     * Output reference frame: 0=ICRF, 1=EclipticJ2000. `0` means ICRF, not
+     * "the default": the initialiser sets 1 (EclipticJ2000).
      */
     int32_t frame;
     struct EmpyreanEventConfig events;
@@ -3328,13 +6423,13 @@ struct EmpyreanPropagationConfig {
     struct EmpyreanAdvancedIntegratorConfig advanced;
     /**
      * What to do when the propagated state coincides with an SB441-N16
-     * perturber's own SPK ephemeris — see the
+     * perturber's own SPK ephemeris; see the
      * `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_*` constants. `0` = `SUBSTITUTE_SPK`
      * (the historical behaviour, so `memset(0)` keeps its meaning);
      * `1` = `EXCLUDE_AND_INTEGRATE`. Any other value is rejected.
      *
      * **When it is consulted.** Overlap detection is on by default and
-     * is what decides whether this field is read at all — but the engine
+     * is what decides whether this field is read at all, but the engine
      * suppresses detection entirely whenever `excluded_perturbers_naif`
      * is non-empty, on the grounds that a caller who named exclusions
      * has already made the call this policy would make for them. So
@@ -3347,11 +6442,27 @@ struct EmpyreanPropagationConfig {
      * without moving an existing field's offset.
      */
     int32_t ephemeris_overlap_policy;
+    /**
+     * Form the expansion index of the rows this call publishes. 0 (the
+     * default) forms it only under `Auto`, which always does; 1 forms it under
+     * every method. The index says whether a row's first-order covariance
+     * still describes the distribution: it compares the spread the
+     * second-order terms would add with the first-order spread, and at 1 the
+     * two are equal and the first-order ellipsoid is no longer a fair
+     * picture. A method that propagates no curvature (`FIRST`, `SIGMA_POINT`,
+     * `MONTE_CARLO`) cannot form it from its own flight, so 1 costs one extra
+     * second-order propagation of each orbit; with 0 such a row reads
+     * `EMPYREAN_EXPANSION_INDEX_NO_CURVATURE_PROPAGATED`. The switch never
+     * changes a delivered value, only whether the index is formed. Applies to
+     * ephemeris generation too, through the config's `propagation` block.
+     * Appended last so no earlier offset moves.
+     */
+    uint8_t assess_expansion_validity;
 };
 
 /**
  * The engine's pre-retention Gaussian-mixture accounting, carried beside a
- * covariance whose derivation is `Mixture` — the same six tallies the
+ * covariance whose derivation is `Mixture`, the same six tallies the
  * reference channel reads off `Uncertainty::derivation()`. It rides WITH the
  * covariance it describes (every carrier that holds a `cov_kind` + packed
  * `joint`), NOT the retained-component status table
@@ -3360,8 +6471,8 @@ struct EmpyreanPropagationConfig {
  *
  * Read presence from the carrier's `has_mixture_tally` flag, never from the
  * `kind`: a non-`Mixture` covariance leaves the tally absent. A `-1` in any
- * `n_*` field is the engine's `None` — "the producing site did not carry that
- * tally" — and is distinct from a real `0`. `n_components_total` and
+ * `n_*` field is the engine's `None`, "the producing site did not carry that
+ * tally", and is distinct from a real `0`. `n_components_total` and
  * `weight_delivered` are always carried on a `Mixture`; the four refusal /
  * failure counts may each be engine-`None` (`-1`).
  */
@@ -3390,11 +6501,55 @@ struct EmpyreanMixtureTally {
     int64_t n_curvature_refused;
     /**
      * Components refused because their projected spread overflowed the
-     * flat-sky linearization, or `-1` when not carried — engine-`None` on the
+     * flat-sky linearization, or `-1` when not carried; engine-`None` on the
      * propagation seam at this pin, so carried as `-1` (absent) by name,
      * never fabricated as `0`.
      */
     int64_t n_sky_linearization_refused;
+    /**
+     * Members that missed a zone the mixture's flight covers, or `-1` when
+     * not carried.
+     */
+    int64_t n_zone_missed;
+    /**
+     * Mixture weight actually flown (the denominator of the mixture's
+     * per-component sums), or NaN when the producing site did not carry it.
+     */
+    double weight_flown;
+};
+
+/**
+ * A state row's refusal of its covariance, typed.
+ *
+ * `epoch_mjd_tdb` is the nominal's impact epoch (code 1), its egress epoch
+ * (code 2), the split's epoch (code 3) or the withheld row's own epoch
+ * (code 4); `body` the body struck or left (NAIF id; not applicable for code
+ * 4); `component` and `periapsis_altitude_km` are set for code 3 only. A field
+ * that does not apply is `-1` (`component`) or NaN.
+ */
+struct EmpyreanRowRefusal {
+    /**
+     * `EMPYREAN_ROW_REFUSAL_*`.
+     */
+    int32_t code;
+    /**
+     * NAIF id of the body struck or left; `EMPYREAN_NAIF_ID_NOT_APPLICABLE`
+     * when the code is none.
+     */
+    int32_t body;
+    /**
+     * The impact, egress or split epoch (MJD TDB); NaN when the code is none.
+     */
+    double epoch_mjd_tdb;
+    /**
+     * The struck component's position in the split; `-1` unless code 3.
+     */
+    int64_t component;
+    /**
+     * The struck component's own periapsis altitude above the solid surface
+     * (km, negative below it); NaN unless code 3.
+     */
+    double periapsis_altitude_km;
 };
 
 /**
@@ -3424,14 +6579,14 @@ struct EmpyreanPropagatedState {
     uint8_t has_stt;
     /**
      * Resolved [`CovarianceKind`](empyrean_core::propagation::CovarianceKind)
-     * at this output epoch — see `EMPYREAN_COVARIANCE_KIND_*`.
+     * at this output epoch; see `EMPYREAN_COVARIANCE_KIND_*`.
      * Defaults to `LINEAR` for non-Auto methods and for Auto epochs
      * outside CA windows.
      */
     uint8_t resolved_kind;
     /**
      * The resolved covariance at this output epoch as the single packed
-     * joint — layout bitsets, the packed lower triangle (degree basis on
+     * joint: layout bitsets, the packed lower triangle (degree basis on
      * the angular state rows), and the kind / quality / functional /
      * provenance tags read straight off the engine value.
      *
@@ -3444,14 +6599,14 @@ struct EmpyreanPropagatedState {
      * off-diagonal blocks are wanted.
      *
      * Absent (`width = 0`, `tri` null) when the orbit produced no tensors at
-     * this epoch — not supplied, never asserted zero correlation.
+     * this epoch: not supplied, never asserted zero correlation.
      *
      * **Library-owned** `tri`, freed with the parent result.
      */
     struct EmpyreanPackedJoint orbit_cov;
     /**
      * 1 when [`mixture_tally`](Self::mixture_tally) carries the engine's
-     * pre-retention Gaussian-mixture accounting — i.e. this row's resolved
+     * pre-retention Gaussian-mixture accounting, i.e. this row's resolved
      * covariance was derived as an adaptive Gaussian mixture; 0 otherwise.
      * Read presence from this flag, not from `resolved_kind`, the same way
      * every other optional payload on this struct is gated.
@@ -3464,6 +6619,20 @@ struct EmpyreanPropagatedState {
      * [`EmpyreanMixtureTally`](crate::joint::EmpyreanMixtureTally).
      */
     struct EmpyreanMixtureTally mixture_tally;
+    /**
+     * Why this row carries no covariance when the engine refused to deliver
+     * one for it (a row past the nominal's own surface impact, before its
+     * egress, past a mixture split whose component struck, or withheld by
+     * `Auto`): the state above is delivered where the engine delivers one,
+     * `orbit_cov` is empty and this names the reason,
+     * `EMPYREAN_ROW_REFUSAL_NONE` otherwise. Never a zero matrix and never the
+     * failure of the call.
+     *
+     * `orbit_cov` is the engine's own covariance for this row, with the
+     * expansion index the engine attached to it; a row the engine holds none
+     * for publishes none, never one rebuilt from the sensitivity chain.
+     */
+    struct EmpyreanRowRefusal covariance_refusal;
 };
 
 /**
@@ -3474,21 +6643,21 @@ struct EmpyreanPropagatedState {
  * `threshold_below`, `threshold_above`) carry the
  * [`CovarianceRegimeChange`](empyrean_core::propagation::events::DynamicalEvent::CovarianceRegimeChange)
  * payload and the body / distance / velocity fields are zeroed
- * (regime changes don't carry a body or geometry — they're audit
+ * (regime changes don't carry a body or geometry; they're audit
  * markers from
  * [`UncertaintyMethod::Auto`](empyrean_core::propagation::UncertaintyMethod::Auto)).
  * For all other events these fields are sentinel-filled
  * (`0xFF` / NaN).
  *
  * Field names mirror empyrean-core's variant fields for the
- * regime-change payload — no per-variant prefix.
+ * regime-change payload; no per-variant prefix.
  */
 struct EmpyreanEvent {
     char *event_type;
     char *orbit_id;
     /**
      * Object identifier looked up by `orbit_id` from the input batch.
-     * Empty string when the input had no `object_id`. Owning C string —
+     * Empty string when the input had no `object_id`. Owning C string;
      * caller frees via `*_result_free`.
      */
     char *object_id;
@@ -3525,7 +6694,7 @@ struct EmpyreanEvent {
     double threshold_above;
     /**
      * `CaptureStart` / `CaptureEnd` payload: two-body energy w.r.t. the
-     * capturing body (AU²/day²). NaN for non-capture events.
+     * capturing body (au²/day²). NaN for non-capture events.
      */
     double two_body_energy;
     /**
@@ -3583,27 +6752,29 @@ struct EmpyreanEvent {
     double illumination;
     /**
      * `Periapsis` payload: relative position w.r.t. the approached body
-     * (AU), components x/y/z. NaN for non-periapsis events.
+     * (au), components x/y/z. NaN for non-periapsis events.
      */
     double relative_x;
     double relative_y;
     double relative_z;
     /**
      * `Periapsis` payload: relative velocity w.r.t. the approached body
-     * (AU/day), components vx/vy/vz. NaN for non-periapsis events.
+     * (au/day), components vx/vy/vz. NaN for non-periapsis events.
      */
     double relative_vx;
     double relative_vy;
     double relative_vz;
     /**
-     * `PossibleImpact` payload: effective capture radius with
-     * gravitational focusing (AU / km). NaN for non-possible-impact events.
+     * `PossibleImpact` payload: the body's physical radius (au / km), not
+     * the gravitationally focused radius. The impact probability is
+     * computed against the focused radius, which `empyrean_compute_b_planes`
+     * reports as `effective_radius_km`. NaN for non-possible-impact events.
      */
     double effective_radius_au;
     double effective_radius_km;
     /**
      * `PossibleImpact` payload: 1σ uncertainty along the miss direction
-     * (AU). NaN for non-possible-impact events.
+     * (au). NaN for non-possible-impact events.
      */
     double sigma_distance_au;
     /**
@@ -3612,7 +6783,7 @@ struct EmpyreanEvent {
      */
     double ip_linear;
     /**
-     * `PossibleImpact` payload: second-order (Edgeworth) impact
+     * `PossibleImpact` payload: second-order impact
      * probability. NaN for non-possible-impact / first-order runs.
      */
     double ip_second_order;
@@ -3631,6 +6802,202 @@ struct EmpyreanEvent {
      * not a Monte-Carlo run.
      */
     double ip_mc;
+    /**
+     * `CapturedAtEpoch` payload: the capture criterion the record is judged under, an `EMPYREAN_CAPTURE_CRITERION_*` value (1 population, 2 individual, 3 energy-only). `0` for other events.
+     */
+    int32_t capture_criterion;
+    /**
+     * `CaptureEpisode` and `CapturePeriapsis` payload: the episode's start (MJD TDB), the key that ties a periapsis row to its episode. NaN for other events.
+     */
+    double episode_start_mjd_tdb;
+    /**
+     * `CaptureEpisode` payload: `1` when the arc starts captured, `0` otherwise. `-1` for other events.
+     */
+    int32_t starts_captured;
+    /**
+     * `CaptureEpisode` payload: the episode's end (MJD TDB). NaN when the capture is still open at the run's edge, and for other events (tell them apart by `starts_captured`, which is `-1` on other events).
+     */
+    double end_epoch_mjd_tdb;
+    /**
+     * `CaptureEpisode` payload: the covariance kind the nested probabilities are under (`EMPYREAN_COVARIANCE_KIND_*`). `0xFF` for other events.
+     */
+    uint8_t episode_method;
+    /**
+     * `CaptureEpisode` payload: `0` the episode probability is delivered (Monte Carlo), `1` withheld because the method is no estimator of it, `2` withheld because no draw resolved. `-1` for other events.
+     */
+    int32_t episode_status;
+    /**
+     * `CaptureEpisode` payload: the episode's impact probability (status `0` only). NaN otherwise.
+     */
+    double episode_probability;
+    /**
+     * `CaptureEpisode` payload: lower end of the exact Clopper-Pearson interval on `episode_probability`. NaN otherwise.
+     */
+    double episode_interval_lo;
+    /**
+     * `CaptureEpisode` payload: upper end of that interval. NaN otherwise.
+     */
+    double episode_interval_hi;
+    /**
+     * `CaptureEpisode` payload (status `0` and `2`): the surface the impactors were tested against, `0` ellipsoid, `1` sphere. `-1` otherwise.
+     */
+    int32_t contact_surface;
+    /**
+     * `CaptureEpisode` (tally) and `SampledContactOutsideEncounters` payload: the sampled method that drew the members, `0` sigma-point, `1` Monte Carlo. `-1` otherwise.
+     */
+    int32_t sample_method;
+    /**
+     * Sampled tally: members whose first surface contact was with this body inside the window. `-1` when there is no tally.
+     */
+    int64_t tally_impactors;
+    /**
+     * Sampled tally: members that entered the atmosphere and left without reaching the surface. `-1` when there is no tally.
+     */
+    int64_t tally_atmospheric_entries;
+    /**
+     * Sampled tally: members that reached a periapsis inside the window and neither struck nor entered. `-1` when there is no tally.
+     */
+    int64_t tally_periapsis_misses;
+    /**
+     * Sampled tally: members that never came into the window. `-1` when there is no tally.
+     */
+    int64_t tally_wide_misses;
+    /**
+     * Sampled tally: members whose earlier contact came first. `-1` when there is no tally.
+     */
+    int64_t tally_absorbed;
+    /**
+     * Sampled tally: members still inside the zone at the leg horizon (out of the denominator). `-1` when there is no tally.
+     */
+    int64_t tally_unresolved;
+    /**
+     * Sampled tally: members whose flight failed (out of the denominator). `-1` when there is no tally.
+     */
+    int64_t tally_failed;
+    /**
+     * Sampled tally sub-count: members left out of the target-plane moment because bound to the body. `-1` when there is no tally.
+     */
+    int64_t tally_bound_to_body;
+    /**
+     * Sampled tally sub-count: members left out of the target-plane moment because the approach is near parabolic. `-1` when there is no tally.
+     */
+    int64_t tally_near_parabolic;
+    /**
+     * Members drawn: the tally's, or the sampled contact's set size. `-1` for other events.
+     */
+    int64_t drawn;
+    /**
+     * `SampledContactOutsideEncounters` payload: `0` surface contact, `1` atmospheric entry that did not reach the surface. `-1` for other events.
+     */
+    int32_t contact_kind;
+    /**
+     * `SampledContactOutsideEncounters` payload: the member's index in its set. `-1` for other events.
+     */
+    int64_t member_index;
+    /**
+     * `SampledContactOutsideEncounters` payload: why no encounter holds the contact, `0` no nominal close approach, `1` inside a nominal capture, `2` the encounter is withheld. `-1` for other events.
+     */
+    int32_t unattributed_reason;
+    /**
+     * `SampledContactOutsideEncounters` payload: for reason `1` the capture's start (NaN when open), for reason `2` the withheld encounter's periapsis epoch. NaN otherwise.
+     */
+    double reason_start_mjd_tdb;
+    /**
+     * `SampledContactOutsideEncounters` payload: for reason `1` the capture's end (NaN when open). NaN otherwise.
+     */
+    double reason_end_mjd_tdb;
+    /**
+     * `CapturePeriapsis` payload: the passage's impact probability under the episode's method, a non-additive diagnostic. NaN when the method forms none or the rung refused, and for other events.
+     */
+    double periapsis_probability;
+    /**
+     * `CapturePeriapsis` payload: the expansion-validity verdict, `0` assessed, `1` no curvature propagated, `2` curvature not retained, `3` assessment failed, `4` position block not positive definite, `5` velocity block not positive definite, `6` both blocks not positive definite. `-1` for other events.
+     */
+    int32_t validity_kind;
+    /**
+     * `CapturePeriapsis` payload: the whitened expansion index (verdict `0` only). NaN otherwise.
+     */
+    double validity_index;
+    /**
+     * `CapturePeriapsis` payload: the bound the index is read against (verdict `0` only). NaN otherwise.
+     */
+    double validity_bound;
+    /**
+     * `HighSensitivity` (the STM sensitivity), `ChaoticRegion` (the Lyapunov exponent), `HighNonlinearity` (the index) and `Keyhole` (the keyhole metric) payload. NaN for other events.
+     */
+    double diagnostic_value;
+    /**
+     * `HighSensitivity`, `ChaoticRegion` and `HighNonlinearity` payload: the threshold the value crossed. NaN for other events.
+     */
+    double diagnostic_threshold;
+    /**
+     * `Keyhole` payload: the keyhole's width (km). NaN for other events.
+     */
+    double keyhole_width_km;
+    /**
+     * Free text carrying what the typed fields do not: for `Bifurcation`, the bifurcation type and the second-order refusal's own message; for `NominalEncounter` with an unresolved plane, the disc refusal's own message; empty for other events. Owning C string; caller frees via `*_result_free`.
+     */
+    char *detail;
+    /**
+     * `NominalEncounter` payload: `1` when the periapsis lies below the body's surface (the approach strikes, so the plane is read at the inbound crossing), `0` otherwise. `-1` for other events.
+     */
+    int32_t periapsis_below_surface;
+    /**
+     * `NominalEncounter` payload: which plane the record formed, an `EMPYREAN_PLANE_REGION_*` value (`0` b-plane disc, `1` periapsis-plane disc, `2` certain impact, `3` sampled periapsis, `4` unresolved). `-1` for other events.
+     */
+    int32_t plane_region;
+    /**
+     * `NominalEncounter` payload: for an unresolved plane, the `EMPYREAN_DISC_REFUSAL_*` code of why. `-1` otherwise.
+     */
+    int32_t plane_disc_refusal;
+    /**
+     * `NominalEncounter` payload: where the nominal lands on the plane (km), first axis. NaN when no plane was formed and for other events.
+     */
+    double plane_center_1_km;
+    /**
+     * `NominalEncounter` payload: where the nominal lands on the plane (km), second axis. NaN when no plane was formed and for other events.
+     */
+    double plane_center_2_km;
+    /**
+     * `NominalEncounter` payload: the plane's disc radius (km). NaN when no plane was formed and for other events.
+     */
+    double plane_radius_km;
+    /**
+     * `NominalEncounter` payload: the plane's first in-plane axis, unit vector components. NaN when no plane was formed and for other events.
+     */
+    double plane_axis_1_x;
+    double plane_axis_1_y;
+    double plane_axis_1_z;
+    /**
+     * `NominalEncounter` payload: the plane's second in-plane axis. NaN when no plane was formed and for other events.
+     */
+    double plane_axis_2_x;
+    double plane_axis_2_y;
+    double plane_axis_2_z;
+    /**
+     * `NominalEncounter` payload: which state the plane is read at, an `EMPYREAN_PLANE_STATE_*` value (`0` periapsis, `1` inbound crossing of the body's b-plane reference radius). `-1` when no state was obtained and for other events.
+     */
+    int32_t plane_state_point;
+    /**
+     * `NominalEncounter` payload: the reference radius (au) of an inbound crossing. NaN otherwise.
+     */
+    double plane_state_crossing_radius_au;
+    /**
+     * `NominalEncounter` payload: the epoch the plane is read at (MJD TDB). NaN when no state was obtained and for other events.
+     */
+    double plane_state_epoch_mjd_tdb;
+    /**
+     * `NominalEncounter` payload: the body-relative state the plane is read at, position (au). NaN when no state was obtained and for other events.
+     */
+    double plane_state_x;
+    double plane_state_y;
+    double plane_state_z;
+    /**
+     * `NominalEncounter` payload: the body-relative velocity at that state (au/day). NaN when no state was obtained and for other events.
+     */
+    double plane_state_vx;
+    double plane_state_vy;
+    double plane_state_vz;
 };
 
 /**
@@ -3640,7 +7007,7 @@ struct EmpyreanEvent {
  * [`empyrean_core::propagation::MixtureComponent`]. The mean carries
  * the *propagated* sub-Gaussian centroid at the CA epoch (the leading
  * six elements of the engine's N-wide shift); the covariance travels as
- * ONE packed [`joint`](Self::joint) — the single covariance home — so a
+ * ONE packed [`joint`](Self::joint), the single covariance home, so a
  * consumer can evaluate
  * \\(\sum_k w_k \\, \mathcal{N}(x \mid \mu_k, \Sigma_k)\\) directly at
  * the CA epoch after reading each joint's state block.
@@ -3654,7 +7021,7 @@ struct EmpyreanMixtureComponent {
     double weight;
     double mean[6];
     /**
-     * The component covariance as ONE packed joint — the single
+     * The component covariance as ONE packed joint, the single
      * covariance home. Its tags (kind / quality / functional /
      * provenance) are read off the engine `Uncertainty` the facade
      * rebuilds, never literals; the provenance is the engine's own
@@ -3662,14 +7029,14 @@ struct EmpyreanMixtureComponent {
      */
     struct EmpyreanPackedJoint joint;
     /**
-     * Component status — the engine `ComponentStatus` wire form, one of
+     * Component status: the engine `ComponentStatus` wire form, one of
      * the `EMPYREAN_MIXTURE_COMPONENT_STATUS_*` values (`0` Resolved,
      * `1` CurvatureRefused, `2` Unresolved, `3` Failed,
      * `4` SkyLinearizationRefused).
      */
     uint8_t status;
     /**
-     * The side value a refusal measured — the single slot the engine's
+     * The side value a refusal measured, the single slot the engine's
      * `component_status_wire` packs the refusal's one number into. Carried
      * (`!NaN`) only for the two refusal statuses, which measure DIFFERENT
      * quantities: for `EMPYREAN_MIXTURE_COMPONENT_STATUS_CURVATURE_REFUSED`
@@ -3677,13 +7044,13 @@ struct EmpyreanMixtureComponent {
      * `EMPYREAN_MIXTURE_COMPONENT_STATUS_SKY_LINEARIZATION_REFUSED` it is the
      * on-sky angular extent in RADIANS that overflowed the flat-sky
      * linearization bound. `NaN` for every other status, never a zero that
-     * would read as "measured, and flat". (The field name is historical —
-     * ρ was the only side value when it was introduced — and kept for ABI
+     * would read as "measured, and flat". (The field name is historical:
+     * ρ was the only side value when it was introduced, and is kept for ABI
      * stability; read it against `status` to know which quantity it holds.)
      */
     double rho;
     /**
-     * Reference frame `mean` / `joint` are expressed in — the
+     * Reference frame `mean` / `joint` are expressed in: the
      * integration frame of the run. Same integer encoding as
      * `EmpyreanPropagatedState.frame` (0 = ICRF, 1 = ecliptic J2000,
      * 2 = ITRF93).
@@ -3691,12 +7058,44 @@ struct EmpyreanMixtureComponent {
     int32_t frame;
     /**
      * Origin (center body) `mean` is expressed relative to, as a NAIF
-     * id — same encoding as `EmpyreanPropagatedState.origin`
+     * id; same encoding as `EmpyreanPropagatedState.origin`
      * (e.g. 10 = Sun, 399 = Earth). Matches the propagation origin at
      * the split's close-approach epoch, so it can differ between CA
      * epochs of the same chain when origin switching occurred.
      */
     int32_t origin;
+    /**
+     * `1` when `joint` carries the component covariance; `0` when it is
+     * empty (`joint.width == 0`, `joint.tri` null) because the engine
+     * formed no validity index for this component (a capture-epoch record
+     * or a failed component), so it has no self-describing uncertainty to
+     * state. The weight, mean and status are still delivered. A `0` is
+     * never a block of zeros: read `status` to learn how the component
+     * resolved.
+     */
+    uint8_t has_joint;
+    /**
+     * The component's curvature switch statistic at its epoch, its kind named
+     * (`EMPYREAN_NONLINEARITY_KIND_POSITION_TRACE_GROWTH`): the value the
+     * switch read, which says which moment the component publishes and does
+     * not certify that moment. `verdict == EMPYREAN_EXPANSION_INDEX_NOT_APPLICABLE`
+     * where the engine formed none (a failed component, a capture-epoch
+     * record): never a NaN standing for a missing statistic.
+     */
+    struct EmpyreanExpansionIndex expansion_index;
+    /**
+     * The component's own whitened state validity index at its epoch, or the
+     * named reason none was formed (`verdict`). It is the index `joint`
+     * carries on `joint.expansion_index`; `verdict ==
+     * EMPYREAN_EXPANSION_INDEX_NOT_APPLICABLE` exactly when `has_joint == 0`.
+     */
+    struct EmpyreanExpansionIndex validity_index;
+    /**
+     * On a target-plane mixture, the radius (km) of the disc this
+     * component's probability was integrated over. NaN on every other row
+     * and where no disc was formed (read `status`), never a zero radius.
+     */
+    double disc_radius_km;
 };
 
 /**
@@ -3705,7 +7104,7 @@ struct EmpyreanMixtureComponent {
  * Mirrors [`empyrean_core::propagation::MixtureChain`] in flat form.
  * `ca_epochs_mjd_tdb` and `components_per_epoch` are
  * `num_ca_epochs`-length parallel arrays. Components are flattened
- * into a single `components` array — for CA index `k`, the slice is
+ * into a single `components` array; for CA index `k`, the slice is
  * `components[components_offset[k] .. components_offset[k] +
  * components_per_epoch[k]]`. `components_offset[k]` is the
  * prefix-sum of `components_per_epoch[0..k]` (so
@@ -3717,7 +7116,7 @@ struct EmpyreanMixtureComponent {
  */
 struct EmpyreanMixtureChain {
     /**
-     * Owning C string — caller frees via `*_result_free`.
+     * Owning C string; caller frees via `*_result_free`.
      */
     char *orbit_id;
     /**
@@ -3736,7 +7135,7 @@ struct EmpyreanMixtureChain {
      */
     uintptr_t *components_offset;
     /**
-     * Flattened components — total length =
+     * Flattened components: total length =
      * sum(components_per_epoch).
      */
     struct EmpyreanMixtureComponent *components;
@@ -3749,7 +7148,7 @@ struct EmpyreanMixtureChain {
  * with the input orbit batch.
  *
  * `status` is the SOLE discriminator of delivery
- * (`EMPYREAN_ORBIT_OUTCOME_{DELIVERED,FAILED}`) — never `num_rows`, which is
+ * (`EMPYREAN_ORBIT_OUTCOME_{DELIVERED,FAILED}`), never `num_rows`, which is
  * zero for a delivered orbit whose marker stop fired before its first
  * requested epoch. A delivered orbit's rows are
  * `states[first_row .. first_row + num_rows]`; a failed orbit carries
@@ -3786,6 +7185,467 @@ struct EmpyreanOrbitOutcome {
 };
 
 /**
+ * Why a covariance was withheld, typed. `code` is
+ * `EMPYREAN_COVARIANCE_REFUSAL_*`, or [`EMPYREAN_WARNING_NOT_APPLICABLE`]
+ * when the warning's kind carries no refusal; the other fields are the
+ * code's own and read their not-applicable value otherwise.
+ */
+struct EmpyreanCovarianceRefusal {
+    /**
+     * `EMPYREAN_COVARIANCE_REFUSAL_*`.
+     */
+    int32_t code;
+    /**
+     * The state axis (0 x, 1 y, 2 z, 3 vx, 4 vy, 5 vz);
+     * `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t axis;
+    /**
+     * The smallest correlation-space eigenvalue; NaN otherwise.
+     */
+    double value;
+    /**
+     * The row's epoch, MJD TDB; NaN otherwise.
+     */
+    double epoch;
+    /**
+     * Components the mixture held; `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t n_components_total;
+    /**
+     * Components that failed; `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t n_failed;
+    /**
+     * Components refused for curvature; `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t n_curvature_refused;
+    /**
+     * Components that overflowed the flat-sky linearization;
+     * `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t n_sky_linearization_refused;
+    /**
+     * The engine's reason; null otherwise.
+     */
+    char *detail;
+    /**
+     * The rows an Auto refusal withheld (MJD TDB); null otherwise.
+     */
+    double *epochs;
+    /**
+     * Length of `epochs`.
+     */
+    uintptr_t num_epochs;
+};
+
+/**
+ * One non-fatal condition a propagation, an ephemeris or a transform raised,
+ * typed.
+ *
+ * `code` selects the kind (`EMPYREAN_PROPAGATION_WARNING_*` for what the
+ * propagator raises, `EMPYREAN_EPHEMERIS_WARNING_*` for what only the
+ * ephemeris generator raises) and with it the fields that apply, listed on
+ * each code. A field that does not apply is null, NaN or its not-applicable
+ * value, never zero. `message` is the engine's own text for the whole
+ * warning, always set. Free an array of these with
+ * [`empyrean_propagation_warnings_free`], or with the result that owns it.
+ */
+struct EmpyreanPropagationWarning {
+    /**
+     * `EMPYREAN_PROPAGATION_WARNING_*` or `EMPYREAN_EPHEMERIS_WARNING_*`.
+     */
+    int32_t code;
+    /**
+     * NAIF id of the body the warning names; [`EMPYREAN_NAIF_ID_NOT_APPLICABLE`]
+     * otherwise.
+     */
+    int32_t body;
+    /**
+     * A frame code (0 ICRF, 1 ecliptic J2000, 2 ITRF93) or an engine frame
+     * id (see the code); `EMPYREAN_WARNING_NOT_APPLICABLE` otherwise.
+     */
+    int32_t frame;
+    /**
+     * The target frame code of a frame change; `NOT_APPLICABLE` otherwise.
+     */
+    int32_t to_frame;
+    /**
+     * `EMPYREAN_STOP_EVENT_*`; `NOT_APPLICABLE` otherwise.
+     */
+    int32_t event;
+    /**
+     * A kind code: the covariance kind (`EMPYREAN_COVARIANCE_KIND_*`),
+     * `EMPYREAN_DENSE_SOLVE_KIND_*` or `EMPYREAN_BISECTION_EXIT_*`, as the
+     * code says; `NOT_APPLICABLE` otherwise.
+     */
+    int32_t kind;
+    /**
+     * A yes/no field (1 or 0); `NOT_APPLICABLE` otherwise.
+     */
+    int32_t flag;
+    /**
+     * The orbit the warning names; null when it names none.
+     */
+    char *orbit_id;
+    /**
+     * A second orbit (the owner of a cache); null otherwise.
+     */
+    char *other_orbit_id;
+    /**
+     * A station's MPC code; null otherwise.
+     */
+    char *obs_code;
+    /**
+     * A body's name; null otherwise.
+     */
+    char *body_name;
+    /**
+     * A short engine label (a method, a context, a note); null otherwise.
+     */
+    char *label;
+    /**
+     * The engine's free-text reason; null otherwise.
+     */
+    char *detail;
+    /**
+     * The engine's message for the whole warning; always set.
+     */
+    char *message;
+    /**
+     * An epoch, MJD TDB (see the code); NaN otherwise.
+     */
+    double epoch;
+    /**
+     * A second epoch, MJD TDB; NaN otherwise.
+     */
+    double other_epoch;
+    /**
+     * A real (see the code); NaN otherwise.
+     */
+    double value;
+    /**
+     * A second real; NaN otherwise.
+     */
+    double other_value;
+    /**
+     * A third real; NaN otherwise.
+     */
+    double third_value;
+    /**
+     * A row, observation or member index; `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t index;
+    /**
+     * The first count (see the code); `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t count;
+    /**
+     * The second count.
+     */
+    uint64_t other_count;
+    /**
+     * The third count.
+     */
+    uint64_t third_count;
+    /**
+     * The fourth count.
+     */
+    uint64_t fourth_count;
+    /**
+     * The fifth count.
+     */
+    uint64_t fifth_count;
+    /**
+     * Member or node indices (see the code); null otherwise.
+     */
+    uint64_t *member_indices;
+    /**
+     * Length of `member_indices`.
+     */
+    uintptr_t num_member_indices;
+    /**
+     * `EMPYREAN_MEMBER_FAILURE_*` per failed member; null otherwise.
+     */
+    int32_t *member_failures;
+    /**
+     * Length of `member_failures`.
+     */
+    uintptr_t num_member_failures;
+    /**
+     * A real vector (see the code); null otherwise.
+     */
+    double *values;
+    /**
+     * Length of `values`.
+     */
+    uintptr_t num_values;
+    /**
+     * The covariance refusal, for the kinds that carry one;
+     * `refusal.code == NOT_APPLICABLE` otherwise.
+     */
+    struct EmpyreanCovarianceRefusal refusal;
+};
+
+/**
+ * One close-approach window of an `Auto` orbit.
+ */
+struct EmpyreanAutoWindow {
+    /**
+     * The body approached, as a NAIF id; `EMPYREAN_NAIF_ID_NOT_APPLICABLE`
+     * for an origin with none.
+     */
+    int32_t body;
+    /**
+     * `EMPYREAN_AUTO_KAPPA_*`: where `kappa_d` came from.
+     */
+    int32_t kappa_source;
+    /**
+     * The window's start, MJD TDB.
+     */
+    double start_mjd_tdb;
+    /**
+     * The window's end, MJD TDB.
+     */
+    double end_mjd_tdb;
+    /**
+     * The largest linear impact probability inside the window; NaN when none
+     * was evaluated there.
+     */
+    double max_ip_linear;
+    /**
+     * The window's periapsis-distance index; NaN when it was not computed.
+     */
+    double kappa_d;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` the index resolved to.
+     */
+    uint8_t resolved;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` the window's rows delivered before
+     * certification.
+     */
+    uint8_t delivered;
+};
+
+/**
+ * What `Auto` decided for one orbit.
+ */
+struct EmpyreanAutoDecision {
+    /**
+     * 1 when the orbit ran `Auto` and this record is its decision; 0 for an
+     * orbit that did not (every other field is then not applicable).
+     */
+    uint8_t present;
+    /**
+     * 1 when the close-approach ladder ran and the `gate_*` fields are
+     * formed; 0 on a generation seam without the ladder.
+     */
+    uint8_t has_gate;
+    /**
+     * The gate's flag: 1 when it opened the second pass.
+     */
+    uint8_t gate_opened;
+    /**
+     * 1 when a Monte Carlo run was flown for the condemned rows and the
+     * `mc_*` fields are formed.
+     */
+    uint8_t has_monte_carlo;
+    /**
+     * 1 when that run's last comparison met its tolerance.
+     */
+    uint8_t mc_converged;
+    /**
+     * `EMPYREAN_AUTO_PASS2_*`, or `EMPYREAN_AUTO_NOT_APPLICABLE`.
+     */
+    int32_t pass2;
+    /**
+     * `EMPYREAN_AUTO_WHOLE_ARC_*` when `pass2` is whole arc, else
+     * `EMPYREAN_AUTO_NOT_APPLICABLE`.
+     */
+    int32_t whole_arc_reason;
+    /**
+     * `EMPYREAN_AUTO_LEGS_*`, or `EMPYREAN_AUTO_NOT_APPLICABLE`.
+     */
+    int32_t mc_legs;
+    /**
+     * The gate's threshold on the linear impact probability; NaN when there
+     * is no gate.
+     */
+    double gate_threshold;
+    /**
+     * The largest linear impact probability the first pass evaluated; NaN
+     * when it evaluated none.
+     */
+    double gate_max_ip_linear;
+    /**
+     * Close approaches whose linear probability was withheld (each opens the
+     * gate); `EMPYREAN_COUNT_NOT_APPLICABLE` when there is no gate.
+     */
+    uint64_t gate_n_withheld_ip;
+    /**
+     * Rows the certification condemned; `EMPYREAN_COUNT_NOT_APPLICABLE` when
+     * not present.
+     */
+    uint64_t n_rows_condemned;
+    /**
+     * The Monte Carlo run's seed.
+     */
+    uint64_t mc_seed;
+    /**
+     * The member count of the run whose rows were delivered;
+     * `EMPYREAN_COUNT_NOT_APPLICABLE` when no run was flown.
+     */
+    uint64_t mc_n;
+    /**
+     * Runs flown.
+     */
+    uint64_t mc_n_runs;
+    /**
+     * Member flights of every run, summed.
+     */
+    uint64_t mc_member_flights;
+    /**
+     * The sampling error the last comparison measured; NaN when no run was
+     * flown (`+inf` when a compared block was not positive definite).
+     */
+    double mc_achieved;
+    /**
+     * The tolerance the comparison is held to; NaN when no run was flown.
+     */
+    double mc_tolerance;
+    /**
+     * The close-approach windows, in epoch order.
+     */
+    struct EmpyreanAutoWindow *windows;
+    /**
+     * Length of `windows`.
+     */
+    uintptr_t num_windows;
+};
+
+/**
+ * Why one `Auto` row carries the rung it does.
+ */
+struct EmpyreanAutoRowBasis {
+    /**
+     * 1 when the row came from an `Auto` orbit and this record is its basis;
+     * 0 otherwise (every other field is then not applicable).
+     */
+    uint8_t present;
+    /**
+     * `EMPYREAN_AUTO_BASE_*`, or `EMPYREAN_AUTO_NOT_APPLICABLE`.
+     */
+    int32_t base;
+    /**
+     * `EMPYREAN_AUTO_CLIMB_*`, or `EMPYREAN_AUTO_NOT_APPLICABLE`.
+     */
+    int32_t climb;
+    /**
+     * The index into the orbit's `windows` of the window the row lies in;
+     * `EMPYREAN_COUNT_NOT_APPLICABLE` when it lies in none.
+     */
+    uint64_t window;
+    /**
+     * The position of the uncertified component in the row's mixture;
+     * `EMPYREAN_COUNT_NOT_APPLICABLE` unless `climb` is a component verdict.
+     */
+    uint64_t climb_component;
+    /**
+     * The uncertified component's own index, or why it has none; not
+     * applicable unless `climb` is a component verdict.
+     */
+    struct EmpyreanExpansionIndex climb_index;
+    /**
+     * The latest encounter past the row whose destruction probability climbed it, MJD TDB;
+     * NaN unless `climb` is `EMPYREAN_AUTO_CLIMB_ROWS_PAST_POSSIBLE_DESTRUCTION`.
+     */
+    double climb_encounter_epoch_mjd_tdb;
+    /**
+     * The body of that encounter as a NAIF id; `EMPYREAN_NAIF_ID_NOT_APPLICABLE`
+     * unless `climb` is `EMPYREAN_AUTO_CLIMB_ROWS_PAST_POSSIBLE_DESTRUCTION`.
+     */
+    int32_t climb_body;
+    /**
+     * The destruction probability past the encounter: the best estimate. NaN unless
+     * `climb` is `EMPYREAN_AUTO_CLIMB_ROWS_PAST_POSSIBLE_DESTRUCTION`; a climb on a
+     * perigee that was not measured leaves it NaN, which is not zero.
+     */
+    double climb_destruction_probability;
+    /**
+     * The bound over every perigee of a capture, which the climb was decided on;
+     * equal to `climb_destruction_probability` unless the object is captured, or
+     * an encounter's target-plane covariance is stretched so far that its
+     * determinant is rounding error and the bound also covers the minor axis the
+     * rounding hides. NaN wherever `climb_destruction_probability` is.
+     */
+    double climb_destruction_probability_upper;
+};
+
+/**
+ * One dense point of one encounter.
+ *
+ * `x, y, z, vx, vy, vz` are in au and au/day, in `frame` and about `origin`
+ * (the encounter body for the default `dense_origin`, the Solar System
+ * barycentre for the other). `covariance` is the state 6x6 in the same frame
+ * and origin, valid when `has_covariance` is 1; an orbit that declared none
+ * has 0 and a zero matrix. `distance_km` is the distance from the centre of
+ * `body` to the point, NaN where it could not be formed (a barycentric
+ * point in the ecliptic frame, flown through a prebuilt system). Owning:
+ * the strings are freed with the array by
+ * `empyrean_propagation_result_free`.
+ */
+struct EmpyreanEncounterPoint {
+    /**
+     * The orbit that flew the encounter. Owned.
+     */
+    char *orbit_id;
+    /**
+     * The orbit's object id, or null where it has none. Owned.
+     */
+    char *object_id;
+    /**
+     * Index of the encounter in the engine's list for this call, the same
+     * for every point of one encounter.
+     */
+    uint64_t encounter;
+    /**
+     * Epoch of the point, MJD TDB.
+     */
+    double epoch_mjd_tdb;
+    double x;
+    double y;
+    double z;
+    double vx;
+    double vy;
+    double vz;
+    /**
+     * Distance from the centre of `body`, km; NaN where not formed.
+     */
+    double distance_km;
+    /**
+     * State covariance, valid when `has_covariance` is 1.
+     */
+    double covariance[6][6];
+    /**
+     * NAIF id of the body encountered.
+     */
+    int32_t body;
+    /**
+     * NAIF id of the origin the state is about.
+     */
+    int32_t origin;
+    /**
+     * Frame, as `EmpyreanPropagatedState::frame`.
+     */
+    int32_t frame;
+    /**
+     * 1 when `covariance` is the orbit's, 0 when the orbit declared none.
+     */
+    uint8_t has_covariance;
+};
+
+/**
  * Propagation result containing states, events, and object identifiers.
  *
  * `mixtures` is per-orbit (not per-state), so when populated its length
@@ -3796,7 +7656,7 @@ struct EmpyreanOrbitOutcome {
  * input order. `num_states` stays the DELIVERED row count; a failed orbit
  * contributes no rows, and `outcomes[k].first_row` / `num_rows` map each
  * input orbit onto its block of `states`. A batch in which every orbit failed
- * returns successfully with `num_states == 0` and every outcome `FAILED` —
+ * returns successfully with `num_states == 0` and every outcome `FAILED`:
  * the engine delivered the accounting; only a call-level input refusal is an
  * error return.
  */
@@ -3809,14 +7669,14 @@ struct EmpyreanPropagationResult {
     /**
      * One [`EmpyreanMixtureChain`] per input orbit, positional with the
      * input orbit batch, whenever the run produced any sensitivity data
-     * at all — including under FirstOrder / SecondOrder / SigmaPoint /
+     * at all, including under FirstOrder / SecondOrder / SigmaPoint /
      * MonteCarlo, where every row is an empty chain
      * (`num_ca_epochs == 0`, all four pointers null). An empty row means
      * "this orbit split nothing"; it is **not** absence.
      *
      * `num_mixtures == 0` (and a null `mixtures`) is the one other
-     * shape: a batch in which NO orbit produced sensitivity tensors —
-     * orbits carrying no covariance, under any method — for which the
+     * shape: a batch in which NO orbit produced sensitivity tensors (
+     * orbits carrying no covariance, under any method) for which the
      * engine empties the vector wholesale. So check `num_mixtures`
      * before indexing: it is either 0 or the input orbit count, never
      * anything between. (The Rust wrapper pads that case to one empty
@@ -3829,13 +7689,13 @@ struct EmpyreanPropagationResult {
      * Opaque retained handle to the rich propagation result, enabling
      * the on-demand tagged-covariance accessors
      * (`empyrean_propagation_covariance_series_cartesian` /
-     * `_covariance_at_cartesian`). **Do not dereference from C** — it is
+     * `_covariance_at_cartesian`). **Do not dereference from C**; it is
      * freed by `empyrean_propagation_result_free`. Null when the
      * propagation produced no retainable result.
      */
     void *lazy_handle;
     /**
-     * The INPUT orbit count — the length of `outcomes`, and the number of
+     * The INPUT orbit count, the length of `outcomes`, and the number of
      * orbits the batch was given, whatever each delivered.
      */
     uintptr_t num_orbits;
@@ -3847,6 +7707,57 @@ struct EmpyreanPropagationResult {
      * `empyrean_propagation_result_free`.
      */
     struct EmpyreanOrbitOutcome *outcomes;
+    /**
+     * The typed warnings the run raised, in the engine's order: one
+     * [`EmpyreanPropagationWarning`](crate::warnings::EmpyreanPropagationWarning)
+     * per warning, each with its kind, the orbit it names, its typed fields
+     * and the engine's message. A withheld or conditioned covariance, a
+     * Monte Carlo run below its ensemble floor and an Earth-orientation
+     * fallback are reported here and nowhere else. `num_warnings == 0` (and
+     * a null pointer) is a run that raised none. Owning; freed by
+     * `empyrean_propagation_result_free`.
+     */
+    struct EmpyreanPropagationWarning *warnings;
+    /**
+     * Length of `warnings`.
+     */
+    uintptr_t num_warnings;
+    /**
+     * What `Auto` decided, one [`EmpyreanAutoDecision`](crate::auto::EmpyreanAutoDecision)
+     * per input orbit (`num_auto_decisions == num_orbits`), each with its
+     * close-approach windows. Null and 0 when no orbit ran `Auto`; an orbit
+     * that did not has `present == 0`. Owning; freed by
+     * `empyrean_propagation_result_free`.
+     */
+    struct EmpyreanAutoDecision *auto_decisions;
+    /**
+     * Length of `auto_decisions`.
+     */
+    uintptr_t num_auto_decisions;
+    /**
+     * Why each delivered row carries the rung it does, one
+     * [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per row of
+     * `states` (`num_auto_row_bases == num_states`); a row that did not come
+     * from an `Auto` orbit has `present == 0`. Null and 0 when no row did.
+     * Owning; freed by `empyrean_propagation_result_free`.
+     */
+    struct EmpyreanAutoRowBasis *auto_row_bases;
+    /**
+     * Length of `auto_row_bases`.
+     */
+    uintptr_t num_auto_row_bases;
+    /**
+     * The dense points of every encounter, one
+     * [`EmpyreanEncounterPoint`](crate::encounter_points::EmpyreanEncounterPoint)
+     * per point, in the engine's order. Null and 0 unless
+     * `events.dense_output` was set, and when no orbit had an encounter.
+     * Owning; freed by `empyrean_propagation_result_free`.
+     */
+    struct EmpyreanEncounterPoint *encounters;
+    /**
+     * Length of `encounters`.
+     */
+    uintptr_t num_encounters;
 };
 
 /**
@@ -3869,13 +7780,13 @@ struct EmpyreanObserver {
      */
     double epoch_mjd_tdb;
     /**
-     * Position in the `(frame, origin)` basis below (AU).
+     * Position in the `(frame, origin)` basis below (au).
      */
     double x;
     double y;
     double z;
     /**
-     * Velocity in the `(frame, origin)` basis below (AU/day).
+     * Velocity in the `(frame, origin)` basis below (au/day).
      */
     double vx;
     double vy;
@@ -3911,6 +7822,23 @@ struct EmpyreanObserver {
      * `EmpyreanPropagatedState::origin`.
      */
     int32_t origin;
+    /**
+     * The scale the observation time was stated in, when the observer was
+     * built from a stamp: `EMPYREAN_OBSERVER_STAMP_NONE` (0, built from a
+     * TDB epoch: no stamp), `EMPYREAN_OBSERVER_STAMP_UTC` (1) or
+     * `EMPYREAN_OBSERVER_STAMP_UT` (2). Zero is "no stamp", so a zeroed
+     * record is a TDB-built observer.
+     *
+     * Appended at the tail like `frame` and `origin`, so no earlier offset
+     * moved.
+     */
+    int32_t stamp_scale;
+    /**
+     * The stamp as stated, an MJD in `stamp_scale` (UTC or UT); 0.0 when
+     * `stamp_scale` is `EMPYREAN_OBSERVER_STAMP_NONE`. `epoch_mjd_tdb` is
+     * the TDB instant the stamp's conversion defines.
+     */
+    double stamp_mjd;
 };
 
 /**
@@ -3936,11 +7864,11 @@ struct EmpyreanObserver {
  * `ephemeris_overlap_policy` decides WHICH trajectory the rows come
  * from when a target coincides with one of its own perturbers. Both
  * settings produce rows, and the result's warnings channel says which
- * answer you got — read it, because the two are not interchangeable.
+ * answer you got; read it, because the two are not interchangeable.
  *
  * Under the default `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_SUBSTITUTE_SPK`
  * the engine skips integration and serves the rows off the body's own
- * SPK — the authoritative solution for that body, but **not** a
+ * SPK, the authoritative solution for that body, but **not** a
  * propagation of the initial condition you supplied. Those rows carry
  * **no sky covariance**, and if the input orbit declared one, the
  * warning says it was dropped.
@@ -3948,7 +7876,7 @@ struct EmpyreanObserver {
  * Under `EMPYREAN_EPHEMERIS_OVERLAP_POLICY_EXCLUDE_AND_INTEGRATE` the
  * body is removed from its own force model and your initial condition
  * is integrated, so the covariance is transported and the rows are
- * differentiable — at the cost of a force model one perturber short,
+ * differentiable, at the cost of a force model one perturber short,
  * which its warning states. Naming the body in
  * `excluded_perturbers_naif` is the other route to the same place.
  *
@@ -3960,20 +7888,10 @@ struct EmpyreanEphemerisConfig {
     /**
      * Inner propagation configuration applied to the trajectory that
      * brings each orbit to its observation epoch. The `events` and
-     * `diagnostics` sub-blocks must be left zeroed — see the struct
+     * `diagnostics` sub-blocks must be left zeroed; see the struct
      * docs.
      */
     struct EmpyreanPropagationConfig propagation;
-    /**
-     * Maximum iterations for light-time convergence. 0 → use the
-     * upstream default (3).
-     */
-    uintptr_t max_light_time_iterations;
-    /**
-     * Tolerance (days) for light-time convergence. 0.0 → upstream
-     * default (1e-10).
-     */
-    double light_time_tolerance_days;
     /**
      * 1 = compute phase angle / elongation / heliocentric distance /
      * apparent magnitude. 0 = skip (faster; appropriate for OD inner
@@ -4003,11 +7921,11 @@ struct EmpyreanEphemerisEntry {
      */
     double dec_deg;
     /**
-     * Topocentric distance (AU).
+     * Topocentric distance (au).
      */
     double rho_au;
     /**
-     * Radial velocity (AU/day).
+     * Radial velocity (au/day).
      */
     double vrho_au_day;
     /**
@@ -4031,7 +7949,7 @@ struct EmpyreanEphemerisEntry {
      */
     double elongation_deg;
     /**
-     * Heliocentric distance (AU). NaN if unavailable.
+     * Heliocentric distance (au). NaN if unavailable.
      */
     double heliocentric_distance_au;
     /**
@@ -4055,17 +7973,17 @@ struct EmpyreanEphemerisEntry {
      *
      * V = H + 5·log10(r·Δ) + φ(α) gives ∂V/∂H ≡ 1, so an orbit with NO
      * state covariance and a photometric covariance of the H-only shape
-     * diag(σ_H², 0, 0) — what an H-only fit emits — reports σ_V = σ_H
+     * diag(σ_H², 0, 0), what an H-only fit emits, reports σ_V = σ_H
      * exactly. The slope terms do not drop out of any other shape:
-     * slope variances and H–slope covariances contract against
+     * slope variances and H-slope covariances contract against
      * ∂V/∂slope, which vanishes only at zero phase angle, so any
      * covariance carrying them reports σ_V > σ_H. An SBDB-queried orbit
-     * is the common case — its published diag(σ_H², σ_G², 0) makes σ_V
+     * is the common case; its published diag(σ_H², σ_G², 0) makes σ_V
      * strictly larger than σ_H.
      *
      * The two terms are combined as independent. They are not strictly
-     * independent — a fitted σ_H is conditional on the fitted state,
-     * because the photometric fit holds the geometry (r, Δ, α) exact —
+     * independent: a fitted σ_H is conditional on the fitted state,
+     * because the photometric fit holds the geometry (r, Δ, α) exact,
      * and no joint state↔photometry covariance is computed anywhere in
      * the stack, so there is no cross term to add. The resulting σ_V is
      * therefore mildly conservative, which is the safe direction.
@@ -4105,18 +8023,18 @@ struct EmpyreanEphemerisEntry {
     uint8_t obs_code[4];
     /**
      * 1 when `covariance` / `aberrated_state` / `aberrated_covariance`
-     * below are populated — i.e. the input orbit carried a state
+     * below are populated, i.e. the input orbit carried a state
      * covariance and the STM/uncertainty path ran; 0 otherwise.
      */
     uint8_t has_covariance;
     /**
      * 6×6 sky-plane covariance over (rho, RA, Dec, vrho, vRA, vDec) in
-     * (AU, deg) units, row-major. All-NaN when `has_covariance == 0`.
+     * (au, deg) units, row-major. All-NaN when `has_covariance == 0`.
      */
     double covariance[6][6];
     /**
      * Aberrated (light-time corrected) barycentric ICRF Cartesian state
-     * `[x, y, z, vx, vy, vz]` (AU, AU/day) at the photon-emission epoch
+     * `[x, y, z, vx, vy, vz]` (au, au/day) at the photon-emission epoch
      * (`epoch_mjd_tdb - light_time_days`). Populated independently of
      * covariance; NaN-filled in the (never-observed-today) case where
      * the engine produced no aberrated state for the row.
@@ -4132,20 +8050,20 @@ struct EmpyreanEphemerisEntry {
      */
     double aberrated_covariance[6][6];
     /**
-     * Derivation tag of the row's sky covariance — an
+     * Derivation tag of the row's sky covariance, an
      * `EMPYREAN_COVARIANCE_KIND_*` value. The bare `covariance` 6×6 above is
      * the moment this kind names: `EMPYREAN_COVARIANCE_KIND_LINEAR` (0) under
      * a first-order method, `EMPYREAN_COVARIANCE_KIND_SECOND_ORDER` (1) under
      * a second-order one, and so on. `EMPYREAN_COVARIANCE_KIND_LINEAR` (0)
-     * when `has_covariance == 0` (no uncertainty path ran) — read delivery
+     * when `has_covariance == 0` (no uncertainty path ran), read delivery
      * from `has_covariance`, not from this tag.
      */
     uint8_t cov_kind;
     /**
-     * The row's sky covariance as ONE self-describing packed joint — the same
+     * The row's sky covariance as ONE self-describing packed joint, the same
      * `EmpyreanPackedJoint` struct and tri packing the propagation rows carry,
      * with `functional == EMPYREAN_JOINT_FUNCTIONAL_SKY`. Its leading 6×6
-     * state block is the bare `covariance` field above (same (AU, deg) units,
+     * state block is the bare `covariance` field above (same (au, deg) units,
      * over (rho, RA, Dec, vrho, vRA, vDec)), and `kind` matches `cov_kind`.
      * The absent joint (`width == 0`, null `tri`) when `has_covariance == 0`.
      * Library-owned; freed by `empyrean_ephemeris_result_free`.
@@ -4165,10 +8083,19 @@ struct EmpyreanEphemerisEntry {
      * [`EmpyreanMixtureTally`](crate::joint::EmpyreanMixtureTally).
      */
     struct EmpyreanMixtureTally mixture_tally;
+    /**
+     * The input orbit's object identifier, or null when it carried none
+     * (heap-allocated, freed by `empyrean_ephemeris_result_free`). On a row
+     * the library delivers it is the object id of the orbit the row belongs
+     * to, so the rows of a batch stay attributable to their objects. Appended
+     * last, so a program that fills the struct field by field keeps working
+     * with it null.
+     */
+    char *object_id;
 };
 
 /**
- * One observation-sensitivity row — the partial derivatives of the
+ * One observation-sensitivity row, the partial derivatives of the
  * sky-plane observable w.r.t. the input state, for a single
  * `(orbit, observer, epoch)`. One row per observation epoch within each
  * `(orbit_id, obs_code)` chain; the array of these rows is delivered in
@@ -4180,12 +8107,12 @@ struct EmpyreanEphemerisEntry {
  * omits the light-time terms (the -v * dtau/dx partial; the STM is
  * sampled at t_obs rather than emission t_obs - tau): both are O(tau),
  * landing in the velocity columns of the angle rows with fractional
- * error ~ tau/dt (tau ~ 0.006-0.017 d) — negligible for multi-night
+ * error ~ tau/dt (tau ~ 0.006-0.017 d), negligible for multi-night
  * arcs, growing as the arc shrinks toward intra-night.
  *
  * The six output rows are the topocentric spherical observable, in the
  * order given by the `EMPYREAN_SENSITIVITY_ROW_*` constants. Index with
- * those rather than by hand — the row order is part of this ABI and the
+ * those rather than by hand; the row order is part of this ABI and the
  * range row sits ahead of the angles, so a hand-written `0` reads range
  * where RA was meant.
  */
@@ -4221,12 +8148,12 @@ struct EmpyreanObservationSensitivity {
      * `frame` / `origin` fields tag; any further columns are the extra
      * solved-for parameters `n_params` counts.
      *
-     * The six rows, in order — see `EMPYREAN_SENSITIVITY_ROW_*`:
+     * The six rows, in order; see `EMPYREAN_SENSITIVITY_ROW_*`:
      *
-     * - `0` range, AU per input unit
+     * - `0` range, au per input unit
      * - `1` RA, deg per input unit
      * - `2` Dec, deg per input unit
-     * - `3` range rate, AU/day per input unit
+     * - `3` range rate, au/day per input unit
      * - `4` RA rate, deg/day per input unit (dRA/dt, NOT scaled by cos Dec)
      * - `5` Dec rate, deg/day per input unit
      */
@@ -4240,8 +8167,8 @@ struct EmpyreanObservationSensitivity {
      * flattened (length `6 * n_params * n_params`). Null unless a
      * second-order method (Jet2) ran.
      *
-     * The tensor is COMPOSED to the same input axis as `jacobian` — the
-     * orbit-epoch state in `frame`/`origin` — so the pair is one
+     * The tensor is COMPOSED to the same input axis as `jacobian`, the
+     * orbit-epoch state in `frame`/`origin`, so the pair is one
      * second-order expansion (villeneuve 1.25.0; earlier engines
      * published the LOCAL topocentric second derivative here, a
      * different input domain from the Jacobian beside it, and any
@@ -4251,7 +8178,7 @@ struct EmpyreanObservationSensitivity {
      * `n_params == 6`; null on every other row.
      *
      * Leading index is the observable, in the same order and the same
-     * units-per-input-unit as `jacobian` — index it with the same
+     * units-per-input-unit as `jacobian`; index it with the same
      * `EMPYREAN_SENSITIVITY_ROW_*` constants. Element `(row, i, j)` is
      * `hessian[(row * n_params + i) * n_params + j]`.
      *
@@ -4263,7 +8190,7 @@ struct EmpyreanObservationSensitivity {
      * `δμ_a · δμ_b`, with `δμ_a = ½ tr(H_a Σ)` built from THIS tensor.
      * A consumer building its own bias-corrected update must not ALSO
      * subtract that shift from the innovation while using the delivered
-     * matrix as its noise term — that double-counts the correction.
+     * matrix as its noise term; that double-counts the correction.
      * Either subtract the shift and build your own noise term from this
      * tensor, or take the delivered matrix as-is and leave the
      * innovation alone.
@@ -4310,25 +8237,26 @@ struct EmpyreanEphemerisResult {
     struct EmpyreanObservationSensitivity *sensitivity;
     uintptr_t num_sensitivity;
     /**
-     * Non-fatal generation warnings: conditions the generator handled
-     * but the caller should be aware of — e.g. Earth-orientation kernel
+     * Non-fatal generation warnings, typed: conditions the generator handled
+     * but the caller should be aware of, e.g. Earth-orientation kernel
      * coverage gaps at one or more requested epochs (the analytic
-     * IAU 2006 fallback was used), or ephemeris rows whose
-     * observation-sensitivity chain could not be built (the row's
-     * astrometry is still present; only its partials are missing).
-     * Heap array of `num_warnings` NUL-terminated UTF-8 strings; null
-     * when `num_warnings == 0` (a clean run). One list per call, not
-     * per row; each message names the affected orbit id, observatory
-     * code, and epoch (MJD TDB) where applicable. Freed by
+     * IAU 2006 fallback was used), a covariance withheld from a row, or
+     * ephemeris rows whose observation-sensitivity chain could not be built
+     * (the row's astrometry is still present; only its partials are
+     * missing). One
+     * [`EmpyreanPropagationWarning`](crate::warnings::EmpyreanPropagationWarning)
+     * per warning, in the engine's order: its kind, the orbit it names, its
+     * typed fields and the engine's own message. One list per call, not per
+     * row. Null when `num_warnings == 0` (a clean run). Freed by
      * `empyrean_ephemeris_result_free`.
      */
-    char **warnings;
+    struct EmpyreanPropagationWarning *warnings;
     /**
-     * Number of warning strings. 0 when the run had nothing to report.
+     * Number of warning records. 0 when the run had nothing to report.
      */
     uintptr_t num_warnings;
     /**
-     * The INPUT orbit count — the length of `outcomes`.
+     * The INPUT orbit count, the length of `outcomes`.
      */
     uintptr_t num_orbits;
     /**
@@ -4343,7 +8271,7 @@ struct EmpyreanEphemerisResult {
 };
 
 /**
- * A single optical observation for orbit determination — full ADES schema.
+ * A single optical observation for orbit determination: full ADES schema.
  *
  * String fields are nullable (`null` pointer = absent). Float fields
  * use NaN as the absent sentinel. The `n_stars` integer uses `-1` as
@@ -4353,7 +8281,7 @@ struct EmpyreanEphemerisResult {
  * four bytes; a code longer than four bytes is refused by name at the
  * FFI boundary, never truncated.
  *
- * Mirrors scott's `OpticalObservation` field-for-field — every named
+ * Mirrors scott's `OpticalObservation` field-for-field; every named
  * PSV column round-trips losslessly except for ADES extension fields
  * not yet in the upstream schema.
  */
@@ -4492,20 +8420,77 @@ struct EmpyreanObservation {
      * Free-text observer remarks (nullable).
      */
     char *remarks;
+    /**
+     * The MPC's tracklet grouping (ADES `trkMPC`; nullable).
+     */
+    char *trk_mpc;
+    /**
+     * Precision of the stated RA, seconds of time (ADES `precRA`). NaN if
+     * unavailable.
+     */
+    double prec_ra;
+    /**
+     * Precision of the stated Dec, arcseconds (ADES `precDec`). NaN if
+     * unavailable.
+     */
+    double prec_dec;
+    /**
+     * The observer's estimate of a systematic clock error, seconds (ADES
+     * `uncTime`). NaN if unavailable.
+     */
+    double unc_time;
+    /**
+     * The publication that carries the observation (ADES `ref`; nullable).
+     */
+    char *reference;
+    /**
+     * Discovery flag (ADES `disc`, `*` or `+`; nullable).
+     */
+    char *disc;
+    /**
+     * The frame the angles were first submitted in (ADES `subFrm`;
+     * nullable).
+     */
+    char *sub_frm;
+    /**
+     * The format the observation was first submitted in (ADES `subFmt`;
+     * nullable).
+     */
+    char *sub_fmt;
+    /**
+     * The MPC's deprecation mark (ADES `deprecated`, `X`; nullable). A row
+     * that states one is never fitted: it comes back as a named, unselected
+     * row (rejection reason `EMPYREAN_REJECTION_DEPRECATED_OBSERVATION`).
+     */
+    char *deprecated;
+    /**
+     * The random error of the observation time, seconds (ADES `rmsTime`).
+     * NaN if unavailable. The fit carries it into the row's weight through
+     * the object's sky rate; a stated value must be finite and positive.
+     */
+    double rms_time_s;
+    /**
+     * The precision of the stated observation time, millionths of a day
+     * (ADES `precTime`; 10 for a stamp to 1e-5 day). NaN if unavailable.
+     * The fit carries the stamp's rounding, \\(\Delta^2/12\\), into the
+     * row's weight beside `rms_time_s`; a stated value must be finite and
+     * positive.
+     */
+    double prec_time_microday;
 };
 
 /**
- * A single radar (delay or Doppler) observation for orbit determination —
+ * A single radar (delay or Doppler) observation for orbit determination:
  * the ADES `<radar>` schema.
  *
  * ADES models radar astrometry as its own top-level table, parallel to
  * `<optical>` (not as an optical `mode`). A record carries a round-trip
  * time **delay** *or* a **Doppler** shift (the ADES `RadarValue` is an
  * XSD `<choice>`), referred to a transmitting (`trx`) and receiving
- * (`rcv`) station — equal for a monostatic observation, distinct for a
+ * (`rcv`) station, equal for a monostatic observation, distinct for a
  * bistatic one.
  *
- * **Units are ADES-native through this FFI — the C ABI performs ZERO unit
+ * **Units are ADES-native through this FFI: the C ABI performs ZERO unit
  * conversion.** The delay *value* is in **seconds** while its uncertainty
  * `rms_delay_microseconds` is in **microseconds** (this asymmetry is
  * intentional in the ADES schema, verified against the IAU-ADES
@@ -4589,7 +8574,7 @@ struct EmpyreanRadarObservation {
      * Center-of-mass flag (ADES `com`), tri-state: `-1` = absent,
      * `0` = false (peak-power / leading-edge reduction), `1` = true
      * (reduced to target center of mass). Mirrors `Option<bool>`; a
-     * missing flag MUST map to `-1` (never `0`) — the ADES center-of-mass
+     * missing flag MUST map to `-1` (never `0`); the ADES center-of-mass
      * default is applied explicitly downstream, not silently here.
      */
     int8_t com;
@@ -4604,7 +8589,7 @@ struct EmpyreanRadarObservation {
 };
 
 /**
- * An observation-error **law** — the shape axis of the error model.
+ * An observation-error **law**: the shape axis of the error model.
  *
  * A tagged value: [`tag`](Self::tag) selects the law and [`nu`](Self::nu)
  * carries its degrees of freedom. A zero-initialized struct is
@@ -4614,10 +8599,10 @@ struct EmpyreanRadarObservation {
  * # Loud refusals (no silent fallback)
  *
  * - a finite `nu` paired with [`EMPYREAN_NOISE_MODEL_GAUSSIAN`] is an
- *   error — the Gaussian law has no degrees-of-freedom parameter, and a
+ *   error; the Gaussian law has no degrees-of-freedom parameter, and a
  *   stray `nu` signals a caller mistake rather than a Gaussian request;
  * - `nu ≤ 2` (or non-finite) on [`EMPYREAN_NOISE_MODEL_STUDENT_T`] /
- *   [`EMPYREAN_NOISE_MODEL_NIGHT_SCALE`] is an error — such a law has no
+ *   [`EMPYREAN_NOISE_MODEL_NIGHT_SCALE`] is an error; such a law has no
  *   finite variance, so there is no Gaussian-equivalent σ to reinterpret;
  * - an unknown `tag` is an error.
  *
@@ -4625,7 +8610,7 @@ struct EmpyreanRadarObservation {
  */
 struct EmpyreanNoiseModel {
     /**
-     * The law — one of the `EMPYREAN_NOISE_MODEL_*` constants. Zero-init =
+     * The law: one of the `EMPYREAN_NOISE_MODEL_*` constants. Zero-init =
      * [`EMPYREAN_NOISE_MODEL_GAUSSIAN`].
      */
     uint8_t tag;
@@ -4642,15 +8627,15 @@ struct EmpyreanNoiseModel {
  * One element of [`EmpyreanWeightingConfig::additional_layers`].
  * Tagged-union shape: the active fields depend on `kind`, and the
  * inactive fields MUST be left at their unset values (zeroed bytes /
- * 0.0 / NaN epochs) — a layer carrying fields its kind does not read
+ * 0.0 / NaN epochs); a layer carrying fields its kind does not read
  * is rejected with an error rather than silently ignored. In
- * particular a `NIGHTLY_DEWEIGHTING` layer reads only
- * `max_gap_days`: nightly de-weighting cannot be scoped by station
- * or time range.
+ * particular a `NIGHTLY_DEWEIGHTING` layer reads only `max_gap_days` and
+ * `nightly_scope`: nightly de-weighting cannot be scoped by station or time
+ * range.
  */
 struct EmpyreanWeightingLayer {
     /**
-     * Layer kind discriminator — one of
+     * Layer kind discriminator: one of
      * `EMPYREAN_WEIGHTING_LAYER_*`.
      */
     int32_t kind;
@@ -4672,7 +8657,7 @@ struct EmpyreanWeightingLayer {
      */
     double sigma_ra_arcsec;
     /**
-     * 1σ Dec in arcsec, or NaN — see [`sigma_ra_arcsec`](Self::sigma_ra_arcsec).
+     * 1σ Dec in arcsec, or NaN; see [`sigma_ra_arcsec`](Self::sigma_ra_arcsec).
      */
     double sigma_dec_arcsec;
     /**
@@ -4684,24 +8669,26 @@ struct EmpyreanWeightingLayer {
      */
     double end_epoch_mjd_tdb;
     /**
-     * Scale factor on the resulting weight. Must be finite and > 0
-     * — use 1.0 for no scaling. Non-positive or non-finite values
+     * Scale factor on the resulting weight. Must be finite and > 0;
+     * use 1.0 for no scaling. Non-positive or non-finite values
      * are rejected with an error (0.0 no longer silently maps to
      * 1.0).
      */
     double scale;
     /**
      * Maximum gap between observations to count as the same night
-     * (days). Must be finite and > 0 — the production value is 0.5.
+     * (days). Must be finite and > 0; the production value is 0.5.
      * Non-positive or non-finite values are rejected with an error
      * (0.0 no longer silently maps to 0.5).
      *
-     * The de-weighting **law** is not selectable at this ABI: a
-     * `NIGHTLY_DEWEIGHTING` layer always applies Vereš, Farnocchia,
-     * Chesley & Chamberlin (2017) §3 — σ unchanged for a batch of
-     * N ≤ 4, then σ_eff = σ√(N/4). The pre-2017 σ_eff = σ√N law the
-     * engine still carries as a historical baseline is deliberately
-     * not exposed here.
+     * The de-weighting **law** is [`nightly_scheme`](Self::nightly_scheme):
+     * the paper's (Vereš, Farnocchia, Chesley & Chamberlin 2017 §3: σ
+     * unchanged for a batch of N ≤ 4, then σ_eff = σ√(N/4)), the default,
+     * or the older σ_eff = σ√N.
+     *
+     * The layer **takes the place of** the VFCC2017 preset's own nightly
+     * layer, in gap and in [`nightly_scope`](Self::nightly_scope); the two
+     * never both apply.
      */
     double max_gap_days;
     /**
@@ -4720,6 +8707,34 @@ struct EmpyreanWeightingLayer {
      * rule may set the law while leaving `sigma` NaN to keep the preset σ.
      */
     struct EmpyreanNoiseModel noise_model;
+    /**
+     * Which rows a `NIGHTLY_DEWEIGHTING` layer batches and deweights: one of
+     * `EMPYREAN_NIGHTLY_SCOPE_*`. Zero (zero-init) is
+     * [`EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW`], the engine's default; the
+     * VFCC2017 preset's own nightly layer is
+     * [`EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS`]. An unknown value is refused by
+     * name; a non-zero value on an `OBSERVATORY_RULE` layer is refused (the
+     * layer does not read it).
+     */
+    uint8_t nightly_scope;
+    /**
+     * Which matched rows an `OBSERVATORY_RULE` layer's sigma applies to: one
+     * of `EMPYREAN_SIGMA_SCOPE_*`. Zero (zero-init) is
+     * [`EMPYREAN_SIGMA_SCOPE_EVERY_ROW`]. Read only for an
+     * `OBSERVATORY_RULE` layer: a non-zero value on a `NIGHTLY_DEWEIGHTING`
+     * layer is refused, and so is `STATED_ONLY` on a rule that carries no
+     * sigma (a NaN pair), which has no sigma to scope. An unknown value is
+     * refused by name.
+     */
+    uint8_t sigma_scope;
+    /**
+     * The law of a `NIGHTLY_DEWEIGHTING` layer: one of
+     * `EMPYREAN_NIGHTLY_SCHEME_*`. Zero (zero-init) is the paper's
+     * [`EMPYREAN_NIGHTLY_SCHEME_PAPER`]. A non-zero value on an
+     * `OBSERVATORY_RULE` layer is refused; an unknown value is refused by
+     * name.
+     */
+    uint8_t nightly_scheme;
 };
 
 /**
@@ -4737,16 +8752,20 @@ struct EmpyreanWeightingLayer {
  * station and the preset serves as the fallback (allows e.g. VFCC2017
  * + per-survey override).
  *
- * A **zero-initialized struct is NOT the production default** — it
+ * A **zero-initialized struct is NOT the production default**: it
  * has `enabled = 0`, i.e. weighting disabled (uniform 1″). The
- * production combination (VFCC2017 station floors + nightly
- * de-weighting + Floor policy) must be requested explicitly:
- * `enabled = 1`, `preset = VFCC2017`, `sigma_policy = -1`, plus one
- * `NIGHTLY_DEWEIGHTING` additional layer.
+ * production default (the empyrean weighting: the VFCC2017 scheme, nightly
+ * law included, with empyrean's stated-sigma rule for station 274) must be
+ * requested explicitly: `enabled = 1`, `preset = EMPYREAN`,
+ * `sigma_policy = -1`, and no additional layer. The preset ends with the
+ * paper's nightly law for CCD-class rows, so a caller adds no layer to
+ * get it.
  */
 struct EmpyreanWeightingConfig {
     /**
-     * 1 = run the weighting pipeline, 0 = uniform 1″ weighting.
+     * 1 = run the weighting pipeline, 0 = one sigma
+     * ([`default_sigma_arcsec`](Self::default_sigma_arcsec), 1″ unset) on
+     * every row, a stated sigma replaced.
      * Zero-init leaves weighting disabled.
      */
     uint8_t enabled;
@@ -4754,7 +8773,7 @@ struct EmpyreanWeightingConfig {
      * Preset selector. One of `EMPYREAN_WEIGHTING_PRESET_*`.
      * `0` (NONE) means no preset rules: `default_sigma_arcsec`
      * applies uniformly and only `additional_layers` contribute
-     * rules. NONE is honored literally — there is no silent
+     * rules. NONE is honored literally; there is no silent
      * substitution of the production preset.
      */
     uint8_t preset;
@@ -4767,8 +8786,8 @@ struct EmpyreanWeightingConfig {
     double default_sigma_arcsec;
     /**
      * Sigma combination policy. -1 = use the preset's policy
-     * (VFCC2017 / NEODYS presets use Floor); otherwise one of
-     * `EMPYREAN_SIGMA_POLICY_*`. Note `0` is DEFAULT_ONLY — an
+     * (the VFCC2017 preset uses Floor); otherwise one of
+     * `EMPYREAN_SIGMA_POLICY_*`. Note `0` is DEFAULT_ONLY, an
      * **active override**, not "unset": a zero-initialized field
      * replaces a preset's Floor policy with DefaultOnly. Callers
      * who want the preset's own policy must set -1.
@@ -4778,19 +8797,20 @@ struct EmpyreanWeightingConfig {
      * Pointer to additional layers inserted AHEAD of the preset's
      * chain (first-match-wins: they override preset rules for their
      * stations; relative order within the array is preserved).
-     * Presets contribute station-sigma rules only — the production
-     * default chain includes exactly one `NIGHTLY_DEWEIGHTING`
-     * layer, so callers composing this array must include it
-     * explicitly or nightly de-weighting is off. At most one
-     * `NIGHTLY_DEWEIGHTING` layer is accepted per chain (duplicates
-     * compound the 1/√N de-weighting and are rejected).
-     * Non-owning — caller keeps the array alive for the OD call.
+     * The VFCC2017 preset ends with the paper's nightly law, so the
+     * production default needs no layer here. A `NIGHTLY_DEWEIGHTING`
+     * layer in this array **takes the place of** the preset's nightly layer,
+     * in gap and in scope; the two never both apply. A station rule alone
+     * leaves the preset's nightly law. At most one `NIGHTLY_DEWEIGHTING`
+     * layer is accepted per call (two would compound the de-weighting and
+     * are refused). Non-owning: caller keeps the array alive for the OD
+     * call.
      */
     const struct EmpyreanWeightingLayer *additional_layers;
     uintptr_t num_additional_layers;
     /**
-     * The global observation-error **law** — the shape axis of the error
-     * model — for every row a per-station rule does not override.
+     * The global observation-error **law** (the shape axis of the error
+     * model) for every row a per-station rule does not override.
      * Zero-init = [`EMPYREAN_NOISE_MODEL_GAUSSIAN`], the default under
      * which the fit is bit-identical to the pre-noise-model engine. A
      * per-station override rides an
@@ -4799,13 +8819,22 @@ struct EmpyreanWeightingConfig {
     struct EmpyreanNoiseModel noise_model;
     /**
      * Which information matrix the fit inverts for the posterior
-     * covariance under a non-Gaussian [`noise_model`](Self::noise_model) —
+     * covariance under a non-Gaussian [`noise_model`](Self::noise_model),
      * one of `EMPYREAN_COVARIANCE_INFORMATION_*`. Zero-init =
      * [`EMPYREAN_COVARIANCE_INFORMATION_OBSERVED`]. Irrelevant under the
-     * Gaussian law, where both choices reduce to the Gauss–Newton normal
+     * Gaussian law, where both choices reduce to the Gauss-Newton normal
      * matrix.
      */
     uint8_t covariance_information;
+    /**
+     * `1` removes the preset's own nightly layer, so no night is
+     * deweighted unless `additional_layers` carries a nightly layer of its
+     * own (which `1` refuses: the two contradict). Zero (zero-init) keeps
+     * the preset's nightly law, the default of every channel. Refused with
+     * `preset = NONE` (that preset has no nightly layer to remove) and for
+     * any value above `1`.
+     */
+    uint8_t preset_nightly_off;
 };
 
 /**
@@ -4828,7 +8857,7 @@ struct EmpyreanDebiasingConfig {
      */
     int32_t table_id;
     /**
-     * `EMPYREAN_DEBIASING_RESOLUTION_*` — Standard (~35 MB) or Hires (~567 MB).
+     * `EMPYREAN_DEBIASING_RESOLUTION_*`: Standard (~35 MB) or Hires (~567 MB).
      */
     int32_t resolution;
     /**
@@ -4914,7 +8943,7 @@ struct EmpyreanAcceptabilityThresholds {
  *
  * Activated by [`EmpyreanODConfig::fit_station_biases`]. Per-station
  * sigma overrides and `BiasScope` filtering aren't carried across the
- * C ABI yet — every active station uses `sigma_prior_arcsec` and the
+ * C ABI yet: every active station uses `sigma_prior_arcsec` and the
  * scope is always [`BiasScope::AllStations`]. Reach for the
  * empyrean-core Rust API when you need finer control.
  */
@@ -4938,14 +8967,16 @@ struct EmpyreanStationRADecConfig {
  * - `kind = EMPYREAN_REJECTION_KIND_ADAPTIVE` (default): mirrors
  *   [`scott::rejection::AdaptiveRejectionConfig`]. Reads
  *   `chi2_base` / `lambda` / `max_threshold`. Sentinels:
- *   `chi2_base = 0.0` → 9.21, `lambda < 0` → 1.0,
- *   `max_threshold = 0.0` → 100.0.
+ *   `chi2_base = 0.0` → 9.21, `lambda = -1.0` → 1.0,
+ *   `max_threshold = 0.0` → 100.0. A NaN or negative threshold, and a
+ *   `lambda` that is NaN or negative other than exactly `-1.0`, is
+ *   refused by name.
  * - `kind = EMPYREAN_REJECTION_KIND_CMC2003`: mirrors
  *   [`scott::rejection::CMC2003Config`]. Reads `chi2_rej` / `chi2_rec`
  *   (the upper / lower hysteresis thresholds). Sentinels:
  *   `chi2_rej = 0.0` → 8.0, `chi2_rec = 0.0` → 7.0.
  * - `kind = EMPYREAN_REJECTION_KIND_BLUNDER`: the CMC2003 mechanics at
- *   blunder scale, carrying no thresholds — the `chi2_*` fields are
+ *   blunder scale, carrying no thresholds; the `chi2_*` fields are
  *   ignored. The recommended pairing for a heavy-tailed
  *   [`EmpyreanNoiseModel`].
  *
@@ -4953,19 +8984,19 @@ struct EmpyreanStationRADecConfig {
  *
  * [`enabled`](Self::enabled) has three states, and the third is not a
  * spelling of either boolean: [`EMPYREAN_REJECTION_ENABLED_DEFAULT`] (0,
- * the zero-initialized value) = **engine default** (no opinion — the
+ * the zero-initialized value) = **engine default** (no opinion, the
  * engine decides, today running [`kind`](Self::kind));
  * [`EMPYREAN_REJECTION_ENABLED_ON`] (1) = rejection **on**, declared;
  * [`EMPYREAN_REJECTION_ENABLED_OFF`] (2) = rejection **off** (a single
  * fit, no outlier removal). The distinction bites for a non-Gaussian
  * [`EmpyreanNoiseModel`]: such a law with `enabled` left at the engine
- * default is refused — the engine will not silently choose whether to
+ * default is refused; the engine will not silently choose whether to
  * reject for a law whose covariance and calibration reference are derived
  * assuming one answer.
  */
 struct EmpyreanRejectionConfig {
     /**
-     * Tri-state — one of the `EMPYREAN_REJECTION_ENABLED_*` constants.
+     * Tri-state: one of the `EMPYREAN_REJECTION_ENABLED_*` constants.
      * Zero-init = [`EMPYREAN_REJECTION_ENABLED_DEFAULT`] (engine default).
      * See the type-level note. A non-Gaussian noise model with this left
      * at the engine default is refused rather than silently chosen for.
@@ -4973,15 +9004,15 @@ struct EmpyreanRejectionConfig {
      */
     uint8_t enabled;
     /**
-     * Gate selector — one of the `EMPYREAN_REJECTION_KIND_*`
+     * Gate selector: one of the `EMPYREAN_REJECTION_KIND_*`
      * constants. Default `0` (Adaptive) keeps existing C callers
      * working without code changes.
      */
     uint8_t kind;
     double chi2_base;
     /**
-     * `-1.0` selects the upstream default (1.0); negative values are
-     * otherwise valid and disable adaptation when 0.0.
+     * `-1.0` selects the upstream default (1.0); `0.0` disables
+     * adaptation; any other negative value, and NaN, is refused by name.
      */
     double lambda;
     double max_threshold;
@@ -4999,9 +9030,27 @@ struct EmpyreanRejectionConfig {
      */
     double chi2_rec;
     /**
-     * Maximum rejection-refit passes. 0 → upstream default (3).
+     * The removal schedule: one of `EMPYREAN_REJECTION_REQUEST_SCHEDULE_*`.
+     * Zero (zero-init) is the engine's own choice. A schedule other than the
+     * engine's with `enabled = EMPYREAN_REJECTION_ENABLED_OFF` is refused
+     * by name (no rejection runs, so no schedule applies); an unknown value
+     * is refused by name.
      */
-    uint32_t max_passes;
+    uint8_t schedule;
+    /**
+     * `1` to read [`max_rejected_rows`](Self::max_rejected_rows) as the cap
+     * on the rows one rejection run may remove; `0` (zero-init) for no cap.
+     * A presence flag, because a cap of zero rows is a value. A cap with
+     * rejection off is refused by name.
+     */
+    uint8_t has_max_rejected_rows;
+    /**
+     * The most rows one rejection run may remove, counted row by row. A cap
+     * that stops removal while rows are still over their gate delivers the
+     * fit with the `RejectionCapReached` warning. Read only when
+     * [`has_max_rejected_rows`](Self::has_max_rejected_rows) is `1`.
+     */
+    uint64_t max_rejected_rows;
 };
 
 /**
@@ -5017,13 +9066,13 @@ struct EmpyreanRejectionConfig {
  * Each axis says what the fit **does** with that parameter, and the
  * three answers are different operations with different mathematics:
  *
- * - [`EMPYREAN_PARAM_FIXED`] — marginalized out of the prior in
+ * - [`EMPYREAN_PARAM_FIXED`]: marginalized out of the prior in
  *   covariance space. Contributes nothing; changes no number.
- * - [`EMPYREAN_PARAM_SOLVED`] — estimated from the data. Occupies a
+ * - [`EMPYREAN_PARAM_SOLVED`]: estimated from the data. Occupies a
  *   solved slot and comes back with a posterior variance.
- * - [`EMPYREAN_PARAM_CONSIDERED`] — not estimated, but its prior
+ * - [`EMPYREAN_PARAM_CONSIDERED`]: not estimated, but its prior
  *   uncertainty reaches the posterior through its measurement partials
- *   (Schmidt–Kalman consider analysis), so the reported σ accounts for
+ *   (Schmidt-Kalman consider analysis), so the reported σ accounts for
  *   an error source the fit did not absorb.
  *
  * A considered axis is **not** a safety margin. Under an uncorrelated
@@ -5032,8 +9081,8 @@ struct EmpyreanRejectionConfig {
  * ones the cross-dependent terms are sign-indefinite and the posterior
  * can come back **tighter**.
  *
- * Solving or considering an axis still requires its own precondition —
- * a declared prior on the orbit — enforced by scott.
+ * Solving or considering an axis still requires its own precondition,
+ * a declared prior on the orbit, enforced by scott.
  *
  * # Zero-init and the version handshake
  *
@@ -5043,7 +9092,7 @@ struct EmpyreanRejectionConfig {
  *
  * The widening is only safe in that direction. A caller writing `2`
  * for CONSIDERED against a pre-0.10.0 library would hit a bare
- * non-zero test and get the axis **silently solved** — a wider solved
+ * non-zero test and get the axis **silently solved**: a wider solved
  * set, a different fitted answer, and no error anywhere. Two things
  * prevent it: this boundary refuses any value outside `0 | 1 | 2` by
  * name and value, so a future fourth value fails loudly here rather
@@ -5055,11 +9104,13 @@ struct EmpyreanRejectionConfig {
  */
 struct EmpyreanSolveFor {
     /**
-     * Disposition of the Marsden A1/A2/A3 block (3 columns when
-     * solved). Solving or considering it requires the orbit to carry a
-     * non-grav covariance.
+     * Disposition of each Marsden coefficient, in the order A1, A2, A3
+     * (one column each when solved). The engine dispositions the three
+     * coefficients independently, so a fit can solve A1 and A2 and hold
+     * A3 fixed. Solving or considering one requires the orbit to carry
+     * a non-grav covariance with a prior for it.
      */
-    uint8_t marsden;
+    uint8_t marsden[3];
     /**
      * Disposition of the non-grav time delay DT (1 column when solved).
      * Solving it requires `marsden` solved plus a DT value and prior
@@ -5073,7 +9124,7 @@ struct EmpyreanSolveFor {
     uint8_t amrat;
     /**
      * Disposition of each declared thrust Δv segment, **positional with
-     * the orbit's declared segments (the joint's thrust axes)** — entry
+     * the orbit's declared segments (the joint's thrust axes)**: entry
      * `i` governs declared segment `i`.
      *
      * Positional rather than a count, because a considered or fixed
@@ -5084,7 +9135,7 @@ struct EmpyreanSolveFor {
      *
      * The solved count is derivable from this array, which is why the
      * former `thrust_segments` count is gone rather than kept beside
-     * it — two spellings of one fact are two facts that can disagree.
+     * it: two spellings of one fact are two facts that can disagree.
      */
     uint8_t thrust_dispositions[EMPYREAN_MAX_THRUST_SEGMENTS];
 };
@@ -5100,7 +9151,7 @@ struct EmpyreanSolveFor {
  * for a code the built-in MPC Magnitude Bands table does not carry
  * (the LSST `Lu Lg Lr Li Lz Ly`, Gaia `Gb`/`Gr`, the wide `VR`, …). The
  * comet magnitude flags `T`/`N` are refused by name regardless of any
- * supplied row — they are not bands. `code` is a borrowed NUL-terminated
+ * supplied row; they are not bands. `code` is a borrowed NUL-terminated
  * string the caller must keep alive for the duration of the OD call.
  */
 struct EmpyreanBandConversion {
@@ -5128,7 +9179,7 @@ struct EmpyreanBandConversion {
 struct EmpyreanPhotometryConfig {
     /**
      * Model to fit (`EMPYREAN_PHOTOMETRY_MODEL_*`). Default = Auto (0).
-     * In Auto the fit climbs a ladder — H-only → HG12 → HG1G2 —
+     * In Auto the fit climbs a ladder, H-only → HG12 → HG1G2,
      * admitting the richest model the arc's phase-angle coverage and
      * magnitude count support, and reports the one it fit via
      * `model_used` (never Auto). An explicit code pins a model. HG12 /
@@ -5170,10 +9221,34 @@ struct EmpyreanPhotometryConfig {
 };
 
 /**
+ * The acceptability gates on how much of the arc a fit kept. Each field is
+ * read only when positive; `0.0` keeps the engine's value (a gate cannot be
+ * set to exactly zero, which is a gate that never fires).
+ */
+struct EmpyreanSelectionGates {
+    /**
+     * The smallest fraction of the observations a fit may keep and still
+     * be acceptable. The engine's value is 0.5.
+     */
+    double min_selected_fraction;
+    /**
+     * The smallest fraction of the arc's span the kept observations must
+     * cover. The engine's value is 0.8.
+     */
+    double min_selected_arc_fraction;
+    /**
+     * The longest stretch (days) between the last kept observation and the
+     * end of the arc that an acceptable fit may leave. The engine's value
+     * is 30.
+     */
+    double max_trailing_gap_days;
+};
+
+/**
  * Orbit-determination configuration.
  *
  * Drives `empyrean_determine`, `empyrean_evaluate`, and `empyrean_refine`.
- * Mirrors [`scott::od::ODConfig`](scott::od::ODConfig) **structurally** —
+ * Mirrors [`scott::od::ODConfig`](scott::od::ODConfig) **structurally**:
  * where scott has a nested config (e.g. `auto_escalation`,
  * `acceptability`), this surface keeps the same nesting via
  * [`EmpyreanAutoEscalationPolicy`], [`EmpyreanAcceptabilityThresholds`],
@@ -5184,7 +9259,7 @@ struct EmpyreanPhotometryConfig {
  * values.
  *
  * IOD strategy configs (Gauss / Herget / SystematicRanging /
- * Refinement) are not exposed here — those are tens of internal
+ * Refinement) are not exposed here; those are tens of internal
  * tuning fields that don't translate cleanly. They always run with
  * their upstream defaults; reach for the empyrean-core Rust API when
  * you need to override them.
@@ -5196,15 +9271,11 @@ struct EmpyreanODConfig {
     int32_t force_model;
     /**
      * Integrator truncation-error tolerance (interpreted by the
-     * active integrator backend — for the default GR15 this is the
-     * relative b₆ truncation tolerance). 0.0 → upstream default
-     * (1e-9).
+     * active integrator backend; for the default GR15 this is the
+     * relative b₆ truncation tolerance). 0.0 → the distribution GR15
+     * default `EMPYREAN_DEFAULT_GR15_EPSILON` (1e-7).
      */
     double epsilon;
-    /**
-     * Maximum light-time iterations. 0 → upstream default (3).
-     */
-    uintptr_t max_light_time_iterations;
     /**
      * Threads for batch operations. 0 → all available cores.
      */
@@ -5236,7 +9307,7 @@ struct EmpyreanODConfig {
     /**
      * Pointer to `num_excluded_perturbers` NAIF body IDs to exclude
      * from the perturber set (for self-determination of SB441-N16
-     * bodies). Non-owning — caller must keep the array alive for the
+     * bodies). Non-owning: caller must keep the array alive for the
      * duration of the OD call.
      */
     const int32_t *excluded_perturbers_naif;
@@ -5254,16 +9325,18 @@ struct EmpyreanODConfig {
     /**
      * DC convergence tolerance on the quadratic form Δx^T N Δx of the
      * **undamped Gauss-Newton step**, under the prior-augmented normal
-     * matrix. `0.0` → upstream default (1e-5).
+     * matrix. `0.0` → the engine's default (1e-10, the statistical 1e-5 of
+     * a fit's own σ polished to the noise floor, so that where a fit ends
+     * does not depend on where it started).
      *
      * The test is deliberately on the undamped step: a μ-shrunken step
      * says nothing about stationarity. So this bounds
-     * [`EmpyreanODResult::gn_step_qnorm`] — **not**
+     * [`EmpyreanODResult::gn_step_qnorm`], **not**
      * [`EmpyreanODResult::update_norm`], which is the damped accepted
      * step and is not comparable to this value in either direction.
      *
      * Since N = Σ⁻¹, √(Δx^T N Δx) is the remaining step measured in the
-     * fit's own formal σ; the 1e-5 default asks for 0.0032 σ.
+     * fit's own formal σ; the 1e-10 default asks for 1e-5 σ.
      */
     double convergence_tol;
     /**
@@ -5278,7 +9351,7 @@ struct EmpyreanODConfig {
      * relying on `0`: per-observation rejection is orthogonal and still
      * runs (set `rejection.enabled = 0` as well to fit the whole arc or
      * fail), and under `EMPYREAN_ORIGIN_POLICY_AUTO` the refusal is a
-     * cascade trigger rather than a final answer — pin the origin with
+     * cascade trigger rather than a final answer: pin the origin with
      * `EMPYREAN_ORIGIN_POLICY_EXPLICIT` to get a pure loud failure.
      */
     int8_t allow_arc_truncation;
@@ -5289,7 +9362,7 @@ struct EmpyreanODConfig {
      *
      * Enabling it does not route ordinary objects through the lane: it
      * still fires only when every co-orbitality gate passes. The lane's
-     * detection parameters are not exposed here — reach for the
+     * detection parameters are not exposed here; reach for the
      * empyrean-core Rust API to tune them.
      */
     int8_t coorbital_enabled;
@@ -5309,7 +9382,8 @@ struct EmpyreanODConfig {
      */
     struct EmpyreanStationRADecConfig station_radec;
     /**
-     * Use span-grouped Jacobian reuse on cache iterations. 0 = off (default).
+     * Retired: span-grouped Jacobian reuse no longer exists. Must be 0
+     * (the default); a nonzero value is refused by the fit.
      */
     uint8_t use_span_grouping;
     struct EmpyreanRejectionConfig rejection;
@@ -5346,7 +9420,7 @@ struct EmpyreanODConfig {
      */
     struct EmpyreanPhotometryConfig photometry;
     /**
-     * Uncertainty method for the fitted covariance — the same flat tag +
+     * Uncertainty method for the fitted covariance: the same flat tag +
      * per-variant parameter carrier the propagation config uses
      * ([`EmpyreanUncertaintyMethod`](crate::propagate::EmpyreanUncertaintyMethod)).
      * A zero-initialized struct selects
@@ -5361,13 +9435,41 @@ struct EmpyreanODConfig {
      * method and entry point) rather than silently downgraded.
      */
     struct EmpyreanUncertaintyMethod uncertainty_method;
+    /**
+     * The three acceptability gates on how much of the arc a fit kept
+     * (see [`EmpyreanSelectionGates`]). Appended after the other fields so
+     * no earlier offset moves; all zero reads the engine's own gates.
+     */
+    struct EmpyreanSelectionGates selection_gates;
+    /**
+     * Form the expansion index of the row a fit delivers at a date outside its
+     * data hull. 0 (the default) forms it only under `Auto`; 1 forms it
+     * whenever the fit flies that row, at the cost of one extra second-order
+     * propagation of the orbit. A date inside the hull is solved there and
+     * flies nothing, so the switch does nothing there. Off, the row reads
+     * `EMPYREAN_EXPANSION_INDEX_NO_CURVATURE_PROPAGATED`. The switch never
+     * changes a delivered value. Appended last so no earlier offset moves.
+     */
+    uint8_t assess_expansion_validity;
+    /**
+     * What the variances a seed orbit declares mean to a determination:
+     * `EMPYREAN_SEED_PRIOR_STARTING_POINT` (0, the default) reads nothing the
+     * seed declares as a prior; `EMPYREAN_SEED_PRIOR_PARAMETERS` (1) reads
+     * every variance the seed's joint declares on a solved or considered
+     * non-state axis as that axis's prior. A determination setting: with no
+     * seed, when no solved or considered axis declares a variance, and on a
+     * refine, it is refused by name (`EMPYREAN_OD_ERROR_SEED_PRIOR_*`). Any
+     * other value is refused by name. Appended last so no earlier offset
+     * moves.
+     */
+    uint8_t seed_prior;
 };
 
 /**
  * Per-observation result from orbit determination or evaluation.
  *
- * Mirrors scott's [`ObservationResult`](scott::results::ObservationResult)
- * — every field upstream produces is carried across the C ABI. NaN /
+ * Mirrors scott's [`ObservationResult`](scott::results::ObservationResult):
+ * every field upstream produces is carried across the C ABI. NaN /
  * `EMPYREAN_REJECTION_NOT_EVALUATED` mark fields that aren't populated
  * for the call type (e.g. evaluate doesn't compute rejection or
  * influence diagnostics).
@@ -5380,14 +9482,14 @@ struct EmpyreanODConfig {
  */
 struct EmpyreanObservationResult {
     /**
-     * ADES `obsID` (or scott auto-assigned). Owned by the parent array
-     * — freed by the matching `*_result_free` call.
+     * ADES `obsID` (or scott auto-assigned). Owned by the parent array,
+     * freed by the matching `*_result_free` call.
      */
     char *obs_id;
     /**
      * ADES object identifier (permID / provID / trkSub) of the object
      * this row was fitted against. Populated by
-     * [`empyrean_determine`], which groups by object — so a caller may
+     * [`empyrean_determine`], which groups by object, so a caller may
      * concatenate every object's rows into one flat table and still
      * know which fit each row belongs to.
      *
@@ -5436,12 +9538,12 @@ struct EmpyreanObservationResult {
      */
     uint8_t selected;
     /**
-     * Effective measurement covariance Σ = W⁻¹ for RA·cos(Dec) (arcsec²) — the
+     * Effective measurement covariance Σ = W⁻¹ for RA·cos(Dec) (arcsec²): the
      * Σ for which the Mahalanobis χ² = rᵀ Σ⁻¹ r is exact. NaN if absent.
      */
     double residual_cov_ra;
     /**
-     * Effective measurement covariance Σ = W⁻¹ for Dec (arcsec²) — the Σ for
+     * Effective measurement covariance Σ = W⁻¹ for Dec (arcsec²): the Σ for
      * which the Mahalanobis χ² = rᵀ Σ⁻¹ r is exact. NaN if absent.
      */
     double residual_cov_dec;
@@ -5558,7 +9660,7 @@ struct EmpyreanObservationResult {
      */
     uint8_t radar_kind;
     /**
-     * The error **law** this row was fitted under — one of the
+     * The error **law** this row was fitted under: one of the
      * `EMPYREAN_NOISE_MODEL_*` constants, the global
      * [`EmpyreanWeightingConfig::noise_model`] or the per-station override a
      * rule set for it. [`EMPYREAN_NOISE_MODEL_GAUSSIAN`] on a default fit
@@ -5572,14 +9674,14 @@ struct EmpyreanObservationResult {
     double noise_model_nu;
     /**
      * The law's per-row **robust weight** \\(w = \nu/(\nu+\delta^2) \in
-     * (0,1]\\) — the down-weighting of this row, the law's contribution
+     * (0,1]\\): the down-weighting of this row, the law's contribution
      * alone. Exactly `1.0` under the Gaussian law (every kept row fully
      * trusted). Under a heavy-tailed law a large residual carries
      * \\(w < 1\\); this is the quantity the summary `n_eff` is defined over.
      */
     double robust_weight;
     /**
-     * The RA·cosδ **1σ the fit actually weighted this row with** (arcsec) —
+     * The RA·cosδ **1σ the fit actually weighted this row with** (arcsec):
      * \\(\sqrt{\Sigma_{00}}\\) of the effective covariance, every weighting
      * layer folded in. NaN on skipped stubs and radar rows.
      */
@@ -5604,18 +9706,90 @@ struct EmpyreanObservationResult {
     double sigma_eff_dec_arcsec;
     /**
      * Which branch of the weighting pipeline supplied this row's **base**
-     * σ — one of the `EMPYREAN_SIGMA_SOURCE_*` constants. Not recoverable
+     * σ: one of the `EMPYREAN_SIGMA_SOURCE_*` constants. Not recoverable
      * from the σ above: a floor destroys the value it replaced.
      */
     uint8_t sigma_source;
     /**
-     * The single factor by which this row's base σ was inflated to reach
-     * [`sigma_ra_used_arcsec`](Self::sigma_ra_used_arcsec) — the product of
-     * the observatory-rule `scale` and the nightly-batch factor. `1.0` when
+     * The single factor by which this row's base σ was multiplied to reach
+     * [`sigma_ra_used_arcsec`](Self::sigma_ra_used_arcsec): the product of
+     * the observatory rule's factor and the nightly-batch factor. A rule's
+     * `scale` multiplies the row's weight, so its σ factor is
+     * `1 / sqrt(scale)` (a rule `scale` of 4 reads 0.5). `1.0` when
      * no layer scaled the row (including radar and skipped stubs). Excludes
      * the floor, which sets the base σ rather than scaling it.
      */
     double sigma_scale_applied;
+    /**
+     * The reading this row's observation type rests on, beside its weight:
+     * one of the `EMPYREAN_TYPE_READING_*` constants.
+     * [`EMPYREAN_TYPE_READING_NONE`] when the row stated its own type or no
+     * VFCC2017 rule weighted it. Appended last.
+     */
+    uint8_t type_reading;
+    /**
+     * A radar row's minimal detectable bias: the bias the 1% gate catches with
+     * 80% power, \\(3.42\\,\\sigma/\\sqrt{1-h}\\), in seconds for a delay and in
+     * hertz for a Doppler shift; infinite when the row is untestable (its
+     * leverage leaves no redundancy). NaN on an optical row and on a radar
+     * row the engine formed none for. Appended after `type_reading`.
+     */
+    double radar_minimal_detectable_bias;
+    /**
+     * A removed radar row's set statistic (Baarda's \\(T_S\\) of the set the row
+     * left with). NaN in the fit, for a kept row, and on an optical row.
+     */
+    double radar_set_statistic;
+    /**
+     * Why a fitted optical row was not debiased: one of the
+     * `EMPYREAN_NOT_DEBIASED_*` codes. `EMPYREAN_NOT_DEBIASED_NONE` when the row
+     * was debiased, and on a radar row or a row the fit never weighted.
+     */
+    uint8_t not_debiased;
+    /**
+     * The reported random error of the row's time (ADES `rmsTime`), seconds,
+     * as the weight read it. NaN when the row states none, and on a radar
+     * row. The time fields are appended after `not_debiased`.
+     */
+    double rms_time_s;
+    /**
+     * The resolution \\(\Delta\\) of the row's stamp, seconds: the stated
+     * ADES `precTime` (millionths of a day) in seconds, or else the stamp's
+     * own digits. The weight carries \\(\Delta^2/12\\). NaN on a radar row.
+     */
+    double stamp_resolution_s;
+    /**
+     * The RA·cosδ 1σ of the layered weight **before** the timing terms
+     * (floor, scale, nightly batch), arcseconds. Equal to
+     * [`sigma_ra_used_arcsec`](Self::sigma_ra_used_arcsec) on a row with no
+     * timing term. NaN on radar rows and skipped stubs, as the σ-used
+     * columns are.
+     */
+    double sigma_ra_pre_timing_arcsec;
+    /**
+     * The Dec 1σ before the timing terms, arcseconds; see
+     * [`sigma_ra_pre_timing_arcsec`](Self::sigma_ra_pre_timing_arcsec).
+     */
+    double sigma_dec_pre_timing_arcsec;
+    /**
+     * A radar row's sigma before the Earth-orientation terms: the record's
+     * reported sigma, seconds for a delay and hertz for a Doppler shift.
+     * NaN on an optical row.
+     */
+    double sigma_radar_pre_timing;
+    /**
+     * The observation time as the record stated it, an MJD in
+     * [`time_scale`](Self::time_scale). `epoch_mjd_tdb` is the TDB instant it
+     * defines. NaN in a caller-built row that states none. Appended after
+     * `sigma_radar_pre_timing`.
+     */
+    double obs_time_mjd;
+    /**
+     * The scale of `obs_time_mjd`, an `EmpyreanTimeScale`: UTC (0) from
+     * 1960-01-01, UT (2) before it, where UTC is undefined. Read it only
+     * where `obs_time_mjd` is not NaN.
+     */
+    int32_t time_scale;
 };
 
 /**
@@ -5648,7 +9822,7 @@ struct EmpyreanResidualSummary {
     double expected_median_d2;
     /**
      * Law-aware calibration reference: the fraction of rows the configured
-     * law predicts beyond the 3σ ellipse (\\(d^2 > 9\\)) — the tail the
+     * law predicts beyond the 3σ ellipse (\\(d^2 > 9\\)), the tail the
      * weight-structure diagnostic watches. \\(e^{-4.5} \approx 0.011\\)
      * under the Gaussian law; heavier under a Student-t.
      */
@@ -5668,13 +9842,15 @@ struct EmpyreanResidualSummary {
     double rms_ra_arcsec;
     double rms_dec_arcsec;
     /**
-     * Combined RA·cosδ + Dec residual RMS (arcsec). Matches the
-     * find_orb / OrbFit `rms` reporting convention — a single
-     * number directly comparable across tools.
+     * Combined RA·cosδ + Dec residual RMS (arcsec) over the selected rows,
+     * `sqrt((rms_ra² + rms_dec²) / 2)`: smaller by `sqrt(2)` than the Python
+     * `ObservationResults.rms_combined_arcsec`, which has no division by two.
+     * The RMS acceptability gate reads the larger of `rms_ra_arcsec` and
+     * `rms_dec_arcsec`, not this field.
      */
     double rms_combined_arcsec;
     /**
-     * RMS of the residuals each normalized by their own σ — dimensionless,
+     * RMS of the residuals each normalized by their own σ, dimensionless,
      * not arcsec (matches scott's `weighted_rms`).
      */
     double weighted_rms_ra;
@@ -5695,6 +9871,46 @@ struct EmpyreanResidualSummary {
      * RMS cross-track residual (arcsec). NaN if no AT/CT data.
      */
     double rms_cross_track_arcsec;
+    /**
+     * χ² over the selected optical rows.
+     */
+    double optical_chi2;
+    /**
+     * Degrees of freedom of the selected optical rows.
+     */
+    uintptr_t optical_dof;
+    /**
+     * Effective degrees of freedom of the optical rows (NaN when not formed).
+     */
+    double optical_effective_dof;
+    /**
+     * Reduced χ² of the optical rows.
+     */
+    double optical_reduced_chi2;
+    /**
+     * Noise degrees of freedom of the optical rows (NaN when not formed).
+     */
+    double optical_noise_dof;
+    /**
+     * Noise reduced χ² of the optical rows (NaN when not formed).
+     */
+    double optical_noise_reduced_chi2;
+    /**
+     * χ² over the selected radar rows (0 when none was selected).
+     */
+    double radar_chi2;
+    /**
+     * Radar rows the fit kept.
+     */
+    uintptr_t num_radar_selected;
+    /**
+     * Radar rows the rejection removed.
+     */
+    uintptr_t num_radar_rejected;
+    /**
+     * The redundancy of the kept radar rows, \\(\\sum (1-h)\\) (NaN when none).
+     */
+    double radar_effective_dof;
 };
 
 /**
@@ -5703,7 +9919,7 @@ struct EmpyreanResidualSummary {
  * Mirrors the fields the input [`EmpyreanOrbit`] carries, so a fitted orbit's
  * non-grav can be read back off [`EmpyreanODResult::non_grav`] and re-applied
  * to an `EmpyreanOrbit` with no loss: the radial/transverse/normal
- * coefficients (A1/A2/A3, AU/day²), the Marsden–Sekanina g(r) exponents
+ * coefficients (A1/A2/A3, au/day²), the Marsden-Sekanina g(r) exponents
  * (`ng_alpha`..`ng_k`; all-zero = inverse-square default), and the optional
  * thermal-lag delay `non_grav_dt` (days, valid only when `has_dt = 1`).
  */
@@ -5738,7 +9954,7 @@ struct EmpyreanNonGravParams {
  *
  * **Every `f64` here is NaN when the quantity could not be computed**
  * (AT/CT ratio with no sky-motion rates, selected-arc spans when the fit
- * selected nothing, …) — NaN is the only "not computable" marker, never
+ * selected nothing, …); NaN is the only "not computable" marker, never
  * `0.0`, because a threshold-comparison of `0.0` reads as a real
  * measurement that happens to be at the floor. The `_ok` booleans are
  * **always valid**: a gate whose value is NaN reports `0` (did not pass),
@@ -5750,7 +9966,7 @@ struct EmpyreanNonGravParams {
  * `fit_acceptable` is the AND of the fit-quality gates (convergence,
  * positive-definite covariance, reduced χ², RMS, residual isotropy).
  * `extrapolation_acceptable` additionally requires the four selection /
- * coverage axes below — `selection_fraction_ok`,
+ * coverage axes below: `selection_fraction_ok`,
  * `selected_arc_coverage_ok`, `trailing_gap_ok` and
  * `fractional_sigma_a_ok`. Those four are deliberately NOT part of
  * `fit_acceptable`: a heavily pruned fit can still describe its retained
@@ -5785,12 +10001,12 @@ struct EmpyreanAcceptabilityReport {
      * Fraction of the SUBMITTED optical observations retained, at or above
      * the configured floor. The denominator is the optical observations
      * the caller submitted (after the mode partition), so a row dropped at
-     * observer construction — an unresolvable site, an unsupported mode —
+     * observer construction, an unresolvable site, an unsupported mode)
      * counts as NOT selected, the same as an outlier the fit pruned: a
      * caller asked for a fit over the rows they sent, and the fraction
      * reports how much of that survived. `false` means the residual bars
      * above describe a heavily pruned subset. Reproduce the fraction from
-     * `selection_fraction_value`, NOT from [`EmpyreanResidualSummary`] —
+     * `selection_fraction_value`, NOT from [`EmpyreanResidualSummary`]:
      * the summary counts merged radar / occultation stub rows that were
      * never candidates for outlier pruning, so its ratio is a different
      * (smaller) number.
@@ -5833,12 +10049,30 @@ struct EmpyreanAcceptabilityReport {
     /**
      * Radar astrometry joint-fit acceptability, as a tri-state:
      * `1` = pass, `0` = fail, `-1` = not applicable (no radar
-     * contribution to this fit). Currently always `-1` — upstream
+     * contribution to this fit). Currently always `-1`: upstream
      * reserves this for when optical and radar both constrain a fit.
      * `-1` is distinct from `0` on purpose: "no radar" must never read
      * as "radar failed".
      */
     int8_t radar_fit_ok;
+    /**
+     * The residual gates alone (convergence, covariance, reduced chi2,
+     * RMS, isotropy) passed. A fit can have good residuals and still not be
+     * acceptable: `fit_acceptable` is this AND `kept_coverage_ok`.
+     */
+    uint8_t residuals_acceptable;
+    /**
+     * The rows kept cover enough of the submitted arc.
+     */
+    uint8_t kept_coverage_ok;
+    /**
+     * The coverage the fit kept (0 to 1). NaN when not computable.
+     */
+    double kept_coverage_value;
+    /**
+     * The least coverage the gate required. NaN when not computable.
+     */
+    double kept_coverage_threshold;
 };
 
 /**
@@ -5851,7 +10085,7 @@ struct EmpyreanAcceptabilityReport {
  * nuisance was active (currently no surface to enable it from the C
  * ABI; reserved for a planned follow-up).
  *
- * `obs_code` is heap-allocated and owned by the parent array — freed
+ * `obs_code` is heap-allocated and owned by the parent array, freed
  * by [`empyrean_od_result_free`] when the result is freed. Don't free
  * it manually.
  */
@@ -5883,7 +10117,7 @@ struct EmpyreanStationBias {
  * [`EMPYREAN_SOLVE_WIDTH`] (mirrors scott's `SolvedCovariance`
  * tag-for-tag). The leading `width × width` block is meaningful; rows and
  * columns beyond `width` are zero (RESERVED, not defaulted covariance).
- * Consumers MUST read the slot tags to locate a parameter — the width
+ * Consumers MUST read the slot tags to locate a parameter; the width
  * alone is ambiguous (width 9 is Marsden OR a one-segment thrust). An
  * absent tag carries [`EMPYREAN_SLOT_NONE`].
  */
@@ -5893,15 +10127,16 @@ struct EmpyreanSolvedCovariance {
      */
     double matrix[EMPYREAN_SOLVE_WIDTH][EMPYREAN_SOLVE_WIDTH];
     /**
-     * Real solved width — 6..=17 under scott v1.14.0 (`MAX_SOLVE_WIDTH`);
+     * Real solved width: 6..=17 under scott v1.14.0 (`MAX_SOLVE_WIDTH`);
      * the struct reserves storage to 20. The leading `width × width`
      * block is meaningful.
      */
     uint32_t width;
     /**
-     * Slot of the first Marsden coefficient, or [`EMPYREAN_SLOT_NONE`].
+     * Slot of each Marsden coefficient (A1, A2, A3), each
+     * [`EMPYREAN_SLOT_NONE`] when that coefficient is not solved.
      */
-    uint32_t marsden_slot;
+    uint32_t marsden_slots[3];
     /**
      * Slot of the DT scalar, or [`EMPYREAN_SLOT_NONE`].
      */
@@ -6072,12 +10307,12 @@ struct EmpyreanODPhotometryResult {
  * (`srp_amrat`, `srp_cr`) so a fitted orbit's SRP force can be read back off
  * [`EmpyreanODResult::srp`] and re-applied to an `EmpyreanOrbit`
  * (`has_srp = 1`) with no loss. The AMRAT prior/posterior variance rides the
- * fitted orbit's packed joint (its AMRAT axis) — the single covariance home —
+ * fitted orbit's packed joint (its AMRAT axis), the single covariance home,
  * not a scalar field here.
  */
 struct EmpyreanSRPParams {
     /**
-     * Absolute area-to-mass ratio AMRAT (m²/kg) — the input prior plus any
+     * Absolute area-to-mass ratio AMRAT (m²/kg): the input prior plus any
      * fitted correction.
      */
     double amrat;
@@ -6086,6 +10321,724 @@ struct EmpyreanSRPParams {
      * never fitted).
      */
     double cr;
+};
+
+/**
+ * One cause of a discarded stretch: a rejection reason
+ * (`EMPYREAN_REJECTION_*`, or `EMPYREAN_DISCARD_REASON_NO_DECISION`) and
+ * the rows it removed.
+ */
+struct EmpyreanDiscardReason {
+    int32_t rejection;
+    uint64_t count;
+};
+
+/**
+ * One non-fatal condition a fit reports about itself, typed.
+ *
+ * `code` selects the kind (`EMPYREAN_OD_WARNING_*`) and with it the
+ * payload fields that apply, listed on each code. A field that does not
+ * apply is null (strings), NaN (reals) or
+ * [`EMPYREAN_COUNT_NOT_APPLICABLE`] (counts), never zero. `message` is
+ * the engine's own text for the whole warning, always set.
+ */
+struct EmpyreanODWarning {
+    /**
+     * `EMPYREAN_OD_WARNING_*`.
+     */
+    int32_t code;
+    /**
+     * `EMPYREAN_SEED_GATE_QUANTITY_*`; `NOT_APPLICABLE` for any kind but
+     * the seed-gate warning.
+     */
+    int32_t seed_gate_quantity;
+    /**
+     * The orbit the warning names; null when it names none.
+     */
+    char *orbit_id;
+    /**
+     * A station's MPC code; null when not applicable.
+     */
+    char *obs_code;
+    /**
+     * The fit stage that raised a relayed warning; null otherwise.
+     */
+    char *stage;
+    /**
+     * The relayed warning's variant name, or the photometric failure's
+     * variant name; null otherwise.
+     */
+    char *kind;
+    /**
+     * Free-text detail the kind carries; null otherwise.
+     */
+    char *detail;
+    /**
+     * The engine's message for the whole warning.
+     */
+    char *message;
+    /**
+     * A slot or group index (see the code); `COUNT_NOT_APPLICABLE` otherwise.
+     */
+    uint64_t index;
+    /**
+     * The first count (see the code).
+     */
+    uint64_t count;
+    /**
+     * The second count (see the code).
+     */
+    uint64_t other_count;
+    /**
+     * The seed gate's fractional sigma; NaN when it read none.
+     */
+    double fractional_sigma;
+    /**
+     * The seed gate's threshold; NaN when not applicable.
+     */
+    double threshold;
+    /**
+     * For an arc block: where it begins (MJD TDB); NaN otherwise.
+     */
+    double from_mjd_tdb;
+    /**
+     * For an arc block: where it ends (MJD TDB); NaN otherwise.
+     */
+    double to_mjd_tdb;
+    /**
+     * For an arc block: the causes of its removed rows; null otherwise.
+     */
+    struct EmpyreanDiscardReason *reasons;
+    /**
+     * The length of `reasons`.
+     */
+    uintptr_t num_reasons;
+    /**
+     * The engine's own name of the warning (`od_warning_name`), for every
+     * code including `EMPYREAN_OD_WARNING_UNRECOGNIZED`: a variant this build
+     * has no code for is still named. Always set.
+     */
+    char *name;
+    /**
+     * For the radar warnings: the observation ids of the rows the warning
+     * names, in the engine's order; null otherwise.
+     */
+    char **row_ids;
+    /**
+     * The length of `row_ids`.
+     */
+    uintptr_t num_row_ids;
+    /**
+     * For the radar warning that names a second set of rows: the rows the data
+     * may as well take out; null otherwise.
+     */
+    char **other_row_ids;
+    /**
+     * The length of `other_row_ids`.
+     */
+    uintptr_t num_other_row_ids;
+    /**
+     * For the radar warning that carries one number per row: those numbers;
+     * null otherwise.
+     */
+    double *values;
+    /**
+     * The length of `values`.
+     */
+    uintptr_t num_values;
+    /**
+     * A radar warning's first statistic (see the code); NaN otherwise.
+     */
+    double statistic;
+    /**
+     * A radar warning's second number (see the code); NaN otherwise.
+     */
+    double bound;
+};
+
+/**
+ * The test that decided whether an automatic fit was delivered with its
+ * non-gravitational coefficients solved. Mirrors
+ * [`NonGravSignificance`].
+ *
+ * A real that the judgement could not form (or that does not apply to
+ * the test) is NaN, never zero.
+ */
+struct EmpyreanNonGravSignificance {
+    /**
+     * `EMPYREAN_NON_GRAV_TEST_*`.
+     */
+    int32_t test;
+    /**
+     * `EMPYREAN_NON_GRAV_UNSCORED_*`; `NOT_APPLICABLE` (-1) when the
+     * judgement was formed.
+     */
+    int32_t unscored_kind;
+    /**
+     * The capped likelihood ratio or the Wald statistic; NaN when the
+     * judgement could not be formed.
+     */
+    double statistic;
+    /**
+     * The critical value the statistic must reach for the wider fit to be
+     * delivered; NaN outside one to three solved coefficients.
+     */
+    double critical;
+    /**
+     * The significance level.
+     */
+    double level;
+    /**
+     * The robust scale of the wider fit's optical residuals; NaN when not
+     * formed.
+     */
+    double scale;
+    /**
+     * The robust scale of the wider fit's radar residuals; NaN when the
+     * fits hold no radar row.
+     */
+    double radar_scale;
+    /**
+     * The cap of the capped likelihood ratio; NaN for the Wald test and
+     * when rejection did not run.
+     */
+    double cap;
+    /**
+     * The gravity-only fit's score; NaN for the Wald test.
+     */
+    double narrow_score;
+    /**
+     * The wider fit's score; NaN for the Wald test.
+     */
+    double wide_score;
+    /**
+     * Each Marsden coefficient over its own standard deviation; NaN for a
+     * coefficient the wider fit did not solve.
+     */
+    double coefficient_snr[3];
+    /**
+     * The Marsden coefficients the wider fit solved.
+     */
+    uint64_t coefficients;
+    /**
+     * The optical rows the scale was taken over; 0 when the judgement
+     * could not be formed (see `unscored_kind`).
+     */
+    uint64_t rows;
+    /**
+     * The engine's text for the unscored cause. Null when the judgement
+     * was formed.
+     */
+    char *unscored_message;
+    /**
+     * 1 when the wider fit was delivered.
+     */
+    uint8_t delivered;
+};
+
+/**
+ * The reason of the most recent geodesic-acceleration decline. Mirrors
+ * [`GeodesicDecline`]. A field that does not apply to the kind is NaN
+ * (reals), `EMPYREAN_COUNT_NOT_APPLICABLE` (counts),
+ * `EMPYREAN_NAIF_ID_NOT_APPLICABLE` (body) or -1 (`bpc_loaded`).
+ */
+struct EmpyreanGeodesicDecline {
+    /**
+     * `EMPYREAN_GEODESIC_DECLINE_*`.
+     */
+    int32_t kind;
+    /**
+     * The NAIF id of the body struck or left; `NOT_APPLICABLE` otherwise.
+     */
+    int32_t body_naif_id;
+    /**
+     * First count (see the kind).
+     */
+    uint64_t count;
+    /**
+     * Second count (see the kind).
+     */
+    uint64_t other_count;
+    /**
+     * The observation epoch the engine named (MJD TDB).
+     */
+    double epoch_mjd_tdb;
+    /**
+     * The flight's impact or egress epoch (MJD TDB).
+     */
+    double event_epoch_mjd_tdb;
+    /**
+     * 1 or 0: whether an orientation kernel for the body is loaded; -1
+     * when the kind does not carry it.
+     */
+    int8_t bpc_loaded;
+};
+
+/**
+ * One nuisance parameter of a fit. Mirrors `scott::results::NuisanceColumn`.
+ */
+struct EmpyreanNuisanceColumn {
+    /**
+     * `EMPYREAN_NUISANCE_COLUMN_*`.
+     */
+    int32_t kind;
+    /**
+     * `EMPYREAN_NUISANCE_UNIT_*`: the unit the column is published in.
+     */
+    int32_t unit;
+    /**
+     * The correlation window, for a TT minus UT1 window column; -1
+     * otherwise.
+     */
+    int64_t window_index;
+    /**
+     * The MPC observatory code, for a station column; null otherwise.
+     */
+    char *obs_code;
+};
+
+/**
+ * The posterior covariance of every nuisance parameter of a fit and its
+ * cross with the solved parameters. Mirrors [`NuisanceCovariance`].
+ *
+ * `packed` is the lower triangle of the covariance over the columns,
+ * row-major (`[0][0], [1][0], [1][1], [2][0], ...`), in the columns' units
+ * and their products; `num_packed == n(n+1)/2` for `n = num_columns`.
+ * `solved_cross` holds one row of `solved_width` entries per column, in the
+ * basis of the published solved covariance; it is empty (null, 0) on an
+ * evaluation, where the orbit is held fixed.
+ */
+struct EmpyreanNuisanceCovariance {
+    struct EmpyreanNuisanceColumn *columns;
+    uintptr_t num_columns;
+    double *packed;
+    uintptr_t num_packed;
+    double *solved_cross;
+    uintptr_t num_solved_cross;
+    /**
+     * The solved width the cross rows span; 0 when the cross is empty.
+     */
+    uintptr_t solved_width;
+};
+
+/**
+ * The fitted TT minus UT1 offset of one correlation window. Mirrors
+ * `scott::results::TTMinusUT1Offset`: the object's timing-equivalent
+ * along-track offset in the window, confounded with the window's other
+ * along-track systematics, not a correction to the Earth-rotation record.
+ */
+struct EmpyreanTTMinusUT1Offset {
+    uint32_t window_index;
+    /**
+     * `EMPYREAN_OFFSET_CONDITIONING_*`.
+     */
+    int32_t orbit_conditioning;
+    /**
+     * The nuisance column the offset is.
+     */
+    uint32_t nuisance_column;
+    double window_start_mjd_ut;
+    double window_end_mjd_ut;
+    double offset_s;
+    double sigma_s;
+    double prior_sigma_s;
+    double model_sigma_s;
+    double common_fraction;
+    double correlation_resolution_days;
+    /**
+     * NaN when the offset has no significance.
+     */
+    double significance;
+    uint64_t n_rows;
+    uint64_t n_rows_fit;
+    char *correlation_series;
+    char *method;
+};
+
+/**
+ * The brightness check that bounds A1. Reals NaN when not computed.
+ */
+struct EmpyreanMagnitudeCheck {
+    double h;
+    double sigma_h;
+    double min_diameter_m;
+    double max_a1;
+    double cr_area_to_mass;
+};
+
+/**
+ * The radial test of the selection. Reals NaN when absent.
+ */
+struct EmpyreanRadialTest {
+    double likelihood_ratio;
+    double one_sided;
+    double c_hat_night;
+    double c_hat_month;
+    double c_hat;
+    double statistic;
+    double wald;
+    double critical;
+    double level;
+    double a1;
+    double sigma_a1;
+    double scale;
+    /**
+     * NaN when the fit had no radar rows.
+     */
+    double radar_scale;
+    /**
+     * NaN when rejection did not run.
+     */
+    double cap;
+    uint64_t rows;
+    double gravity_only_score;
+    double radial_score;
+    /**
+     * 1 when `magnitude` was checked.
+     */
+    uint8_t has_magnitude;
+    struct EmpyreanMagnitudeCheck magnitude;
+};
+
+/**
+ * One candidate the selection tried beyond gravity and what came of it.
+ * Every field that does not apply to its kind is -1 (codes), the count
+ * not-applicable value, NaN (reals) or null (strings).
+ */
+struct EmpyreanNonGravCandidate {
+    /**
+     * `EMPYREAN_NON_GRAV_CANDIDATE_MODEL_*`.
+     */
+    int32_t model;
+    /**
+     * `EMPYREAN_CANDIDATE_OUTCOME_*`.
+     */
+    int32_t outcome;
+    /**
+     * `EMPYREAN_CANDIDATE_REFUSAL_*` for a refused candidate, else -1.
+     */
+    int32_t refusal;
+    /**
+     * `EMPYREAN_CANDIDATE_NON_CONVERGENCE_*` for one that did not
+     * converge, else -1.
+     */
+    int32_t non_convergence;
+    /**
+     * The fits of this model the selection scored.
+     */
+    uint64_t fits;
+    /**
+     * For `NOT_SETTLED`: the refits tried; not-applicable otherwise.
+     */
+    uint64_t refits;
+    /**
+     * For `STATISTICS_DISAGREE`: the capped likelihood ratio.
+     */
+    double likelihood_ratio;
+    /**
+     * For `STATISTICS_DISAGREE`: the Wald statistic.
+     */
+    double wald;
+    /**
+     * For `IMPLAUSIBLE_MAGNITUDE`.
+     */
+    struct EmpyreanMagnitudeCheck magnitude;
+    /**
+     * A radial candidate's law: the Marsden-Sekanina `alpha`, `r0`, `m`,
+     * `n`, `k`. NaN for gravity only.
+     */
+    double law_alpha;
+    double law_r0;
+    double law_m;
+    double law_n;
+    double law_k;
+    /**
+     * The brightness or stage name; null when not applicable.
+     */
+    char *reason;
+    /**
+     * The engine's detail; null when not applicable.
+     */
+    char *detail;
+};
+
+/**
+ * The model of a captured object under `Auto`: the capture check, every
+ * candidate with its outcome, the radial test and the model delivered.
+ * Mirrors scott's `NonGravSelection`. Owned by the result.
+ */
+struct EmpyreanNonGravSelection {
+    /**
+     * `EMPYREAN_CAPTURE_CHECK_*`.
+     */
+    int32_t capture;
+    /**
+     * For `BOUND`: the NAIF id of the body; -1 otherwise.
+     */
+    int32_t capture_body_naif_id;
+    /**
+     * For `BOUND`: `EMPYREAN_CAPTURE_FOUND_*`; -1 otherwise.
+     */
+    int32_t capture_found;
+    /**
+     * `EMPYREAN_NON_GRAV_CANDIDATE_MODEL_*` of the delivered fit.
+     */
+    int32_t delivered_model;
+    /**
+     * For `BOUND`: the epoch of the state found; NaN otherwise.
+     */
+    double capture_epoch_mjd_tdb;
+    /**
+     * For `FAILED`: the failure's variant name; null otherwise.
+     */
+    char *capture_failure_kind;
+    /**
+     * For `FAILED`: the failure's text; null otherwise.
+     */
+    char *capture_failure_detail;
+    /**
+     * The delivered radial law (see the candidate); NaN for gravity only.
+     */
+    double delivered_law_alpha;
+    double delivered_law_r0;
+    double delivered_law_m;
+    double delivered_law_n;
+    double delivered_law_k;
+    uint64_t gravity_only_fits;
+    uint64_t solves;
+    /**
+     * 1 when the gravity-only refit improved on the first fit.
+     */
+    uint8_t gravity_only_refit_improved;
+    /**
+     * 1 when `test` is set.
+     */
+    uint8_t has_test;
+    struct EmpyreanRadialTest test;
+    struct EmpyreanNonGravCandidate *candidates;
+    uintptr_t num_candidates;
+};
+
+/**
+ * The destruction probability of a posterior at one encounter on the way
+ * to a transported delivery, the probability that the object has already
+ * hit a body, or entered that body's modelled atmosphere, before the
+ * date: the engine's `PossibleDestruction`.
+ */
+struct EmpyreanPossibleDestruction {
+    /**
+     * NAIF id of the body encountered.
+     */
+    int32_t body;
+    /**
+     * The encounter's epoch (periapsis), MJD TDB.
+     */
+    double encounter_epoch_mjd_tdb;
+    /**
+     * The best estimate of the probability that the object was destroyed at
+     * this encounter on its leg, \\( 1 - \\prod_j (1 - p_j) \\), in \\([0,
+     * 1]\\). NaN where it was not measured, which is not zero.
+     */
+    double destruction_probability;
+    /**
+     * A bound on that probability, equal to `destruction_probability` unless the
+     * object is captured, or an encounter's target-plane covariance is stretched so
+     * far that its determinant is rounding error and the bound also covers the
+     * minor axis the rounding hides; what a decision reads. NaN wherever
+     * `destruction_probability` is.
+     */
+    double destruction_probability_upper;
+};
+
+/**
+ * One merge the outward ladder made into an undetermined first set. Every
+ * quantity is in correlation units, as on the refusal it answers.
+ */
+struct EmpyreanLadderMerge {
+    /**
+     * The caller's index of the group merged into the first set.
+     */
+    uint64_t merged_group;
+    /**
+     * `EMPYREAN_LADDER_MERGE_KIND_*`.
+     */
+    int32_t kind;
+    /**
+     * The rows of the undetermined set before the merge.
+     */
+    uint64_t undetermined_rows;
+    /**
+     * The solved axes of the refused solve.
+     */
+    uint64_t width;
+    /**
+     * The eigenvalues of its unit-diagonal form above the cut.
+     */
+    uint64_t rank;
+    /**
+     * The smallest eigenvalue of its unit-diagonal form.
+     */
+    double smallest_eigenvalue;
+    /**
+     * The cut: the determinacy margin times its rounding level.
+     */
+    double cut;
+    /**
+     * Its weakest direction over the solved axes, unit, largest entry
+     * positive; `num_null_direction` entries. Owned by the result.
+     */
+    double *null_direction;
+    uintptr_t num_null_direction;
+    /**
+     * For a merge after a rejection removal: the pass (from 0 within its
+     * run) whose removal left the first set undetermined;
+     * [`EMPYREAN_COUNT_NOT_APPLICABLE`] for the merge before the first fit.
+     */
+    uint64_t after_rejection_pass;
+};
+
+/**
+ * One observation family's scores in the two-law comparison, read from each
+ * law's own converged orbit on the shared row set.
+ */
+struct EmpyreanNonGravFamilyScore {
+    /**
+     * `EMPYREAN_OBSERVATION_FAMILY_*`.
+     */
+    int32_t family;
+    /**
+     * The inverse-square fit's \\( \chi^2 \\) summed over the scored rows
+     * (dimensionless).
+     */
+    double inverse_square_chi2;
+    /**
+     * The water-ice fit's \\( \chi^2 \\) summed over the scored rows
+     * (dimensionless).
+     */
+    double water_ice_chi2;
+    /**
+     * Rows scored: the union of the two fits' accepted rows.
+     */
+    uint64_t row_count;
+    /**
+     * Rows of the scored set the inverse-square fit accepted.
+     */
+    uint64_t inverse_square_accepted;
+    /**
+     * Rows of the scored set the water-ice fit accepted.
+     */
+    uint64_t water_ice_accepted;
+    /**
+     * The inflation \\( \hat c = \max(1, \chi^2_{better} / \mathrm{dof}) \\)
+     * of this family (dimensionless, at least 1).
+     */
+    double c_hat;
+    /**
+     * \\( (\chi^2_{inv} - \chi^2_{wi}) / \hat c \\), positive when
+     * water-ice fits this family better (dimensionless).
+     */
+    double scaled_difference;
+};
+
+/**
+ * The two-law comparison an Auto fit ran, with every family's scores, the
+ * threshold and the verdict. Owned by the result and freed with it.
+ */
+struct EmpyreanNonGravModelComparison {
+    /**
+     * Per-family scores; null with `num_families == 0` when the comparison
+     * was refused or failed before scoring.
+     */
+    struct EmpyreanNonGravFamilyScore *families;
+    uintptr_t num_families;
+    /**
+     * The scaled differences summed over the families, positive favouring
+     * water-ice (dimensionless). NaN when the comparison was refused or
+     * failed: nothing was scored, which is not a sum of zero.
+     */
+    double summed_scaled_difference;
+    /**
+     * The decisive threshold the sum was read against (dimensionless).
+     */
+    double threshold;
+    /**
+     * `EMPYREAN_NON_GRAV_VERDICT_*`.
+     */
+    int32_t verdict;
+    /**
+     * For a refused or failed comparison: why. Null otherwise.
+     */
+    char *reason;
+    /**
+     * For a scored verdict whose escalated fit a later delivery guard
+     * reverted: the guard, so the delivered orbit is the narrower fit the
+     * comparison did not pick. Null when the compared fit was delivered.
+     */
+    char *not_delivered;
+};
+
+/**
+ * What the arc-truncation policy read, tried and delivered. Owned by the
+ * result and freed with it.
+ */
+struct EmpyreanTruncationEscalation {
+    /**
+     * Rows of the gravity-only fit the trigger read as removed.
+     */
+    uint64_t structural_rows;
+    /**
+     * Fittable rows the fraction was taken over.
+     */
+    uint64_t n_obs;
+    /**
+     * `structural_rows / n_obs`, the number the trigger was tested against
+     * (dimensionless, 0 to 1).
+     */
+    double structural_fraction;
+    /**
+     * The bar it was tested against (dimensionless, 0 to 1).
+     */
+    double structural_fraction_threshold;
+    /**
+     * The independent row-count floor the rows were tested against.
+     */
+    uint64_t min_structural_rows;
+    /**
+     * 1 when the gravity-only fit the trigger read was acceptable.
+     */
+    uint8_t fit_acceptable_before;
+    /**
+     * 1 when the trigger fired and the wider ladder was run.
+     */
+    uint8_t triggered;
+    /**
+     * `EMPYREAN_TRUNCATION_OUTCOME_*`.
+     */
+    int32_t outcome;
+    /**
+     * The wider fit's own removed fraction (dimensionless, 0 to 1) when a
+     * wider fit was produced (delivered or refused); NaN otherwise.
+     */
+    double structural_fraction_after;
+    /**
+     * For a refused outcome the reason, for a failed one the error text.
+     * Null otherwise.
+     */
+    char *message;
+};
+
+/**
+ * How many fitted optical rows were not debiased for one reason.
+ */
+struct EmpyreanNotDebiasedCount {
+    /**
+     * An `EMPYREAN_NOT_DEBIASED_*` code (never `NONE`).
+     */
+    uint8_t reason;
+    /**
+     * The rows not debiased for that reason.
+     */
+    uintptr_t n_obs;
 };
 
 /**
@@ -6111,7 +11064,7 @@ struct EmpyreanODResult {
     /**
      * **NOT the quantity [`EmpyreanODConfig::convergence_tol`] bounds.**
      * This is the μ-DAMPED last ACCEPTED step's \\(q\\)-norm
-     * (Δx^T N Δx) — the size of the step the solver actually took,
+     * (Δx^T N Δx), the size of the step the solver actually took,
      * after Levenberg-Marquardt damping.
      *
      * The tolerance is tested on the *undamped* Gauss-Newton step,
@@ -6127,14 +11080,9 @@ struct EmpyreanODResult {
      * [`acceptability`](Self::acceptability) for the fit-quality
      * verdict.
      *
-     * On the Schur path (station-bias / nuisance fits) this carries
-     * that loop's own step norm under the Schur complement instead —
-     * the quantity IT tests against `convergence_tol`.
-     * [`termination`](Self::termination) says which loop ran.
-     *
      * Exactly `0.0` with [`accepted_steps`](Self::accepted_steps)` == 0`
      * means the solver latched a criterion at its STARTING point and
-     * never accepted a step — the incoming iterate was already
+     * never accepted a step: the incoming iterate was already
      * stationary. It does not mean "a step of size zero was taken".
      */
     double update_norm;
@@ -6154,6 +11102,24 @@ struct EmpyreanODResult {
      * (`EMPYREAN_REPRESENTATION_*`).
      */
     int32_t covariance_representation;
+    /**
+     * Representation the delivered orbit's elements are stated in
+     * (`EMPYREAN_REPRESENTATION_*`): the requested
+     * [`EmpyreanODConfig::output_representation`]. `-1` on a poisoned or
+     * absent result.
+     */
+    int32_t orbit_representation;
+    /**
+     * The delivered orbit's elements in [`orbit_representation`], in the
+     * delivered `frame`, angles in degrees (this ABI's basis). For a
+     * Cartesian result they equal `orbit.x..vz`. `orbit.x..vz` always
+     * carries the Cartesian state in the same frame, whatever the
+     * representation, so a consumer that only reads Cartesian states is
+     * never handed elements in disguise. [`covariance`](Self::covariance),
+     * `covariance_9x9`, `solved_covariance` and `orbit.orbit_cov` are in
+     * the basis of [`orbit_representation`] and the delivered frame.
+     */
+    double orbit_elements[6];
     /**
      * 1 when [`covariance_9x9`] is populated (non-grav was solved).
      */
@@ -6186,13 +11152,13 @@ struct EmpyreanODResult {
      */
     uint32_t rejection_passes;
     /**
-     * The outlier-rejection gate this fit was configured with — one of the
+     * The outlier-rejection gate this fit was configured with: one of the
      * `EMPYREAN_REJECTION_KIND_*` constants. Names a gate whether or not it
      * ran; read it beside [`rejection_enabled`](Self::rejection_enabled).
      */
     uint8_t rejection_kind;
     /**
-     * Whether outlier rejection actually ran this fit (`1`) or not (`0`) —
+     * Whether outlier rejection actually ran this fit (`1`) or not (`0`):
      * the engine's resolution of the [`EmpyreanRejectionConfig::enabled`]
      * tri-state. When `0`, [`rejection_kind`](Self::rejection_kind) names a
      * gate that never ran.
@@ -6264,7 +11230,7 @@ struct EmpyreanODResult {
      * declared no thrust.
      *
      * **Deprecated, and identical to
-     * [`n_thrust_segments`](Self::n_thrust_segments)** — read that one.
+     * [`n_thrust_segments`](Self::n_thrust_segments)**: read that one.
      * Kept populated for one deprecation window, exactly as
      * `covariance_9x9` is, so a consumer that reads the array bound
      * off the field beside the array still compiles and still reads
@@ -6295,8 +11261,12 @@ struct EmpyreanODResult {
      */
     double thrust_delta_m_per_s[EMPYREAN_MAX_THRUST_SEGMENTS][3];
     /**
-     * Integration frame the Δv components are expressed in (0=ICRF,
-     * 1=EclipticJ2000). Only meaningful when `thrust_delta_count > 0`.
+     * The frame the Δv components are expressed in, as an
+     * `EMPYREAN_THRUST_FRAME_*` code: `ICRF` (1) or `ECLIPTIC_J2000` (2), the
+     * same codes the input record carries. `EMPYREAN_THRUST_FRAME_UNSET` (0)
+     * when the fit solved no burn: there is no frame to state, and none is
+     * defaulted. `-1` on a failed slot. (Earlier ABIs reported 0 for ICRF and
+     * 1 for the ecliptic.)
      */
     int32_t dv_frame;
     /**
@@ -6322,7 +11292,7 @@ struct EmpyreanODResult {
     /**
      * Event-aware trust verdict on the delivered covariance
      * (`EMPYREAN_COVARIANCE_TRUST_*`). `NOT_EVALUATED` (0) means the
-     * call path ran no gate — absence of a verdict is not trust.
+     * call path ran no gate; absence of a verdict is not trust.
      */
     int32_t covariance_trust;
     /**
@@ -6335,7 +11305,7 @@ struct EmpyreanODResult {
      */
     double trust_event_epoch_mjd_tdb;
     /**
-     * Close-approach distance (AU). NaN unless
+     * Close-approach distance (au). NaN unless
      * `trust_event_kind == CLOSE_APPROACH`.
      */
     double trust_event_distance_au;
@@ -6367,7 +11337,7 @@ struct EmpyreanODResult {
      */
     uint8_t trust_second_order_recoverable;
     /**
-     * What this fit did with each parameter axis the orbit declared —
+     * What this fit did with each parameter axis the orbit declared:
      * solved, considered or fixed, in the same encoding
      * [`EmpyreanODConfig::solve_for_flags`] uses.
      *
@@ -6383,7 +11353,7 @@ struct EmpyreanODResult {
      */
     struct EmpyreanSolveFor dispositions;
     /**
-     * Number of **declared** thrust Δv segments — the length of the
+     * Number of **declared** thrust Δv segments: the length of the
      * meaningful prefix of
      * [`thrust_delta_m_per_s`](Self::thrust_delta_m_per_s),
      * [`thrust_correction_covariances`](Self::thrust_correction_covariances)
@@ -6391,13 +11361,13 @@ struct EmpyreanODResult {
      * space.
      *
      * This is the count of thrust segments the orbit declares (the
-     * joint's thrust axes), **not** the number of segments solved — the two differ
+     * joint's thrust axes), **not** the number of segments solved; the two differ
      * exactly when a segment is considered or fixed. Read
      * `dispositions.thrust_dispositions[i]` to learn which.
      */
     uint32_t n_thrust_segments;
     /**
-     * Per-segment fitted Δv correction covariances (AU/day)²,
+     * Per-segment fitted Δv correction covariances (au/day)²,
      * row-major, **indexed by declared segment**. Entries
      * `0..n_thrust_segments` meaningful.
      *
@@ -6408,12 +11378,12 @@ struct EmpyreanODResult {
      * the block.
      *
      * Re-feed by writing the blocks onto the orbit's packed joint on its
-     * thrust axes; the joint is caller-owned and borrowed — copy, do not
+     * thrust axes; the joint is caller-owned and borrowed: copy, do not
      * alias.
      */
     double thrust_correction_covariances[EMPYREAN_MAX_THRUST_SEGMENTS][3][3];
     /**
-     * Non-fatal conditions the fit reports about itself — chiefly
+     * Non-fatal conditions the fit reports about itself, chiefly
      * supplied covariance it deliberately did not use.
      *
      * Heap array of `num_warnings` NUL-terminated UTF-8 strings; null
@@ -6432,6 +11402,18 @@ struct EmpyreanODResult {
      */
     uintptr_t num_warnings;
     /**
+     * The same warnings as typed records, in the same order and of the
+     * same length as [`warnings`](Self::warnings): each carries its
+     * `EMPYREAN_OD_WARNING_*` kind, its named payload fields and its
+     * message (the string at the same index of `warnings`). Null when
+     * `num_od_warnings == 0`. Owned by the result and freed with it.
+     */
+    struct EmpyreanODWarning *od_warnings;
+    /**
+     * Number of typed warning records; equals `num_warnings`.
+     */
+    uintptr_t num_od_warnings;
+    /**
      * Which criterion ended the solve that produced the published
      * state (`EMPYREAN_SOLVER_STOP_*`).
      *
@@ -6443,7 +11425,7 @@ struct EmpyreanODResult {
      */
     int32_t termination;
     /**
-     * Steps the solve actually ACCEPTED — trials that passed the
+     * Steps the solve actually ACCEPTED: trials that passed the
      * gain-ratio test and moved the iterate.
      *
      * `0` says the solver latched a criterion at its starting point and
@@ -6454,25 +11436,11 @@ struct EmpyreanODResult {
      *
      * Counted per SOLVE, not per fit: it describes the same solve as
      * [`final_solve_iterations`](Self::final_solve_iterations), never a
-     * total across the rejection–refit passes.
-     *
-     * # Two conventions, selected by the solver that ran
-     *
-     * The gain-ratio reading above is the ordinary LM path. The Schur
-     * path — station-bias / nuisance fits, identified by
-     * [`termination`](Self::termination) being
-     * [`SCHUR_STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE)
-     * or by [`mu_final`](Self::mu_final) being NaN — has no
-     * accept/reject at all: it APPLIES every step it computes. There
-     * this count is applied steps, equals
-     * [`final_solve_iterations`](Self::final_solve_iterations) exactly,
-     * and `0` is unreachable for any `max_iterations >= 1`. A consumer
-     * grouping a catalog by "did this fit move" must branch on the
-     * path.
+     * total across the rejection-refit passes.
      */
     uint32_t accepted_steps;
     /**
-     * Iterations spent by the solve that produced the published state —
+     * Iterations spent by the solve that produced the published state,
      * the one [`update_norm`](Self::update_norm),
      * [`termination`](Self::termination),
      * [`gn_step_qnorm`](Self::gn_step_qnorm) and
@@ -6482,13 +11450,13 @@ struct EmpyreanODResult {
      * whose composition varies by entry point (it totals the solves the
      * delivered path ran); this one never does.
      *
-     * `-1` when absent — the result did not come from a solver run.
+     * `-1` when absent; the result did not come from a solver run.
      * Negative rather than `0`, because `0` iterations is a reachable
      * count.
      */
     int32_t final_solve_iterations;
     /**
-     * 1 when this fit was delivered by the stable-stall acceptance —
+     * 1 when this fit was delivered by the stable-stall acceptance:
      * its final solve latched no solver convergence criterion and was
      * accepted as converged-in-practice instead, being stationary to a
      * small fraction of the fit's own formal σ with χ² clearing the
@@ -6503,7 +11471,7 @@ struct EmpyreanODResult {
     int32_t stall_delivered;
     /**
      * What the SOLVER reported before the stall acceptance overrode the
-     * verdict (`EMPYREAN_SOLVER_STOP_*`) — always
+     * verdict (`EMPYREAN_SOLVER_STOP_*`), always
      * [`DAMPING_EXHAUSTED`](EMPYREAN_SOLVER_STOP_DAMPING_EXHAUSTED) or
      * [`INNER_TRIALS_EXHAUSTED`](EMPYREAN_SOLVER_STOP_INNER_TRIALS_EXHAUSTED),
      * the only two stops the acceptance considers.
@@ -6516,7 +11484,7 @@ struct EmpyreanODResult {
      */
     int32_t stall_underlying_stop;
     /**
-     * Quadratic form of the **undamped** Gauss-Newton step — the ONLY
+     * Quadratic form of the **undamped** Gauss-Newton step: the ONLY
      * number on this struct comparable to
      * [`EmpyreanODConfig::convergence_tol`], and the one the solver's
      * step test is decided on.
@@ -6526,8 +11494,7 @@ struct EmpyreanODResult {
      * step measured in the fit's own formal σ.
      *
      * `q <= convergence_tol` is guaranteed only under
-     * [`STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_STEP_TOLERANCE) (or
-     * [`SCHUR_STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE)).
+     * [`STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_STEP_TOLERANCE).
      * Under the gradient, cost and stall verdicts the fit is delivered
      * as converged with `q` legitimately above the tolerance: those
      * criteria measure other things, and a long dense arc has a `q`
@@ -6535,10 +11502,8 @@ struct EmpyreanODResult {
      * parameters.
      *
      * **NaN when absent**, which is not a failure: the undamped system
-     * was singular at the returned point, or the Schur loop ran at
-     * solved width > 6 (where the only step norm it forms is
-     * λ-shrunken, and publishing it here would break this field's
-     * promise), or the result did not come from a solver run.
+     * was singular at the returned point, or the result did not come
+     * from a solver run.
      */
     double gn_step_qnorm;
     /**
@@ -6546,16 +11511,12 @@ struct EmpyreanODResult {
      * small [`update_norm`](Self::update_norm) is the signature of a
      * stalled solve rather than a converged one.
      *
-     * **NaN when absent**: the Schur path runs its own λ schedule and
-     * forms no comparable quantity, and non-solve results have none.
-     * NaN here is therefore also the marker that identifies the Schur
-     * path, alongside
-     * [`SCHUR_STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE).
+     * **NaN when absent**: non-solve results have none.
      */
     double mu_final;
     /**
      * Stall delivery: \\(q\\) of the undamped Gauss-Newton step at the
-     * delivered iterate — the quantity `convergence_tol` bounds and did
+     * delivered iterate, the quantity `convergence_tol` bounds and did
      * not bound here. \\(\sqrt{q}\\) is the remaining step in the fit's
      * own formal σ.
      *
@@ -6585,7 +11546,7 @@ struct EmpyreanODResult {
      * (`reduced_chi2_value` / `reduced_chi2_threshold`), and the
      * delivery's μ and iteration count are already
      * [`mu_final`](Self::mu_final) and
-     * [`final_solve_iterations`](Self::final_solve_iterations) — a
+     * [`final_solve_iterations`](Self::final_solve_iterations), a
      * stall-delivered fit's final solve IS the stalled solve. Only the
      * optical-only χ², which has no other home, is republished here.
      *
@@ -6597,8 +11558,8 @@ struct EmpyreanODResult {
      * `EMPYREAN_COVARIANCE_KIND_*` value. **Always
      * [`EMPYREAN_COVARIANCE_KIND_LINEAR`](crate::propagate::EMPYREAN_COVARIANCE_KIND_LINEAR)**
      * on a delivered OD result: the differential-correction fit is
-     * first-order by construction — its posterior is the Gauss–Newton
-     * normal-matrix inverse — so the only kind it resolves to is linear.
+     * first-order by construction (its posterior is the Gauss-Newton
+     * normal-matrix inverse), so the only kind it resolves to is linear.
      * A request for
      * [`EMPYREAN_UNCERTAINTY_AUTO`](crate::propagate::EMPYREAN_UNCERTAINTY_AUTO)
      * on the config's [`uncertainty_method`](EmpyreanODConfig::uncertainty_method)
@@ -6610,12 +11571,447 @@ struct EmpyreanODResult {
      * method and entry point in the message), never silently downgraded,
      * so this value never reads anything but linear on a fit the OD seam
      * delivers. This is the OD analogue of the plan result's
-     * `resolved_method`: one vocabulary — the covariance-kind vocabulary —
+     * `resolved_method`: one vocabulary, the covariance-kind vocabulary,
      * for what kind of covariance a result carries, the same every other
      * covariance-bearing output is tagged in, while the requested method
      * stays visible on the config's `uncertainty_method` knob.
      */
     uint8_t resolved_method;
+    /**
+     * The test that decided whether an automatic fit was delivered with
+     * its non-gravitational coefficients solved. Null when no wider fit
+     * was judged (the solve stayed gravity only without trying one, the
+     * request fixed its width, or a starting orbit's coefficients made the
+     * wider fit the request). Owned by the result and freed with it.
+     */
+    struct EmpyreanNonGravSignificance *non_grav_significance;
+    /**
+     * Trials on which the geodesic-acceleration correction was declined,
+     * every reason counted. A real zero: the correction never declined.
+     */
+    uint64_t geodesic_decline_count;
+    /**
+     * The most recent decline and its reason. Null when there was none
+     * (`geodesic_decline_count == 0`). Owned by the result.
+     */
+    struct EmpyreanGeodesicDecline *geodesic_decline_last;
+    /**
+     * Which removal schedule the rejection ran
+     * (`EMPYREAN_REJECTION_SCHEDULE_*`); `-1` on a failed slot.
+     */
+    int32_t rejection_schedule;
+    /**
+     * What the delivered fit did with the prior the caller supplied
+     * (`EMPYREAN_PRIOR_OUTCOME_*`); `-1` on a failed slot.
+     */
+    int32_t prior_outcome;
+    /**
+     * For `EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS`: the pass the
+     * simultaneous removal started from;
+     * [`EMPYREAN_COUNT_NOT_APPLICABLE`] otherwise.
+     */
+    uint64_t rejection_schedule_from_pass;
+    /**
+     * For a simultaneous schedule the engine chose: the rows over the gate
+     * before the removal that set it; [`EMPYREAN_COUNT_NOT_APPLICABLE`]
+     * when the caller set the schedule or it is another schedule.
+     */
+    uint64_t rejection_schedule_violators_before;
+    /**
+     * As `rejection_schedule_violators_before`, after the removal.
+     */
+    uint64_t rejection_schedule_violators_after;
+    /**
+     * The posterior covariance of every nuisance parameter of the fit and
+     * its cross with the solved parameters. Null iff the fit has no
+     * nuisance parameter. Owned by the result.
+     */
+    struct EmpyreanNuisanceCovariance *nuisance_covariance;
+    /**
+     * The fitted TT minus UT1 offset of each correlation window the arc
+     * touches, in window order. Null with `num_tt_minus_ut1_offsets == 0`
+     * iff no row read the TT minus UT1 model. Owned by the result.
+     */
+    struct EmpyreanTTMinusUT1Offset *tt_minus_ut1_offsets;
+    uintptr_t num_tt_minus_ut1_offsets;
+    /**
+     * The captured-object model under `Auto`: the capture check, every
+     * candidate tried beyond gravity and what came of it, the radial test
+     * and the model delivered. Null when the fit ran no selection. Owned
+     * by the result.
+     */
+    struct EmpyreanNonGravSelection *non_grav_selection;
+    /**
+     * The radiation-pressure coefficient times area over mass the
+     * delivered A1 implies (m^2/kg); NaN when the fit has none.
+     */
+    double cr_area_to_mass;
+    /**
+     * Its one-sigma uncertainty; NaN when the fit has none.
+     */
+    double cr_area_to_mass_sigma;
+    /**
+     * The published table the weights came from: one of
+     * `EMPYREAN_WEIGHTING_TABLE_*`; `-1` on a failed slot.
+     */
+    int32_t weighting_table;
+    /**
+     * The revision of the empyrean station rules when
+     * `weighting_table == EMPYREAN_WEIGHTING_TABLE_EMPYREAN`; `-1`
+     * otherwise.
+     */
+    int32_t weighting_table_revision;
+    /**
+     * How a rule's sigma combined with a stated one: one of
+     * `EMPYREAN_SIGMA_POLICY_*`; `-1` on a failed slot.
+     */
+    int32_t weighting_sigma_policy;
+    /**
+     * The nightly law the fit applied: one of `EMPYREAN_NIGHTLY_SCHEME_*`;
+     * `-1` when the weighting chain carried no nightly layer (and on a
+     * failed slot).
+     */
+    int32_t weighting_nightly_scheme;
+    /**
+     * The rows the nightly law covered: one of `EMPYREAN_NIGHTLY_SCOPE_*`;
+     * `-1` when there was no nightly layer.
+     */
+    int32_t weighting_nightly_scope;
+    /**
+     * The gap (days) that separates two nights; NaN when there was no
+     * nightly layer.
+     */
+    double weighting_nightly_gap_days;
+    /**
+     * The epoch the fit was solved at (MJD TDB); the epoch of `posterior`.
+     * NaN on a failed slot. Equal to `orbit.epoch_mjd_tdb` when solved.
+     */
+    double fit_epoch_mjd_tdb;
+    /**
+     * `EMPYREAN_DELIVERY_SOLVED` or `EMPYREAN_DELIVERY_TRANSPORTED`; `-1` on
+     * a failed slot.
+     */
+    int32_t delivery;
+    /**
+     * The covariance kind of a transported row (`EMPYREAN_COVARIANCE_KIND_*`);
+     * `-1` when the fit was solved at the date and on a failed slot.
+     */
+    int32_t transport_kind;
+    /**
+     * Why an `Auto` transported row carries the rung it does; `present == 0`
+     * under an explicit method, when the fit was solved, and on a failed slot.
+     */
+    struct EmpyreanAutoRowBasis transport_auto_basis;
+    /**
+     * The destruction probability of the posterior at each encounter between the fit epoch
+     * and the date, as the engine published it. Null with `num_possible_destructions == 0`
+     * when it published none (no encounter, or below its tolerance). Owned by the result.
+     */
+    struct EmpyreanPossibleDestruction *possible_destructions;
+    uintptr_t num_possible_destructions;
+    /**
+     * `1` when the delivered row carries a first moment beside its flat
+     * covariance (a sampled or second-order row of a transported delivery
+     * under `Auto`): its covariance is then central about the nominal plus
+     * `covariance_mean_offset`. `0` otherwise (the offset is NaN).
+     */
+    uint8_t has_covariance_mean_offset;
+    /**
+     * Mean of the delivered distribution minus the nominal state, position
+     * au then velocity au/day, in the delivered frame; NaN when absent.
+     */
+    double covariance_mean_offset[6];
+    /**
+     * The posterior's elements in `orbit_representation`, angles in degrees:
+     * the posterior as `orbit_elements` is the delivered orbit. NaN on a
+     * failed slot.
+     */
+    double posterior_elements[6];
+    /**
+     * The fit itself at `fit_epoch_mjd_tdb`, on the delivered basis, with its
+     * full joint in `posterior.orbit_cov`. This is the orbit a refit, a
+     * refine or a plan takes as its prior, never a transported `orbit`. The
+     * joint is owned by the result. On a failed slot every field is NaN or
+     * empty.
+     */
+    struct EmpyreanPropagatedState posterior;
+    /**
+     * Where the delivered non-gravitational law came from
+     * (`EMPYREAN_NON_GRAV_MODEL_SOURCE_*`); `-1` when the delivered fit
+     * carries no \\( A_1, A_2, A_3 \\) and on a failed slot.
+     */
+    int32_t non_grav_model_source;
+    /**
+     * Undamped Gauss-Newton restarts the delivered fit took across its
+     * solves to step out of damping-exhausted stops, summed over every solve
+     * of the delivered path. A real zero: the rescue never fired.
+     * [`EMPYREAN_COUNT_NOT_APPLICABLE`] on a failed slot.
+     */
+    uint64_t gn_rescues;
+    /**
+     * The merges the outward ladder made before its first fit, in order.
+     * Null with `num_ladder_merges == 0` when the first set stood alone and
+     * on every path that is not the outward ladder.
+     */
+    struct EmpyreanLadderMerge *ladder_merges;
+    uintptr_t num_ladder_merges;
+    /**
+     * The two-law comparison an Auto fit ran. Null when none ran.
+     */
+    struct EmpyreanNonGravModelComparison *non_grav_model_comparison;
+    /**
+     * What the arc-truncation policy read, tried and delivered. Null when
+     * the policy never looked, which is not "the fit abandoned nothing".
+     */
+    struct EmpyreanTruncationEscalation *truncation_escalation;
+    /**
+     * The other law's converged fit, retained when the two-law comparison
+     * ran and both laws converged. A whole result, itself without an
+     * alternate. Null when no comparison ran, when it was refused, and when
+     * the second fit failed.
+     */
+    struct EmpyreanODResult *alternate_law_fit;
+    /**
+     * One entry per reason at least one fitted optical row was not debiased
+     * for, with its row count. Owned by the result; null with
+     * `num_not_debiased_counts == 0` when every fitted optical row was debiased.
+     */
+    struct EmpyreanNotDebiasedCount *not_debiased_counts;
+    uintptr_t num_not_debiased_counts;
+    /**
+     * Number of Δv corrections on the thrust record of the orbit this fit
+     * returns (`0..=EMPYREAN_MAX_THRUST_SEGMENTS`); 0 when the orbit carries
+     * no thrust record. The arcs themselves are the caller's and are not
+     * repeated: they are not changed by a fit.
+     */
+    uintptr_t n_orbit_dv_corrections;
+    /**
+     * The returned record's Δv corrections in au/day, one row per segment in
+     * the orbit's declared order, stated in `dv_frame`. A segment the fit
+     * solved holds the solved correction; any other holds the correction as
+     * the caller gave it. Rows past `n_orbit_dv_corrections` are NaN.
+     */
+    double orbit_dv_corrections[EMPYREAN_MAX_THRUST_SEGMENTS][3];
+};
+
+/**
+ * One other solution the initial orbit's window held, flown through the
+ * whole arc ([`EmpyreanODObjectResult::alternate_solutions`]).
+ *
+ * Which fields are live depends on `outcome`; the others are poisoned
+ * (NaN reals, null pointers, `result` NaN-poisoned as on a failed
+ * object), never a plausible zero.
+ */
+struct EmpyreanAlternateSolution {
+    /**
+     * The candidate's index in the initial-orbit candidate list.
+     */
+    uint64_t candidate;
+    /**
+     * `EMPYREAN_ALTERNATE_OUTCOME_*`.
+     */
+    int32_t outcome;
+    /**
+     * Delivered only: this fit's chi-square minus the delivered fit's
+     * (may be +infinity); NaN otherwise.
+     */
+    double delta_chi2;
+    /**
+     * Same-solution only: squared distance to the matched fit in weighted
+     * observation space; NaN otherwise.
+     */
+    double distance2;
+    /**
+     * Delivered only: the candidate's own fit; NaN-poisoned otherwise.
+     */
+    struct EmpyreanODResult result;
+    /**
+     * Refused only: the cold start's error message; null otherwise.
+     */
+    char *error;
+    /**
+     * Refused only: the `EMPYREAN_OD_ERROR_*` code of the refusal;
+     * `EMPYREAN_OD_ERROR_NONE` otherwise.
+     */
+    int32_t od_error_code;
+};
+
+/**
+ * The typed cause of an initial-orbit failure. See the
+ * `EMPYREAN_IOD_ERROR_*` codes for which slots each code fills; every
+ * slot a code does not fill reads not-applicable. `text` and `text_b` are
+ * owned by the parent table and freed by [`empyrean_determine_results_free`].
+ */
+struct EmpyreanIodError {
+    /**
+     * `EMPYREAN_IOD_ERROR_*`.
+     */
+    int32_t code;
+    /**
+     * `EMPYREAN_SEED_GATE_QUANTITY_*`; -1 when not applicable.
+     */
+    int32_t quantity;
+    /**
+     * `EMPYREAN_IOD_FAMILY_*` expected; -1 when not applicable.
+     */
+    int32_t family_expected;
+    /**
+     * `EMPYREAN_IOD_FAMILY_*` found; -1 when not applicable.
+     */
+    int32_t family_found;
+    /**
+     * `EMPYREAN_IOD_SOLVER_*`; -1 when not applicable.
+     */
+    int32_t solver;
+    /**
+     * `EMPYREAN_OD_ERROR_*` of a refused request; `EMPYREAN_OD_ERROR_NONE`
+     * otherwise.
+     */
+    int32_t nested_od_error_code;
+    /**
+     * An origin as a NAIF id.
+     */
+    int32_t origin_a;
+    /**
+     * An origin as a NAIF id.
+     */
+    int32_t origin_b;
+    /**
+     * An origin as a NAIF id.
+     */
+    int32_t origin_c;
+    /**
+     * A count; `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+     */
+    uint64_t count_a;
+    /**
+     * A count; `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+     */
+    uint64_t count_b;
+    /**
+     * A count; `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+     */
+    uint64_t count_c;
+    /**
+     * A real; NaN when not applicable.
+     */
+    double real_a;
+    /**
+     * A real; NaN when not applicable.
+     */
+    double real_b;
+    /**
+     * A real; NaN when not applicable.
+     */
+    double real_c;
+    /**
+     * A real; NaN when not applicable.
+     */
+    double real_d;
+    /**
+     * A real; NaN when not applicable.
+     */
+    double real_e;
+    /**
+     * A text; null when not applicable.
+     */
+    char *text;
+    /**
+     * A second text; null when not applicable.
+     */
+    char *text_b;
+};
+
+/**
+ * The typed cause of a failed determination beyond its message. Every failed
+ * slot carries its core category in `category` (`-1` invalid argument, `-2`
+ * missing data, `-3` transform, `-4` convergence, `-5` I/O,
+ * [`EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED`]); `code` names the failures that
+ * carry fields of their own. Every slot a code does not fill reads
+ * not-applicable. The texts are owned by the parent table and freed by
+ * [`empyrean_determine_results_free`].
+ */
+struct EmpyreanOdErrorDetail {
+    /**
+     * `EMPYREAN_OD_DETAIL_*`.
+     */
+    int32_t code;
+    /**
+     * The failure's category: [`EMPYREAN_ERROR_CATEGORY_NONE`] when the slot
+     * was delivered, else `-1` to `-5` or
+     * [`EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED`].
+     */
+    int32_t category;
+    /**
+     * A row index in the caller's rows; `EMPYREAN_COUNT_NOT_APPLICABLE` when
+     * not applicable.
+     */
+    uint64_t row;
+    /**
+     * A row's observation id; null when not applicable or the row has none.
+     */
+    char *obs_id;
+    /**
+     * A row's MPC station code; null when not applicable.
+     */
+    char *obs_code;
+    /**
+     * A row's stated ADES `mode`; null when not applicable or the row states
+     * none.
+     */
+    char *mode;
+    /**
+     * The failure's own message, set when the category is unrecognised (and
+     * for [`EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED`]); null otherwise.
+     */
+    char *message;
+    /**
+     * The orbit a flight refusal names; null when not applicable.
+     */
+    char *orbit_id;
+    /**
+     * The flight a refusal names, e.g. `output epoch propagation`; null when
+     * not applicable.
+     */
+    char *stage;
+    /**
+     * The epoch the flight was asked for (MJD TDB); NaN when not applicable.
+     */
+    double epoch_mjd_tdb;
+    /**
+     * The epoch of the event that refuses the row (the impact, the egress or
+     * the split; MJD TDB); NaN when not applicable.
+     */
+    double event_epoch_mjd_tdb;
+    /**
+     * The body struck or left, as its name; null when not applicable.
+     */
+    char *body_origin;
+    /**
+     * A struck component's position in its split;
+     * `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+     */
+    uint64_t component;
+    /**
+     * A struck component's periapsis altitude above the solid surface (km);
+     * NaN when not applicable.
+     */
+    double periapsis_altitude_km;
+    /**
+     * For [`EMPYREAN_OD_DETAIL_OUTPUT_EPOCH_TRANSPORT`]: the `EMPYREAN_OD_DETAIL_*`
+     * code of the cause; `EMPYREAN_OD_DETAIL_NONE` otherwise.
+     */
+    int32_t source_code;
+    /**
+     * For [`EMPYREAN_OD_DETAIL_SAMPLED_COVARIANCE_AS_PRIOR`]: the covariance
+     * kind of the refused prior (`EMPYREAN_COVARIANCE_KIND_*`); `-1` otherwise.
+     */
+    int32_t kind;
+    /**
+     * For [`EMPYREAN_OD_DETAIL_OUTPUT_EPOCH_TRANSPORT`]: the date asked (MJD
+     * TDB); NaN otherwise.
+     */
+    double target_epoch_mjd_tdb;
 };
 
 /**
@@ -6623,10 +12019,10 @@ struct EmpyreanODResult {
  *
  * Exactly one of the two payloads is live, selected by `delivered`:
  *
- * - `delivered == 1` — `result` is a fully populated
+ * - `delivered == 1`: `result` is a fully populated
  *   [`EmpyreanODResult`], `error` is null and `error_code` is
  *   [`EMPYREAN_OD_FAILURE_NONE`].
- * - `delivered == 0` — this object's fit failed. `error` carries the
+ * - `delivered == 0`: this object's fit failed. `error` carries the
  *   engine's message and `error_code` classifies it
  *   (`EMPYREAN_OD_FAILURE_*`). **`result` is NaN-poisoned**: every
  *   `f64` is NaN, every pointer null, every count 0, and every
@@ -6634,7 +12030,7 @@ struct EmpyreanODResult {
  *   forgets to check `delivered` gets an obviously invalid record
  *   rather than a plausible all-zero fit.
  *
- * A failed object never aborts the batch — the other objects are still
+ * A failed object never aborts the batch; the other objects are still
  * fitted and delivered.
  *
  * `object_id` and `error` are owned by the parent table and freed by
@@ -6667,8 +12063,8 @@ struct EmpyreanODObjectResult {
     int32_t error_code;
     /**
      * The specific differential-correction error behind an
-     * [`EMPYREAN_OD_FAILURE_OD`] failure — one of the
-     * `EMPYREAN_OD_ERROR_*` codes — delivered beside the failure KIND in
+     * [`EMPYREAN_OD_FAILURE_OD`] failure (one of the
+     * `EMPYREAN_OD_ERROR_*` codes) delivered beside the failure KIND in
      * [`error_code`](Self::error_code). [`EMPYREAN_OD_ERROR_NONE`] (0)
      * when `delivered == 1`, when the failure kind is not
      * [`EMPYREAN_OD_FAILURE_OD`], or when the OD-bucket failure is a
@@ -6676,10 +12072,31 @@ struct EmpyreanODObjectResult {
      * message still carries the detail).
      */
     int32_t od_error_code;
+    /**
+     * The other solutions the initial orbit's window held, flown through
+     * the whole arc: delivered, the same orbit as another, or refused.
+     * Meaningful only when `delivered == 1`. Null with
+     * `num_alternate_solutions == 0` when the window held one solution.
+     */
+    struct EmpyreanAlternateSolution *alternate_solutions;
+    uintptr_t num_alternate_solutions;
+    /**
+     * The typed cause of an initial-orbit failure: meaningful when
+     * `error_code == EMPYREAN_OD_FAILURE_IOD`; `EMPYREAN_IOD_ERROR_NONE`
+     * (and every other slot not-applicable) otherwise. Appended last, so no
+     * earlier field moves.
+     */
+    struct EmpyreanIodError iod_error;
+    /**
+     * The failure's core category and, for the failures that carry fields of
+     * their own, the typed fields. Meaningful when `delivered == 0`; the
+     * not-applicable record otherwise. Appended last.
+     */
+    struct EmpyreanOdErrorDetail od_detail;
 };
 
 /**
- * Result table of a batch [`empyrean_determine`] — one
+ * Result table of a batch [`empyrean_determine`], one
  * [`EmpyreanODObjectResult`] per ADES object found in the
  * observations, in ascending `object_id` order.
  *
@@ -6687,7 +12104,7 @@ struct EmpyreanODObjectResult {
  * observation set produces the same table regardless of how the rows
  * were interleaved, and so a caller can bisect for an object.
  *
- * Release with [`empyrean_determine_results_free`] — including when
+ * Release with [`empyrean_determine_results_free`], including when
  * `empyrean_determine` returned
  * [`EMPYREAN_DETERMINE_NONE_DELIVERED`], which still populates the
  * table.
@@ -6722,12 +12139,26 @@ struct EmpyreanEvaluateResult {
     struct EmpyreanObservationResult *observations;
     uintptr_t num_observations;
     struct EmpyreanResidualSummary summary;
+    /**
+     * What the evaluation warns about, typed: the entry conversion of the
+     * orbit and the check of its thrust record, which an evaluation used to
+     * drop. Owned by the result; null with `num_od_warnings == 0` when none.
+     */
+    struct EmpyreanODWarning *od_warnings;
+    uintptr_t num_od_warnings;
+    /**
+     * One entry per reason a fitted optical row was not debiased, with its
+     * row count. Owned by the result; null with
+     * `num_not_debiased_counts == 0` when every row was debiased.
+     */
+    struct EmpyreanNotDebiasedCount *not_debiased_counts;
+    uintptr_t num_not_debiased_counts;
 };
 
 /**
  * One entry of the kernel-identity manifest captured by a handle.
  *
- * Names the provenance of each loaded data file — never any tuning
+ * Names the provenance of each loaded data file, never any tuning
  * rationale. Free the owning [`EmpyreanSystemDescription`] with
  * [`empyrean_builtsystem_description_free`]; do not free these fields
  * individually.
@@ -6766,9 +12197,9 @@ struct EmpyreanKernelRecord {
  * A reproducibility summary of a handle's frozen force model plus its
  * captured kernel-identity manifest.
  *
- * Populated in full by [`empyrean_builtsystem_describe`] — every field
+ * Populated in full by [`empyrean_builtsystem_describe`], every field
  * reflects the assembled system; nothing is defaulted. Names the citable
- * menu (tier, frame, GR, perturbers, BPC, kernel hashes) — never selection
+ * menu (tier, frame, GR, perturbers, BPC, kernel hashes), never selection
  * logic or tuning rationale. Release the heap-owned arrays with
  * [`empyrean_builtsystem_description_free`].
  */
@@ -6820,6 +12251,241 @@ struct EmpyreanSystemDescription {
 };
 
 /**
+ * Per-observatory assumptions: astrometric σ + observability filters.
+ *
+ * # Which filters this ABI applies
+ *
+ * [`empyrean_evaluate_plan`] is the only exported function that reads
+ * this struct, and it consults **two** of the four filters below:
+ * `max_apparent_mag` and `min_elongation_deg`, the site-invariant pair.
+ * A candidate's `observable` flag is their conjunction and nothing
+ * else. In practice only the elongation test can fire, because the
+ * target's absolute magnitude does not reach the planner on this entry
+ * point, so the magnitude test passes vacuously.
+ *
+ * [`min_elevation_deg`](EmpyreanObservatoryConfig::min_elevation_deg)
+ * and
+ * [`max_sun_altitude_deg`](EmpyreanObservatoryConfig::max_sun_altitude_deg)
+ * are marshaled across this boundary in full: they reach the engine's
+ * own observatory config with the values set here, but the gates that
+ * read them belong to the engine's **visibility survey**, which this
+ * ABI does not export. Setting either therefore changes no number
+ * `empyrean_evaluate_plan` returns, on any release of this ABI so far.
+ * They ride the struct now so that exposing the survey later needs no
+ * further break, and it is said here rather than left to be discovered:
+ * a plan whose candidates are `observable` may still include epochs at
+ * which the target is under that site's horizon or the sky above it is
+ * bright.
+ */
+struct EmpyreanObservatoryConfig {
+    /**
+     * MPC observatory code (null-terminated UTF-8).
+     */
+    const char *obs_code;
+    /**
+     * 1σ (RA·cosδ) astrometric uncertainty (arcsec).
+     */
+    double sigma_ra_arcsec;
+    /**
+     * 1σ Dec astrometric uncertainty (arcsec).
+     */
+    double sigma_dec_arcsec;
+    /**
+     * Limiting apparent magnitude.
+     */
+    double max_apparent_mag;
+    /**
+     * Minimum solar elongation (degrees).
+     */
+    double min_elongation_deg;
+    /**
+     * Minimum geometric elevation of the target above the site's local
+     * horizon, in degrees.
+     *
+     * The elevation is \\( h = \arcsin(\hat{u} \cdot \hat{s}) \\), with
+     * \\(\hat{u}\\) the site's geodetic zenith and \\(\hat{s}\\) the
+     * apparent, light-time- and aberration-corrected, topocentric
+     * direction to the target. **Atmospheric refraction is ignored**:
+     * near the horizon refraction lifts a source by roughly
+     * \\(0.5°\\), and the error falls below \\(0.1°\\) by
+     * \\(h \approx 10°\\).
+     *
+     * `0.0`, the zero-init value, is the geometric horizon, which is
+     * also the engine's default. That is the least-opinionated
+     * statement the geometry can make, *not* an observing
+     * recommendation: airmass at \\(h = 0°\\) is \\(\approx 38\\), and
+     * real programs cut between \\(20°\\) and \\(30°\\). The site's own
+     * pointing or airmass limit is the value to carry here, e.g.
+     * `30.0` for airmass \\(\le 2\\).
+     *
+     * **No exported entry point applies it.** The value is marshaled
+     * into the engine's observatory config, but the elevation gate that
+     * reads it lives in the visibility survey this ABI does not export;
+     * [`empyrean_evaluate_plan`] consults the site-invariant pair
+     * alone. See the struct-level docs.
+     */
+    double min_elevation_deg;
+    /**
+     * 1 when [`max_sun_altitude_deg`](Self::max_sun_altitude_deg)
+     * carries a darkness threshold; 0 to take the engine's default of
+     * −18° (astronomical twilight).
+     *
+     * This axis needs the switch and
+     * [`min_elevation_deg`](Self::min_elevation_deg) does not, for one
+     * reason: `0.0` is a legal and meaningful solar altitude (the Sun's
+     * centre on the geometric horizon), so a zero-init struct read as a
+     * literal `0.0` would quietly plan a campaign in daylight. The
+     * elevation default *is* `0.0`, so its zero-init value is already
+     * the engine's.
+     */
+    uint8_t has_max_sun_altitude_deg;
+    /**
+     * Solar altitude at or below which the site counts as dark, in
+     * degrees. Only read when
+     * [`has_max_sun_altitude_deg`](Self::has_max_sun_altitude_deg) is 1.
+     *
+     * Built from the same site zenith as `min_elevation_deg`, against
+     * the **geometric** topocentric direction to the Sun: no
+     * light-time, aberration or refraction correction, each of which is
+     * a few tens of arcseconds at most against a threshold that
+     * operates on degrees.
+     *
+     * The standard conventions are civil (\\(-6°\\)), nautical
+     * (\\(-12°\\)) and astronomical (\\(-18°\\), the engine default,
+     * where the sky background has fallen to its dark-time floor).
+     * Because refraction is ignored, `0.0` means the Sun's *centre* on
+     * the geometric horizon, about \\(0.83°\\) later than visible
+     * sunset. A value above \\(+90°\\) disables the darkness gate.
+     *
+     * **No exported entry point applies it**, on the same terms as
+     * [`min_elevation_deg`](Self::min_elevation_deg): the value reaches
+     * the engine's observatory config, and the darkness gate that reads
+     * it belongs to the unexported visibility survey. See the
+     * struct-level docs.
+     */
+    double max_sun_altitude_deg;
+    /**
+     * 1 when the four twilight thresholds below carry caller values; 0 to
+     * take the engine's defaults (−0.833° / −6° / −12° / −18°).
+     *
+     * A single switch gates all four because they are validated as a
+     * **group**: the engine refuses a set that does not strictly descend
+     * (sunset > civil > nautical > astronomical). A zero-init struct
+     * (`memset(0)`) would read `0, 0, 0, 0`, which is not strictly
+     * descending and would be refused, so, exactly as
+     * [`has_max_sun_altitude_deg`](Self::has_max_sun_altitude_deg) guards
+     * the darkness gate against a literal `0.0`, this switch lets a
+     * zero-init struct resolve to the engine's own defaults rather than to
+     * an invalid all-zero set. These thresholds structure the [night
+     * product](empyrean_compute_visibility) only; per-epoch darkness still
+     * gates on [`max_sun_altitude_deg`](Self::max_sun_altitude_deg).
+     */
+    uint8_t has_twilight_thresholds;
+    /**
+     * Sun altitude (degrees) that opens/closes the observable night on the
+     * refraction-corrected visible horizon (sunset/sunrise). Default
+     * `-0.833`, the Sun's upper limb on the apparent horizon. Read only
+     * when [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
+     */
+    double sunset_sun_altitude_deg;
+    /**
+     * Sun altitude (degrees) for civil twilight. Default `-6.0`. Read only
+     * when [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
+     */
+    double civil_twilight_sun_altitude_deg;
+    /**
+     * Sun altitude (degrees) for nautical twilight. Default `-12.0`. Read
+     * only when [`has_twilight_thresholds`](Self::has_twilight_thresholds)
+     * is 1.
+     */
+    double nautical_twilight_sun_altitude_deg;
+    /**
+     * Sun altitude (degrees) for astronomical twilight. Default `-18.0`:
+     * the same convention as the darkness gate's default, but an
+     * independent night-structure threshold. Read only when
+     * [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
+     */
+    double astronomical_twilight_sun_altitude_deg;
+    /**
+     * 1 when [`explicit_anchor_utc_mjd_tdb`](Self::explicit_anchor_utc_mjd_tdb)
+     * carries a caller-supplied anchor epoch; 0 for the three site-derived
+     * anchors only.
+     */
+    uint8_t has_explicit_anchor_utc;
+    /**
+     * Caller-supplied epoch (MJD, TDB) for the
+     * `EMPYREAN_ANCHOR_POLICY_EXPLICIT_UTC` anchor: every night whose
+     * noon-to-noon span contains it also carries an explicit anchor there,
+     * with the circumstances read off the ephemeris row. Read only when
+     * [`has_explicit_anchor_utc`](Self::has_explicit_anchor_utc) is 1.
+     */
+    double explicit_anchor_utc_mjd_tdb;
+};
+
+/**
+ * Planning configuration: force model, integration tolerance, the
+ * per-observatory astrometric assumptions, and threading.
+ */
+struct EmpyreanPlanningConfig {
+    /**
+     * Force-model tier: 0 = Approximate, 1 = Basic, 2 = Standard.
+     */
+    int32_t force_model;
+    /**
+     * GR15 integration tolerance (relative b6). 0.0 → the distribution
+     * GR15 default `EMPYREAN_DEFAULT_GR15_EPSILON` (1e-7).
+     */
+    double epsilon;
+    /**
+     * Per-observatory config array.
+     */
+    const struct EmpyreanObservatoryConfig *observatories;
+    /**
+     * Number of entries in `observatories`.
+     */
+    uintptr_t num_observatories;
+    /**
+     * Threads for batch operations; -1 = all CPUs.
+     */
+    int32_t num_threads;
+    /**
+     * Uncertainty method for the covariance fold: the same flat tag +
+     * per-variant parameter carrier the propagation config uses
+     * ([`EmpyreanUncertaintyMethod`](crate::propagate::EmpyreanUncertaintyMethod)).
+     * A zero-initialized struct selects
+     * [`EMPYREAN_UNCERTAINTY_FIRST`](crate::propagate::EMPYREAN_UNCERTAINTY_FIRST),
+     * the single-linearization Gaussian fold every previous release of
+     * `empyrean_evaluate_plan` computed, so `memset(0)` is byte-identical
+     * to a pre-0.11.0 caller. The planning fold honours
+     * `FIRST` / `SECOND` / `SIGMA_POINT` / `MONTE_CARLO` / `AUTO`, each
+     * reported on [`EmpyreanPlanResult::resolved_method`] in the
+     * covariance-kind vocabulary; `MIXTURE` is refused by name.
+     */
+    struct EmpyreanUncertaintyMethod uncertainty_method;
+    /**
+     * Form the expansion index of the sky rows a planning call publishes (the
+     * visibility survey's and the plan's own ephemeris). 0 (the default) forms
+     * it only under `AUTO`, which always does; 1 forms it under every method,
+     * at the cost of one extra second-order propagation of the orbit. With 0
+     * a row of a method that propagates no curvature reads
+     * `EMPYREAN_EXPANSION_INDEX_NO_CURVATURE_PROPAGATED`. The switch never
+     * changes a delivered value. Appended last so no earlier offset moves.
+     */
+    uint8_t assess_expansion_validity;
+    /**
+     * How the plan weights a planned observation: the same preset-and-layers
+     * carrier an orbit-determination call takes
+     * ([`EmpyreanWeightingConfig`](crate::od::EmpyreanWeightingConfig)). The
+     * initialiser `empyrean_planning_config_default` sets the engine's own
+     * default, the empyrean weighting. A zero-initialized struct has
+     * `enabled = 0`, which is one uniform sigma on every candidate (1 arcsec
+     * unset), never a silent default. Appended last so no earlier offset
+     * moves.
+     */
+    struct EmpyreanWeightingConfig weighting;
+};
+
+/**
  * One impact-probability record emitted by
  * [`empyrean_compute_impact_probabilities`]. Mirrors
  * [`empyrean_core::impact::ImpactProbability`] flattened to primitives;
@@ -6835,7 +12501,7 @@ struct EmpyreanImpactProbability {
      */
     uint8_t method_tag;
     /**
-     * Owning C string — caller frees via `*_result_free`.
+     * Owning C string; caller frees via `*_result_free`.
      */
     char *orbit_id;
     char *object_id;
@@ -6844,10 +12510,20 @@ struct EmpyreanImpactProbability {
     double epoch_mjd_tdb;
     double miss_distance_au;
     double miss_distance_km;
+    /**
+     * The body's physical radius (au / km), not the gravitationally focused
+     * radius. The impact probability is computed against the focused
+     * radius, which `empyrean_compute_b_planes` reports as
+     * `effective_radius_km`.
+     */
     double effective_radius_au;
     double effective_radius_km;
     double sigma_distance_au;
     double sigma_distance_km;
+    /**
+     * The linear impact probability, on every row; a sigma-point row's own
+     * probability is `ip_sigma_point`.
+     */
     double ip_linear;
     double relative_velocity_au_day;
     /**
@@ -6893,21 +12569,28 @@ struct EmpyreanImpactProbability {
      */
     double impact_altitude_km;
     /**
-     * Half-width of the 95% binomial (normal-approximation) confidence
-     * interval on `ip_mc`: \\(1.96\sqrt{p(1-p)/n}\\). The interval is
-     * `ip_mc ± mc_confidence_interval`. NaN when the producing method
-     * was not Monte Carlo.
+     * Lower bound of the engine's two-sided 95% confidence interval on
+     * the probability of impact given a resolved draw, the quantity
+     * `ip_mc` estimates. It covers sampling error only and is not
+     * symmetric about `ip_mc`: it is exactly `0` when no draw impacted.
+     * NaN when the producing method was not Monte Carlo.
      */
-    double mc_confidence_interval;
+    double mc_interval_lo;
     /**
-     * Second-order corrected mean miss distance (AU),
+     * Upper bound of the interval whose lower bound is
+     * `mc_interval_lo`: exactly `1` when every resolved draw impacted.
+     * NaN when the producing method was not Monte Carlo.
+     */
+    double mc_interval_hi;
+    /**
+     * Second-order corrected mean miss distance (au),
      * \\(\mu_d = d_0 + \tfrac{1}{2}\mathrm{Tr}(H_d \Sigma_0)\\). On
      * Monte-Carlo rows carries the sample-mean miss distance instead.
      * NaN when the producing method computed neither.
      */
     double mean_distance_second_order_au;
     /**
-     * Second-order corrected 1σ miss-distance uncertainty (AU). NaN
+     * Second-order corrected 1σ miss-distance uncertainty (au). NaN
      * when the producing method carried no second-order derivatives.
      */
     double sigma_distance_second_order_au;
@@ -6937,17 +12620,89 @@ struct EmpyreanImpactProbability {
      * (matches `ip_agm` = NaN).
      */
     uint64_t agm_components;
+    /**
+     * The sigma-point method's own impact probability: the bivariate normal
+     * over the focused disc under the sigma-point moment on the b-plane.
+     * NaN on every row of another method, and on a sigma-point row the engine
+     * refused one for (`ip_linear` is then the only probability the row
+     * states, and it is the linear one). `ip_linear` is never the
+     * sigma-point probability.
+     */
+    double ip_sigma_point;
 };
 
 struct EmpyreanImpactProbabilitiesResult {
     struct EmpyreanImpactProbability *records;
     uintptr_t num_records;
+    /**
+     * Every typed warning the methods' runs raised, as `empyrean_propagate`
+     * delivers them (a record per warning, the orbit named as the caller
+     * named it). Owned by the result; freed with it. Null with
+     * `num_warnings == 0` when none.
+     */
+    struct EmpyreanPropagationWarning *warnings;
+    /**
+     * Length of `warnings`.
+     */
+    uintptr_t num_warnings;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method whose run raised each
+     * warning, parallel to `warnings` (same length). Null when there are
+     * none.
+     */
+    uint8_t *warning_method_tags;
+    /**
+     * What `Auto` decided, one record per input orbit for each method whose
+     * run was `Auto`, as `empyrean_propagate` delivers it in
+     * `auto_decisions` (the same record, with its windows). The records run
+     * method by method in the order of the call's `methods`, skipping every
+     * method that was not `Auto`, and within one method in input order:
+     * record `k` is the decision for input orbit `k % num_orbits`, and
+     * `auto_decision_method_tags[k]` is the method that made it.
+     * `num_auto_decisions` is `num_orbits` times the number of `Auto`
+     * methods. Null and 0 when no method was `Auto`. Owned by the result;
+     * freed with it.
+     */
+    struct EmpyreanAutoDecision *auto_decisions;
+    /**
+     * Length of `auto_decisions`.
+     */
+    uintptr_t num_auto_decisions;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,
+     * parallel to `auto_decisions` (same length). Null when there are none.
+     */
+    uint8_t *auto_decision_method_tags;
+    /**
+     * Why the rows of each `Auto` run carry the rung they do: one
+     * [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input
+     * orbit for each `Auto` method (the call asks one epoch, so an orbit has
+     * one row), in exactly the order of `auto_decisions`: basis `k` is the
+     * row basis of decision `k`, so of input orbit `k % num_orbits` under
+     * `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals
+     * `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by
+     * the result; freed with it.
+     */
+    struct EmpyreanAutoRowBasis *auto_row_bases;
+    /**
+     * Length of `auto_row_bases`.
+     */
+    uintptr_t num_auto_row_bases;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,
+     * parallel to `auto_row_bases` (same length). Null when there are none.
+     */
+    uint8_t *auto_row_basis_method_tags;
 };
 
 /**
  * One B-plane breakdown emitted by [`empyrean_compute_b_planes`].
  * Mirrors [`empyrean_core::impact::BPlaneData`] flattened to primitives.
  * Nullable f64 fields use NaN sentinels.
+ *
+ * The plane is the Kizner plane: \\(\hat T\\) in the ecliptic J2000 plane
+ * toward decreasing celestial longitude, \\(\hat R\\) toward decreasing
+ * celestial latitude (south), \\(\hat S\\) along the incoming asymptote.
  */
 struct EmpyreanBPlane {
     /**
@@ -6955,7 +12710,18 @@ struct EmpyreanBPlane {
      */
     uint8_t method_tag;
     /**
-     * Owning C string — caller frees via `*_result_free`.
+     * Whether the row's uncertainty is delivered: one of the
+     * `EMPYREAN_BPLANE_UNCERTAINTY_*` codes.
+     */
+    uint8_t uncertainty_status;
+    /**
+     * Identifier of the orbit this row belongs to, exactly as passed in
+     * `EmpyreanOrbit.orbit_id`. Owning C string; freed by
+     * `empyrean_compute_b_planes_result_free`.
+     */
+    char *orbit_id;
+    /**
+     * Owning C string; caller frees via `*_result_free`.
      */
     char *body;
     double epoch_mjd_tdb;
@@ -6963,6 +12729,12 @@ struct EmpyreanBPlane {
     double b_dot_r_km;
     double b_mag_km;
     double v_inf_km_s;
+    /**
+     * The radius `|B|` is compared against (km): on the asymptotic plane
+     * the gravitationally focused radius
+     * `R_eff^2 = R^2 (1 + v_esc^2 / v_inf^2)`, on a periapsis plane the
+     * physical radius.
+     */
     double effective_radius_km;
     double body_radius_km;
     /**
@@ -6974,11 +12746,85 @@ struct EmpyreanBPlane {
     double semi_minor_3sig_km;
     double ellipse_angle_rad;
     double ip_linear;
+    /**
+     * Why the plane carries no uncertainty: one of the
+     * `EMPYREAN_PLANE_REFUSAL_*` codes, `EMPYREAN_PLANE_REFUSAL_NONE` (0)
+     * when the uncertainty is delivered.
+     */
+    int32_t plane_refusal;
+    /**
+     * The disc refusal a `plane_refusal` of plane unavailable, second-order
+     * refused or nominal plane nests: an `EMPYREAN_DISC_REFUSAL_*` code, else
+     * `EMPYREAN_DISC_REFUSAL_NOT_APPLICABLE` (-1).
+     */
+    int32_t plane_disc_refusal;
+    /**
+     * The engine's text of the refusal; null when `plane_refusal` is 0.
+     * Owning C string; freed by `empyrean_compute_b_planes_result_free`.
+     */
+    char *plane_refusal_message;
 };
 
 struct EmpyreanBPlanesResult {
     struct EmpyreanBPlane *records;
     uintptr_t num_records;
+    /**
+     * Every typed warning the methods' runs raised, as `empyrean_propagate`
+     * delivers them. Owned by the result; freed with it.
+     */
+    struct EmpyreanPropagationWarning *warnings;
+    /**
+     * Length of `warnings`.
+     */
+    uintptr_t num_warnings;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method whose run raised each
+     * warning, parallel to `warnings` (same length). Null when there are
+     * none.
+     */
+    uint8_t *warning_method_tags;
+    /**
+     * What `Auto` decided, one record per input orbit for each method whose
+     * run was `Auto`, as `empyrean_propagate` delivers it in
+     * `auto_decisions` (the same record, with its windows). The records run
+     * method by method in the order of the call's `methods`, skipping every
+     * method that was not `Auto`, and within one method in input order:
+     * record `k` is the decision for input orbit `k % num_orbits`, and
+     * `auto_decision_method_tags[k]` is the method that made it.
+     * `num_auto_decisions` is `num_orbits` times the number of `Auto`
+     * methods. Null and 0 when no method was `Auto`. Owned by the result;
+     * freed with it.
+     */
+    struct EmpyreanAutoDecision *auto_decisions;
+    /**
+     * Length of `auto_decisions`.
+     */
+    uintptr_t num_auto_decisions;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each decision,
+     * parallel to `auto_decisions` (same length). Null when there are none.
+     */
+    uint8_t *auto_decision_method_tags;
+    /**
+     * Why the rows of each `Auto` run carry the rung they do: one
+     * [`EmpyreanAutoRowBasis`](crate::auto::EmpyreanAutoRowBasis) per input
+     * orbit for each `Auto` method (the call asks one epoch, so an orbit has
+     * one row), in exactly the order of `auto_decisions`: basis `k` is the
+     * row basis of decision `k`, so of input orbit `k % num_orbits` under
+     * `auto_row_basis_method_tags[k]`. `num_auto_row_bases` equals
+     * `num_auto_decisions`. Null and 0 when no method was `Auto`. Owned by
+     * the result; freed with it.
+     */
+    struct EmpyreanAutoRowBasis *auto_row_bases;
+    /**
+     * Length of `auto_row_bases`.
+     */
+    uintptr_t num_auto_row_bases;
+    /**
+     * The `EMPYREAN_UNCERTAINTY_*` tag of the method behind each basis,
+     * parallel to `auto_row_bases` (same length). Null when there are none.
+     */
+    uint8_t *auto_row_basis_method_tags;
 };
 
 /**
@@ -6996,7 +12842,7 @@ struct EmpyreanBPlanesResult {
  * triangle, and [`empyrean_orbits_batch_free`] releases it with
  * everything else. That is the opposite of the same field on an
  * `EmpyreanOrbit` you **build**, where the triangle is caller-owned and
- * merely borrowed for the call — the identical asymmetry `orbit_id`
+ * merely borrowed for the call, the identical asymmetry `orbit_id`
  * already has. A caller re-feeding a read orbit into a propagate/OD call
  * before freeing the batch may pass the joint straight through; one that
  * frees the batch first must copy the triangle.
@@ -7032,7 +12878,7 @@ struct EmpyreanOrbitBatch {
  * channel emits, so the file the CLI writes and the table the Python
  * API returns describe a fit with the same column names.
  *
- * A failed object still gets a row — that is the point of the table.
+ * A failed object still gets a row; that is the point of the table.
  * Its numeric columns are NaN (never 0.0, which would read as a
  * measurement), its `_ok` booleans are false, and `error` carries the
  * reason. `status` is `"delivered"` or `"failed"`.
@@ -7093,6 +12939,311 @@ struct EmpyreanFitSummary {
      * Failure message. Null on a delivered object.
      */
     const char *error;
+    /**
+     * Warnings the fit raised: a count on a delivered object, `-1` on a
+     * failed one (it has no fit to warn about). Never 0 for "unknown".
+     */
+    int64_t n_warnings;
+    /**
+     * The fit's warning messages joined with `"; "`. Null when the object
+     * failed or raised none.
+     */
+    const char *warnings;
+    /**
+     * Other solutions the initial orbit's window held (see
+     * `EmpyreanAlternateSolution`): a count on a delivered object whose
+     * path looked for them (0 means none found), `-1` otherwise.
+     */
+    int64_t n_alternate_solutions;
+    /**
+     * The test that decided whether the fit was delivered with its
+     * non-gravitational coefficients solved (`"capped_likelihood_ratio"` or
+     * `"wald"`). Null when no wider fit was judged and on a failed object.
+     */
+    const char *non_grav_significance_test;
+    /**
+     * That test's statistic; NaN when none was judged or it could not be
+     * formed.
+     */
+    double non_grav_significance_statistic;
+    /**
+     * The statistic's critical value; NaN when none was judged.
+     */
+    double non_grav_significance_critical;
+    /**
+     * What the delivered fit did with the supplied prior (`"unused"`,
+     * `"applied"` or `"dropped_as_inconsistent"`). Null on a failed object.
+     */
+    const char *prior_outcome;
+    /**
+     * The removal schedule the rejection ran (`"not_run"`, `"worst_first"`
+     * or `"simultaneous"`). Null on a failed object.
+     */
+    const char *rejection_schedule;
+    /**
+     * Trials on which the geodesic-acceleration correction was declined: a
+     * count on a delivered object (0 means never), `-1` on a failed one.
+     */
+    int64_t n_geodesic_declines;
+    /**
+     * Nuisance parameters of the fit: a count on a delivered object (0
+     * means the fit has none), `-1` on a failed one.
+     */
+    int64_t n_nuisance_columns;
+    /**
+     * TT minus UT1 correlation windows the arc touches: a count on a
+     * delivered object (0 means no row read the model), `-1` on a failed
+     * one.
+     */
+    int64_t n_tt_minus_ut1_offsets;
+    /**
+     * The coverage the fit kept (0 to 1); NaN on a failed object.
+     */
+    double kept_coverage;
+    /**
+     * The least coverage the gate required; NaN on a failed object.
+     */
+    double kept_coverage_threshold;
+    /**
+     * The residual gates alone passed.
+     */
+    uint8_t residuals_acceptable;
+    /**
+     * The rows kept cover enough of the submitted arc.
+     */
+    uint8_t kept_coverage_ok;
+    /**
+     * The capture check of the captured-object model (`"bound"`,
+     * `"not_bound"` or `"failed"`). Null when the fit ran no selection and
+     * on a failed object.
+     */
+    const char *non_grav_capture;
+    /**
+     * The model the selection delivered (`"gravity_only"` or `"radial"`).
+     * Null when the fit ran no selection and on a failed object.
+     */
+    const char *non_grav_delivered_model;
+    /**
+     * Radiation-pressure coefficient times area over mass the delivered A1
+     * implies (m^2/kg); NaN when the fit has none.
+     */
+    double cr_area_to_mass;
+    /**
+     * Its one-sigma uncertainty; NaN when the fit has none.
+     */
+    double cr_area_to_mass_sigma;
+    /**
+     * The published table the fit's station rules came from (`"custom"`,
+     * `"vfcc2017"` or `"empyrean"`); null on a failed object.
+     */
+    const char *weighting_table;
+    /**
+     * How a rule's sigma combined with a stated one (`"default_only"`,
+     * `"floor"` or `"replace"`); null on a failed object.
+     */
+    const char *sigma_policy;
+    /**
+     * The law the nights were deweighted by (`"vfcc2017"` or
+     * `"full_batch"`); null when the chain had no nightly layer and on a
+     * failed object.
+     */
+    const char *nightly_scheme;
+    /**
+     * The rows the nightly law covered (`"every_row"` or `"ccd_rows"`);
+     * null as above.
+     */
+    const char *nightly_scope;
+    /**
+     * The gap (days) that separated two nights; NaN as above.
+     */
+    double nightly_gap_days;
+    /**
+     * The outlier rejection that ran (`"adaptive"`, `"cmc2003"`,
+     * `"blunder"`, or `"off"`); null on a failed object.
+     */
+    const char *rejection;
+    /**
+     * How the delivered orbit was produced: `"solved"` at the date asked or
+     * `"transported"` (the engine's flight of the posterior to it); null on
+     * a failed object.
+     */
+    const char *delivery;
+    /**
+     * The epoch the fit was solved at (MJD TDB); NaN on a failed object.
+     */
+    double fit_epoch_mjd_tdb;
+    /**
+     * The covariance kind a transported row carries (`"linear"`,
+     * `"second_order"`, `"sigma_point"`, `"monte_carlo"`, `"mixture"`); null
+     * when solved and on a failed object.
+     */
+    const char *transport_kind;
+    /**
+     * Why an `Auto` transported row carries its rung (the base rung's name);
+     * null under an explicit method, when solved, and on a failed object.
+     */
+    const char *transport_auto_basis;
+    /**
+     * What climbed an `Auto` transported row to Monte Carlo (`"row_verdict"`,
+     * `"component_verdict"` or `"rows_past_possible_destruction"`); null when it was
+     * certified and in the cases above.
+     */
+    const char *transport_climb;
+    /**
+     * The bodies of the encounters at which a transported posterior may have destroyed the
+     * object, as a JSON array of names; null when solved and on a failed object (a
+     * transported fit with no such encounter is `[]`).
+     */
+    const char *destruction_bodies;
+    /**
+     * Their epochs (MJD TDB), a JSON array of numbers; null as above.
+     */
+    const char *destruction_epochs_mjd_tdb;
+    /**
+     * Their destruction probabilities (the best estimates), a JSON array of numbers in
+     * [0, 1], `null` for a destruction probability that was not measured; null as
+     * above.
+     */
+    const char *destruction_probabilities;
+    /**
+     * Their upper bounds, the numbers a decision reads, a JSON array as
+     * `destruction_probabilities`; equal to it unless the object is captured, or an
+     * encounter's target-plane covariance is stretched so far that its determinant is
+     * rounding error and the bound also covers the minor axis the rounding hides.
+     * Null as above.
+     */
+    const char *destruction_probabilities_upper;
+    /**
+     * Where the delivered non-gravitational law came from (`"explicit"`,
+     * `"starting_orbit"`, `"fit_comparison"` or `"default"`); null when the
+     * fit carries no A1, A2, A3.
+     */
+    const char *non_grav_model_source;
+    /**
+     * The verdict of the two-law comparison (`"water_ice_decisive"`,
+     * `"inverse_square_decisive"`, `"not_decisive"`, `"refused"` or
+     * `"failed"`); null when none ran.
+     */
+    const char *non_grav_model_comparison;
+    /**
+     * The comparison's record as a JSON object (`verdict`,
+     * `summed_scaled_difference`, `threshold`, `reason`, `not_delivered`,
+     * `families`); null when none ran.
+     */
+    const char *non_grav_model_comparison_detail;
+    /**
+     * Undamped Gauss-Newton restarts the delivered fit took (0 is real);
+     * `-1` on a failed object.
+     */
+    int64_t gn_rescues;
+    /**
+     * Merges the outward ladder made before its first fit (0 is real); `-1`
+     * on a failed object.
+     */
+    int64_t n_ladder_merges;
+    /**
+     * The merges as a JSON array of objects (`[]` when none); null on a failed
+     * object.
+     */
+    const char *ladder_merges;
+    /**
+     * What came of the arc-truncation escalation (`"not_triggered"`,
+     * `"delivered"`, `"refused"` or `"failed"`); null when the policy never
+     * looked.
+     */
+    const char *truncation_escalation;
+    /**
+     * The escalation's record as a JSON object; null as above.
+     */
+    const char *truncation_escalation_detail;
+    /**
+     * The other law's converged fit as a JSON object (`converged`,
+     * `iterations`, `n_obs`, `n_selected`, `reduced_chi2`, `rms_ra_arcsec`,
+     * `rms_dec_arcsec`, `fit_acceptable`); null when the fit has none.
+     */
+    const char *alternate_law_fit;
+};
+
+/**
+ * One row of `nuisance_covariance`: a nuisance parameter of one orbit's
+ * fit, its row of the posterior nuisance covariance and its row of the
+ * cross with the solved parameters.
+ *
+ * The caller keeps ownership of every pointer; the writer copies.
+ */
+struct EmpyreanNuisanceCovarianceRow {
+    /**
+     * The orbit the fit belongs to. Never null.
+     */
+    const char *orbit_id;
+    /**
+     * The parameter's position in the fit's column order.
+     */
+    uint32_t column;
+    /**
+     * `EMPYREAN_NUISANCE_COLUMN_*`.
+     */
+    int32_t kind;
+    /**
+     * `EMPYREAN_NUISANCE_UNIT_*`.
+     */
+    int32_t unit;
+    /**
+     * The correlation window of a TT minus UT1 window column; -1 otherwise.
+     */
+    int64_t window_index;
+    /**
+     * The station of a station column; null otherwise.
+     */
+    const char *obs_code;
+    /**
+     * This parameter's row of the covariance over every parameter, in
+     * column order.
+     */
+    const double *cov_row;
+    uintptr_t num_cov_row;
+    /**
+     * This parameter's row of the cross with the solved parameters; empty
+     * (null, 0) on an evaluation.
+     */
+    const double *cov_solved;
+    uintptr_t num_cov_solved;
+};
+
+/**
+ * One row of `tt_minus_ut1_offsets`: a correlation window of one orbit's
+ * fit.
+ */
+struct EmpyreanTTMinusUT1OffsetRow {
+    /**
+     * The orbit the fit belongs to. Never null.
+     */
+    const char *orbit_id;
+    /**
+     * The window record, as the fit delivers it.
+     */
+    struct EmpyreanTTMinusUT1Offset offset;
+};
+
+/**
+ * The refusal of the most recent `empyrean_split_gaussian` call on this
+ * thread, as a code and its two numbers.
+ */
+struct EmpyreanSplitError {
+    /**
+     * One of the `EMPYREAN_SPLIT_ERROR_*` codes; `EMPYREAN_SPLIT_ERROR_NONE`
+     * (0) when the call did not refuse.
+     */
+    int32_t kind;
+    /**
+     * The `k` requested, set for `EMPYREAN_SPLIT_ERROR_K_ABOVE_LIBRARY`, else 0.
+     */
+    uint64_t k;
+    /**
+     * The widest split the library has, set for
+     * `EMPYREAN_SPLIT_ERROR_K_ABOVE_LIBRARY`, else 0.
+     */
+    uint64_t max;
 };
 
 /**
@@ -7111,7 +13262,7 @@ struct EmpyreanObserverResult {
  */
 struct EmpyreanPlannedObservation {
     /**
-     * Planned (receive, for radar) epoch — MJD, TDB.
+     * Planned (receive, for radar) epoch (MJD, TDB).
      */
     double epoch_mjd_tdb;
     /**
@@ -7132,7 +13283,7 @@ struct EmpyreanPlannedObservation {
     double optical_sigma_dec_arcsec;
     /**
      * Radar transmit dish preset: 0 = Goldstone DSS-14, 1 = Green Bank
-     * (receive-only), 2 = Arecibo (defunct — rejected loudly, never scheduled).
+     * (receive-only), 2 = Arecibo (defunct: rejected loudly, never scheduled).
      */
     uint8_t radar_transmit_station;
     /**
@@ -7144,11 +13295,11 @@ struct EmpyreanPlannedObservation {
      */
     uint8_t radar_mode;
     /**
-     * Waveform bandwidth (Hz) — sets the delay (range) σ.
+     * Waveform bandwidth (Hz): sets the delay (range) σ.
      */
     double radar_bandwidth_hz;
     /**
-     * Doppler frequency resolution (Hz) — sets the Doppler (range-rate) σ.
+     * Doppler frequency resolution (Hz): sets the Doppler (range-rate) σ.
      */
     double radar_freq_resolution_hz;
     /**
@@ -7181,219 +13332,20 @@ struct EmpyreanPlannedObservation {
      * Coherent integration time (s) for the link-budget SNR.
      */
     double radar_integration_s;
-};
-
-/**
- * Per-observatory assumptions: astrometric σ + observability filters.
- *
- * # Which filters this ABI applies
- *
- * [`empyrean_evaluate_plan`] is the only exported function that reads
- * this struct, and it consults **two** of the four filters below:
- * `max_apparent_mag` and `min_elongation_deg`, the site-invariant pair.
- * A candidate's `observable` flag is their conjunction and nothing
- * else. In practice only the elongation test can fire, because the
- * target's absolute magnitude does not reach the planner on this entry
- * point, so the magnitude test passes vacuously.
- *
- * [`min_elevation_deg`](EmpyreanObservatoryConfig::min_elevation_deg)
- * and
- * [`max_sun_altitude_deg`](EmpyreanObservatoryConfig::max_sun_altitude_deg)
- * are marshaled across this boundary in full — they reach the engine's
- * own observatory config with the values set here — but the gates that
- * read them belong to the engine's **visibility survey**, which this
- * ABI does not export. Setting either therefore changes no number
- * `empyrean_evaluate_plan` returns, on any release of this ABI so far.
- * They ride the struct now so that exposing the survey later needs no
- * further break, and it is said here rather than left to be discovered:
- * a plan whose candidates are `observable` may still include epochs at
- * which the target is under that site's horizon or the sky above it is
- * bright.
- */
-struct EmpyreanObservatoryConfig {
     /**
-     * MPC observatory code (null-terminated UTF-8).
+     * The star catalogue the observation will be reduced with, as its ADES
+     * `astCat` code (`"Gaia3"`, `"UCAC4"`). NULL = the engine's default
+     * catalogue (`"Gaia3"`), so a zero-initialized candidate is weighted as a
+     * Gaia 3 row; an empty string states no catalogue (the row is weighted as
+     * a fit weights a row that states none); a code the MPC list does not
+     * name is refused by name. Read only when `kind == 0`.
      */
-    const char *obs_code;
+    const char *optical_catalog;
     /**
-     * 1σ (RA·cosδ) astrometric uncertainty (arcsec).
+     * The MPC program code the observation is taken under, two characters
+     * (`"02"`). NULL or empty = none. Read only when `kind == 0`.
      */
-    double sigma_ra_arcsec;
-    /**
-     * 1σ Dec astrometric uncertainty (arcsec).
-     */
-    double sigma_dec_arcsec;
-    /**
-     * Limiting apparent magnitude.
-     */
-    double max_apparent_mag;
-    /**
-     * Minimum solar elongation (degrees).
-     */
-    double min_elongation_deg;
-    /**
-     * Minimum geometric elevation of the target above the site's local
-     * horizon, in degrees.
-     *
-     * The elevation is \\( h = \arcsin(\hat{u} \cdot \hat{s}) \\), with
-     * \\(\hat{u}\\) the site's geodetic zenith and \\(\hat{s}\\) the
-     * apparent — light-time- and aberration-corrected — topocentric
-     * direction to the target. **Atmospheric refraction is ignored**:
-     * near the horizon refraction lifts a source by roughly
-     * \\(0.5°\\), and the error falls below \\(0.1°\\) by
-     * \\(h \approx 10°\\).
-     *
-     * `0.0` — the zero-init value — is the geometric horizon, which is
-     * also the engine's default. That is the least-opinionated
-     * statement the geometry can make, *not* an observing
-     * recommendation: airmass at \\(h = 0°\\) is \\(\approx 38\\), and
-     * real programs cut between \\(20°\\) and \\(30°\\). The site's own
-     * pointing or airmass limit is the value to carry here — e.g.
-     * `30.0` for airmass \\(\le 2\\).
-     *
-     * **No exported entry point applies it.** The value is marshaled
-     * into the engine's observatory config, but the elevation gate that
-     * reads it lives in the visibility survey this ABI does not export;
-     * [`empyrean_evaluate_plan`] consults the site-invariant pair
-     * alone. See the struct-level docs.
-     */
-    double min_elevation_deg;
-    /**
-     * 1 when [`max_sun_altitude_deg`](Self::max_sun_altitude_deg)
-     * carries a darkness threshold; 0 to take the engine's default of
-     * −18° (astronomical twilight).
-     *
-     * This axis needs the switch and
-     * [`min_elevation_deg`](Self::min_elevation_deg) does not, for one
-     * reason: `0.0` is a legal and meaningful solar altitude (the Sun's
-     * centre on the geometric horizon), so a zero-init struct read as a
-     * literal `0.0` would quietly plan a campaign in daylight. The
-     * elevation default *is* `0.0`, so its zero-init value is already
-     * the engine's.
-     */
-    uint8_t has_max_sun_altitude_deg;
-    /**
-     * Solar altitude at or below which the site counts as dark, in
-     * degrees. Only read when
-     * [`has_max_sun_altitude_deg`](Self::has_max_sun_altitude_deg) is 1.
-     *
-     * Built from the same site zenith as `min_elevation_deg`, against
-     * the **geometric** topocentric direction to the Sun — no
-     * light-time, aberration or refraction correction, each of which is
-     * a few tens of arcseconds at most against a threshold that
-     * operates on degrees.
-     *
-     * The standard conventions are civil (\\(-6°\\)), nautical
-     * (\\(-12°\\)) and astronomical (\\(-18°\\), the engine default,
-     * where the sky background has fallen to its dark-time floor).
-     * Because refraction is ignored, `0.0` means the Sun's *centre* on
-     * the geometric horizon, about \\(0.83°\\) later than visible
-     * sunset. A value above \\(+90°\\) disables the darkness gate.
-     *
-     * **No exported entry point applies it**, on the same terms as
-     * [`min_elevation_deg`](Self::min_elevation_deg): the value reaches
-     * the engine's observatory config, and the darkness gate that reads
-     * it belongs to the unexported visibility survey. See the
-     * struct-level docs.
-     */
-    double max_sun_altitude_deg;
-    /**
-     * 1 when the four twilight thresholds below carry caller values; 0 to
-     * take the engine's defaults (−0.833° / −6° / −12° / −18°).
-     *
-     * A single switch gates all four because they are validated as a
-     * **group** — the engine refuses a set that does not strictly descend
-     * (sunset > civil > nautical > astronomical). A zero-init struct
-     * (`memset(0)`) would read `0, 0, 0, 0`, which is not strictly
-     * descending and would be refused, so — exactly as
-     * [`has_max_sun_altitude_deg`](Self::has_max_sun_altitude_deg) guards
-     * the darkness gate against a literal `0.0` — this switch lets a
-     * zero-init struct resolve to the engine's own defaults rather than to
-     * an invalid all-zero set. These thresholds structure the [night
-     * product](empyrean_compute_visibility) only; per-epoch darkness still
-     * gates on [`max_sun_altitude_deg`](Self::max_sun_altitude_deg).
-     */
-    uint8_t has_twilight_thresholds;
-    /**
-     * Sun altitude (degrees) that opens/closes the observable night on the
-     * refraction-corrected visible horizon (sunset/sunrise). Default
-     * `-0.833` — the Sun's upper limb on the apparent horizon. Read only
-     * when [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
-     */
-    double sunset_sun_altitude_deg;
-    /**
-     * Sun altitude (degrees) for civil twilight. Default `-6.0`. Read only
-     * when [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
-     */
-    double civil_twilight_sun_altitude_deg;
-    /**
-     * Sun altitude (degrees) for nautical twilight. Default `-12.0`. Read
-     * only when [`has_twilight_thresholds`](Self::has_twilight_thresholds)
-     * is 1.
-     */
-    double nautical_twilight_sun_altitude_deg;
-    /**
-     * Sun altitude (degrees) for astronomical twilight. Default `-18.0` —
-     * the same convention as the darkness gate's default, but an
-     * independent night-structure threshold. Read only when
-     * [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
-     */
-    double astronomical_twilight_sun_altitude_deg;
-    /**
-     * 1 when [`explicit_anchor_utc_mjd_tdb`](Self::explicit_anchor_utc_mjd_tdb)
-     * carries a caller-supplied anchor epoch; 0 for the three site-derived
-     * anchors only.
-     */
-    uint8_t has_explicit_anchor_utc;
-    /**
-     * Caller-supplied epoch (MJD, TDB) for the
-     * `EMPYREAN_ANCHOR_POLICY_EXPLICIT_UTC` anchor: every night whose
-     * noon-to-noon span contains it also carries an explicit anchor there,
-     * with the circumstances read off the ephemeris row. Read only when
-     * [`has_explicit_anchor_utc`](Self::has_explicit_anchor_utc) is 1.
-     */
-    double explicit_anchor_utc_mjd_tdb;
-};
-
-/**
- * Planning configuration: force model, integration tolerance, the
- * per-observatory astrometric assumptions, and threading.
- */
-struct EmpyreanPlanningConfig {
-    /**
-     * Force-model tier: 0 = Approximate, 1 = Basic, 2 = Standard.
-     */
-    int32_t force_model;
-    /**
-     * GR15 / IAS15 integration tolerance.
-     */
-    double epsilon;
-    /**
-     * Per-observatory config array.
-     */
-    const struct EmpyreanObservatoryConfig *observatories;
-    /**
-     * Number of entries in `observatories`.
-     */
-    uintptr_t num_observatories;
-    /**
-     * Threads for batch operations; -1 = all CPUs.
-     */
-    int32_t num_threads;
-    /**
-     * Uncertainty method for the covariance fold — the same flat tag +
-     * per-variant parameter carrier the propagation config uses
-     * ([`EmpyreanUncertaintyMethod`](crate::propagate::EmpyreanUncertaintyMethod)).
-     * A zero-initialized struct selects
-     * [`EMPYREAN_UNCERTAINTY_FIRST`](crate::propagate::EMPYREAN_UNCERTAINTY_FIRST)
-     * — the single-linearization Gaussian fold every previous release of
-     * `empyrean_evaluate_plan` computed — so `memset(0)` is byte-identical
-     * to a pre-0.11.0 caller. The planning fold honours
-     * `FIRST` / `SECOND` / `SIGMA_POINT` / `MONTE_CARLO` / `AUTO`, each
-     * reported on [`EmpyreanPlanResult::resolved_method`] in the
-     * covariance-kind vocabulary; `MIXTURE` is refused by name.
-     */
-    struct EmpyreanUncertaintyMethod uncertainty_method;
+    const char *optical_program;
 };
 
 /**
@@ -7401,11 +13353,14 @@ struct EmpyreanPlanningConfig {
  */
 struct EmpyreanCovarianceMetrics {
     /**
-     * RSS position 1σ (km).
+     * RSS position 1σ (km), at the last planned observation (every metric
+     * of this struct is the covariance propagated to the last planned
+     * observation, not the covariance at the orbit's epoch).
      */
     double position_sigma_km;
     /**
-     * RSS velocity 1σ (m/s) — the rendezvous-Δv-knowledge term.
+     * RSS velocity 1σ (m/s) at the last planned observation: the
+     * rendezvous-Δv-knowledge term.
      */
     double velocity_sigma_m_s;
     /**
@@ -7417,14 +13372,14 @@ struct EmpyreanCovarianceMetrics {
      */
     double semi_minor_km;
     /**
-     * ln(det(Σ)) — the absolute D-optimality criterion over the 6×6
+     * ln(det(Σ)): the absolute D-optimality criterion over the 6×6
      * state block. A finite, delivered value at the prior epoch and at a
      * report epoch reached under the single-linearization (`Linear`)
-     * transport — which is the only transport this planning seam runs,
+     * transport, which is the only transport this planning seam runs,
      * so on every result `empyrean_evaluate_plan` returns today this is
      * finite. `NaN` **only** when
      * [`log_det_withheld`](Self::log_det_withheld) names a nonlinear
-     * transport that made the absolute determinant ill-posed — never a
+     * transport that made the absolute determinant ill-posed, never a
      * NaN without a reason, and never a zero that would read as a
      * unit-determinant. The two fields are complementary: exactly one of
      * `log_det` (finite) / `log_det_withheld` (a non-`NONE` reason)
@@ -7432,7 +13387,7 @@ struct EmpyreanCovarianceMetrics {
      */
     double log_det;
     /**
-     * Why [`log_det`](Self::log_det) is `NaN`, when it is — an
+     * Why [`log_det`](Self::log_det) is `NaN`, when it is: an
      * `EMPYREAN_LOG_DET_WITHHELD_*` code. `EMPYREAN_LOG_DET_WITHHELD_NONE`
      * (0) whenever `log_det` is delivered (finite); otherwise the
      * nonlinear transport that withheld it, named rather than left as a
@@ -7442,7 +13397,7 @@ struct EmpyreanCovarianceMetrics {
     /**
      * The sampled transport kind when
      * [`log_det_withheld`](Self::log_det_withheld) is
-     * `EMPYREAN_LOG_DET_WITHHELD_SAMPLED_MOMENT` — an
+     * `EMPYREAN_LOG_DET_WITHHELD_SAMPLED_MOMENT`: an
      * `EMPYREAN_COVARIANCE_KIND_*` value (`SIGMA_POINT` or
      * `MONTE_CARLO`). `EMPYREAN_COVARIANCE_KIND_UNKNOWN` for every other
      * `log_det_withheld` code, where no sampled method applies.
@@ -7471,7 +13426,7 @@ struct EmpyreanPlanCandidate {
     uint8_t kind;
     /**
      * 1 if this candidate passes the **site-invariant** filters at this
-     * epoch — solar elongation and apparent magnitude, and nothing else
+     * epoch: solar elongation and apparent magnitude, and nothing else
      * (radar candidates report 1 unconditionally, and the magnitude test
      * passes vacuously here because the target's absolute magnitude does
      * not reach the planner).
@@ -7483,7 +13438,7 @@ struct EmpyreanPlanCandidate {
      */
     uint8_t observable;
     /**
-     * Sky-plane along-track 1σ (arcsec) — optical geometry (NaN for radar).
+     * Sky-plane along-track 1σ (arcsec): optical geometry (NaN for radar).
      */
     double along_track_sigma_arcsec;
     /**
@@ -7500,7 +13455,7 @@ struct EmpyreanPlanCandidate {
     double dec_sigma_arcsec;
     /**
      * Position angle of the predicted **sky motion** (degrees, east of
-     * north) — the axis the along/cross-track σ above are projected
+     * north), the axis the along/cross-track σ above are projected
      * onto. Optical only.
      *
      * Kinematic, and not a function of the covariance: it is *not* the
@@ -7562,11 +13517,100 @@ struct EmpyreanPlanCandidate {
      */
     uintptr_t num_radar_provenance;
     /**
-     * Radar only: measurement mode — 0 = delay, 1 = Doppler,
+     * Radar only: measurement mode: 0 = delay, 1 = Doppler,
      * 2 = both (same encoding as the planned-observation input).
      * -1 for an optical candidate.
      */
     int32_t radar_mode;
+    /**
+     * 1 when this candidate lies past an encounter that may have destroyed
+     * the object with a probability too large for a Gaussian, and the next
+     * four fields state it; 0 when it lies past none (they are then NaN,
+     * `EMPYREAN_COVARIANCE_KIND_UNKNOWN` and 0: nothing was measured is never
+     * a zero probability).
+     */
+    uint8_t has_destruction_probability;
+    /**
+     * The best estimate of the destruction probability before this
+     * candidate's epoch, \\( P = 1 - \\prod_k (1 - p_k) \\) over the
+     * encounters whose onset precedes it, each capture counted once by
+     * its largest perigee. On a Monte Carlo plan the census: members
+     * destroyed over members drawn.
+     */
+    double destruction_probability;
+    /**
+     * The bound over every perigee of a capture, which every decision reads;
+     * equal to `destruction_probability` unless the object is captured, or
+     * an encounter's target-plane covariance is stretched so far that its
+     * determinant is rounding error and the bound also covers the minor axis
+     * the rounding hides.
+     */
+    double destruction_probability_upper;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` rung the probability was read on.
+     */
+    uint8_t destruction_probability_rung;
+    /**
+     * 1 when this candidate's covariance is conditioned on survival (the
+     * destroyed members removed); 0 when it is the pure rung beside the
+     * statement.
+     */
+    uint8_t destruction_probability_conditioned;
+    /**
+     * The sky mean shift of this candidate's predicted position under the
+     * PRIOR support, per observed axis (longitude times cos(latitude),
+     * latitude), in arcseconds. NaN for a first-order plan and for a radar
+     * candidate. A diagnostic only: it never enters the conditioner or the
+     * posterior.
+     */
+    double sky_mean_shift_arcsec[2];
+    /**
+     * The curvature index per observed axis (optical: longitude times
+     * cos(latitude), latitude; radar: delay, Doppler): the curvature 1 sigma
+     * over the linear 1 sigma of the predicted observable under the prior
+     * covariance, dimensionless. NaN unless the plan ran the second-order
+     * method.
+     */
+    double curvature_index[2];
+    /**
+     * 1 when the fields below are set (an optical candidate).
+     */
+    uint8_t has_weighting;
+    /**
+     * The RA*cos(dec) 1 sigma the candidate states, arcsec.
+     */
+    double sigma_ra_stated_arcsec;
+    /**
+     * The Dec 1 sigma the candidate states, arcsec.
+     */
+    double sigma_dec_stated_arcsec;
+    /**
+     * The RA*cos(dec) 1 sigma the fold weighted the candidate with, arcsec.
+     */
+    double sigma_ra_used_arcsec;
+    /**
+     * The Dec 1 sigma the fold weighted the candidate with, arcsec.
+     */
+    double sigma_dec_used_arcsec;
+    /**
+     * Which branch of the weighting supplied the base sigma
+     * (`EMPYREAN_SIGMA_SOURCE_*`).
+     */
+    uint8_t sigma_source;
+    /**
+     * The factor the base sigma was inflated by to reach the sigma used.
+     */
+    double sigma_scale_applied;
+    /**
+     * The catalogue the row stated to the weighting (owned; NULL when it
+     * states none).
+     */
+    char *weighting_catalog;
+    /**
+     * The program code the row stated to the weighting (owned; NULL when
+     * none).
+     */
+    char *weighting_program;
 };
 
 /**
@@ -7576,7 +13620,7 @@ struct EmpyreanPlanCandidate {
  */
 struct EmpyreanPlanEphemerisPoint {
     /**
-     * Epoch — MJD, TDB.
+     * Epoch (MJD, TDB).
      */
     double epoch_mjd_tdb;
     /**
@@ -7587,6 +13631,257 @@ struct EmpyreanPlanEphemerisPoint {
      * Predicted topocentric declination (degrees, ICRF).
      */
     double dec_deg;
+};
+
+/**
+ * The destruction probability at one encounter, as a plan counts it:
+ * the engine's `PlanPossibleDestruction`.
+ *
+ * `destruction_probability` is the best estimate and `destruction_probability_upper` the bound the
+ * decisions read; they are equal unless the object is captured, or the encounter's target-plane
+ * covariance is stretched so far that its determinant is rounding error (the bound then also
+ * covers the minor axis the rounding hides). The products the encounter qualifies begin at
+ * `onset_epoch_mjd_tdb`, which inside a capture can come before or after
+ * `encounter_epoch_mjd_tdb`. A member destroyed on both legs counts at each leg's encounter, so
+ * the encounters' probabilities do not add up to the plan's across legs.
+ */
+struct EmpyreanPlanPossibleDestruction {
+    /**
+     * NAIF id of the body encountered; `EMPYREAN_NAIF_ID_NOT_APPLICABLE` for
+     * an origin with none.
+     */
+    int32_t body;
+    /**
+     * `EMPYREAN_PLAN_LEG_*`: the side of the prior's epoch.
+     */
+    uint8_t leg;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` the probability was read on.
+     */
+    uint8_t rung;
+    /**
+     * The encounter's epoch, MJD TDB: its periapsis, inside a capture the
+     * perigee with the largest destruction probability.
+     */
+    double encounter_epoch_mjd_tdb;
+    /**
+     * Where the products the encounter qualifies begin, MJD TDB.
+     */
+    double onset_epoch_mjd_tdb;
+    /**
+     * The best estimate through this encounter on its leg, in \\([0, 1]\\).
+     */
+    double destruction_probability;
+    /**
+     * The bound through this encounter on its leg, in \\([0, 1]\\); equal to
+     * `destruction_probability` unless the object is captured, or an
+     * encounter's target-plane covariance is stretched so far that its
+     * determinant is rounding error and the bound also covers the minor axis
+     * the rounding hides.
+     */
+    double destruction_probability_upper;
+};
+
+/**
+ * The count of a Monte Carlo census: members drawn, destroyed and surviving.
+ * `present` is 0 when the plan held no census, and the three counts are then
+ * `EMPYREAN_COUNT_NOT_APPLICABLE`, never zero.
+ */
+struct EmpyreanSurvivalCensus {
+    /**
+     * 1 when a census was taken; 0 otherwise.
+     */
+    uint8_t present;
+    /**
+     * Members drawn.
+     */
+    uint64_t drawn;
+    /**
+     * Members destroyed at a body's loss surface (the body's surface
+     * plus its modelled atmosphere).
+     */
+    uint64_t destroyed;
+    /**
+     * Members that survived.
+     */
+    uint64_t survived;
+};
+
+/**
+ * One certifier that condemned a cheaper rung for an `Auto` plan: the
+ * engine's `EscalationTrigger`. Every field the kind lacks is not
+ * applicable: NaN for a float, `EMPYREAN_COUNT_NOT_APPLICABLE` for a count,
+ * `EMPYREAN_NAIF_ID_NOT_APPLICABLE` for a body, `-1` for a code.
+ */
+struct EmpyreanEscalationTrigger {
+    /**
+     * `EMPYREAN_ESCALATION_TRIGGER_*`.
+     */
+    int32_t kind;
+    /**
+     * For an engine certification, `EMPYREAN_AUTO_CLIMB_*` (the reason it
+     * climbed, as on a fit's row basis); `-1` otherwise.
+     */
+    int32_t climb;
+    /**
+     * NAIF id of the body of a destruction-probability, a struck-node or an engine
+     * destruction-probability trigger.
+     */
+    int32_t body;
+    /**
+     * The struck node's index in the flown set (1-based); not applicable
+     * unless the kind is a struck node.
+     */
+    uint64_t node;
+    /**
+     * For a component verdict, the component's position in the row's
+     * mixture; not applicable otherwise.
+     */
+    uint64_t climb_component;
+    /**
+     * For a component verdict, the component's own index; not applicable
+     * otherwise.
+     */
+    struct EmpyreanExpansionIndex climb_index;
+    /**
+     * The encounter's, node's or perigee's epoch, MJD TDB; NaN where the kind
+     * has none.
+     */
+    double epoch_mjd_tdb;
+    /**
+     * The best estimate of the destruction probability; NaN unless a destruction-probability trigger or
+     * an engine climb on a measured destruction probability. Not measured is never zero.
+     */
+    double destruction_probability;
+    /**
+     * The bound the climb was decided on; NaN where `destruction_probability` is.
+     */
+    double destruction_probability_upper;
+    /**
+     * The measurement-map curvature probe; NaN unless that kind.
+     */
+    double kappa_probe;
+    /**
+     * \\(\kappa_2\\); NaN unless a transport curvature that measured it.
+     */
+    double kappa_2;
+    /**
+     * \\(\kappa_3\\); NaN unless a transport curvature that measured it.
+     */
+    double kappa_3;
+};
+
+/**
+ * One branch of a plan's expected gain: the engine's `PlanBranchGain`. The
+ * plan's `log_det_gain` is the expectation over these outcomes.
+ */
+struct EmpyreanPlanBranchGain {
+    /**
+     * The chronological index of the last candidate this branch observes;
+     * `EMPYREAN_COUNT_NOT_APPLICABLE` when its members are destroyed
+     * before the first.
+     */
+    uint64_t through;
+    /**
+     * The branch's probability; the weights sum to 1.
+     */
+    double weight;
+    /**
+     * The branch's gain in nats; negative is information.
+     */
+    double gain_nats;
+};
+
+/**
+ * One product of a plan a warning names: the engine's `PlanProduct`.
+ */
+struct EmpyreanPlanProduct {
+    /**
+     * `EMPYREAN_PLAN_PRODUCT_*`.
+     */
+    uint8_t kind;
+    /**
+     * The candidate's index for a candidate product; not applicable
+     * otherwise.
+     */
+    uint64_t candidate_index;
+};
+
+/**
+ * One qualifier the plan raised on a posterior it published itself: the
+ * engine's `PlanningWarning`. Every field the code lacks is not applicable
+ * (NaN, `EMPYREAN_COUNT_NOT_APPLICABLE`, `-1`, a null array).
+ */
+struct EmpyreanPlanningWarning {
+    /**
+     * `EMPYREAN_PLANNING_WARNING_*`.
+     */
+    int32_t code;
+    /**
+     * `EMPYREAN_PLAN_STAGE_*`; `-1` unless a Monte Carlo survival warning.
+     */
+    int32_t stage;
+    /**
+     * NAIF id of the body; `EMPYREAN_NAIF_ID_NOT_APPLICABLE` where none.
+     */
+    int32_t body;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` of the rung; `-1` where none.
+     */
+    int32_t rung;
+    /**
+     * The warning in words (owned).
+     */
+    char *message;
+    /**
+     * The encounter's, candidate's or egress epoch, MJD TDB.
+     */
+    double epoch_mjd_tdb;
+    /**
+     * Where the qualified products begin, MJD TDB; NaN unless products past a
+     * measured destruction probability.
+     */
+    double onset_epoch_mjd_tdb;
+    /**
+     * The best estimate of the destruction probability; NaN where not measured.
+     */
+    double destruction_probability;
+    /**
+     * The bound the decision reads; NaN where not measured.
+     */
+    double destruction_probability_upper;
+    /**
+     * The candidate the warning names (Monte Carlo survival).
+     */
+    uint64_t candidate_index;
+    /**
+     * Members that survived to the candidate's epoch.
+     */
+    uint64_t samples_survived;
+    /**
+     * Members that struck their body before it.
+     */
+    uint64_t samples_impacted;
+    /**
+     * Members the plan expected.
+     */
+    uint64_t samples_expected;
+    /**
+     * Members removed for an egress on the backward leg.
+     */
+    uint64_t members_conditioned;
+    /**
+     * Members drawn.
+     */
+    uint64_t members_total;
+    /**
+     * The products the warning qualifies (owned), null with count 0 for none.
+     */
+    struct EmpyreanPlanProduct *products;
+    /**
+     * Number of entries in `products`.
+     */
+    uintptr_t num_products;
 };
 
 /**
@@ -7616,10 +13911,29 @@ struct EmpyreanPlanResult {
      * formed once at the prior's epoch, where both are well-posed.
      * Negative when the planned observations shrink the covariance
      * volume; \\(\exp(\text{gain}/6)\\) is the whole-plan 1σ-volume
-     * ratio. Always finite — it is reached at the prior epoch, before
+     * ratio. Always finite: it is reached at the prior epoch, before
      * any transport, so it stays available even when
      * [`prior`](Self::prior) / [`posterior`](Self::posterior) carry a
      * withheld (`NaN`) `log_det` past a nonlinear transport.
+     *
+     * The score is the expectation over the outcomes: the sum, over the
+     * `branch_gains`, of each branch's weight times its gain. A plan with no
+     * encounter that may destroy the object has one branch of weight 1 and
+     * the score is that branch's gain; past an encounter that may have
+     * destroyed it the object may be destroyed before a candidate, and the
+     * score weighs what each outcome would have taught. The information in
+     * whether the object is seen at all is not counted
+     * (`detection_bound_nats` bounds it).
+     *
+     * For an object the Earth captures, the score under first order is an
+     * approximation, because each branch's own gain is first order's; plan
+     * such an object with Auto or Monte Carlo. On the captured orbit of this
+     * library's plan tests (a geocentric ellipse of 120 km perigee altitude
+     * and 100,000 km apogee, one optical observation a day after the epoch)
+     * first order scores -19.86 nats, Auto scores -19.28 (it resolves to
+     * Monte Carlo) and Monte Carlo with 2000 samples scores -19.28; the
+     * branch that survives gains -22.05 nats at first order and -21.45 under
+     * Monte Carlo.
      */
     double log_det_gain;
     /**
@@ -7648,7 +13962,7 @@ struct EmpyreanPlanResult {
     uintptr_t num_ephemeris;
     /**
      * The covariance kind the fold actually resolved and reported the
-     * prior / posterior / cumulative metrics under — an
+     * prior / posterior / cumulative metrics under: an
      * `EMPYREAN_COVARIANCE_KIND_*` value. `FirstOrder` resolves to
      * [`EMPYREAN_COVARIANCE_KIND_LINEAR`](crate::propagate::EMPYREAN_COVARIANCE_KIND_LINEAR),
      * `SecondOrder` to
@@ -7664,17 +13978,153 @@ struct EmpyreanPlanResult {
      * it reads under the same resolved kind.
      */
     uint8_t resolved_method;
+    /**
+     * 1 when an encounter in the plan's scope may have destroyed the object
+     * with a probability too large for a Gaussian and the `survival_*`
+     * fields state it; 0 on a clean plan (the probabilities are then NaN
+     * and the list empty).
+     */
+    uint8_t has_survival;
+    /**
+     * The best estimate of the destruction probability before any date
+     * the plan reads, a member destroyed on both legs counted once.
+     */
+    double survival_destruction_probability;
+    /**
+     * The bound the decisions read; equal to `survival_destruction_probability` unless
+     * the object is captured, or an encounter's target-plane covariance is stretched so
+     * far that its determinant is rounding error and the bound also covers the minor
+     * axis the rounding hides.
+     */
+    double survival_destruction_probability_upper;
+    /**
+     * 1 when the plan's covariances are conditioned on survival.
+     */
+    uint8_t survival_conditioned;
+    /**
+     * Each encounter that may have destroyed the object (owned); null
+     * with count 0 when there is no survival statement.
+     */
+    struct EmpyreanPlanPossibleDestruction *survival_encounters;
+    /**
+     * Number of entries in `survival_encounters`.
+     */
+    uintptr_t num_survival_encounters;
+    /**
+     * The census of a Monte Carlo plan's members (`present` 0 on a moment
+     * rung: counts not applicable).
+     */
+    struct EmpyreanSurvivalCensus survival_census;
+    /**
+     * The census of the set the posterior was folded over; `present` 0 when
+     * none was taken.
+     */
+    struct EmpyreanSurvivalCensus support_census;
+    /**
+     * 1 when a survival-conditioned set was conditioned through the epochs
+     * below.
+     */
+    uint8_t has_conditioned_through;
+    /**
+     * 1 when the plan reads an epoch after the prior's.
+     */
+    uint8_t has_conditioned_forward;
+    /**
+     * The farthest epoch read after the prior's, MJD TDB; NaN when none.
+     */
+    double conditioned_forward_mjd_tdb;
+    /**
+     * 1 when the plan reads an epoch before the prior's.
+     */
+    uint8_t has_conditioned_backward;
+    /**
+     * The farthest epoch read before the prior's, MJD TDB; NaN when none.
+     */
+    double conditioned_backward_mjd_tdb;
+    /**
+     * Every certifier that condemned a cheaper rung for an `Auto` plan
+     * (owned); null with count 0 for none.
+     */
+    struct EmpyreanEscalationTrigger *triggers;
+    /**
+     * Number of entries in `triggers`.
+     */
+    uintptr_t num_triggers;
+    /**
+     * The outcomes `log_det_gain` is the expectation over (owned): one branch
+     * of weight 1 on a plan with no destructive encounter.
+     */
+    struct EmpyreanPlanBranchGain *branch_gains;
+    /**
+     * Number of entries in `branch_gains`.
+     */
+    uintptr_t num_branch_gains;
+    /**
+     * The bound, in nats, on the information in whether the object is seen at
+     * all, which `log_det_gain` does not count (the planner has no detection
+     * model).
+     */
+    double detection_bound_nats;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` the report-epoch products were read
+     * under, which can sit above `resolved_method` (the fold's own kind).
+     */
+    uint8_t resolved_report_method;
+    /**
+     * What the plan qualified on the posterior it published (owned); null
+     * with count 0 for none.
+     */
+    struct EmpyreanPlanningWarning *planning_warnings;
+    /**
+     * Number of entries in `planning_warnings`.
+     */
+    uintptr_t num_planning_warnings;
+    /**
+     * The engine's propagation warnings that qualify the plan's input or a
+     * sampled product it published (owned), in the engine's order, as
+     * `empyrean_propagate` delivers them: a member set drawn through the
+     * clamped eigen square root of a covariance with no Cholesky factor, or
+     * an input that carried a first moment (`input_recentred_on_first_moment`). Null with count 0 when the
+     * engine raised none. The plan's own destruction-probability statements are not here:
+     * they are `survival` and `planning_warnings`.
+     */
+    struct EmpyreanPropagationWarning *warnings;
+    /**
+     * Number of entries in `warnings`.
+     */
+    uintptr_t num_warnings;
+    /**
+     * The epoch the covariance-bearing fields are reported at, as an MJD in
+     * TDB (days).
+     */
+    double report_epoch_mjd_tdb;
+    /**
+     * The prior's own epoch, as an MJD in TDB (days); equal to
+     * `report_epoch_mjd_tdb` when no transport ran.
+     */
+    double prior_epoch_mjd_tdb;
+    /**
+     * The prior 1 sigma on the A2 (transverse) coefficient, au/day^2. NaN
+     * for a state-only plan (`active_width == 6`): A2 is then not in the
+     * solve-for set.
+     */
+    double prior_sigma_a2;
+    /**
+     * The posterior 1 sigma on A2 after every planned observation,
+     * au/day^2. NaN for a state-only plan.
+     */
+    double posterior_sigma_a2;
 };
 
 /**
- * One epoch's observability from one observatory — mirrors
+ * One epoch's observability from one observatory; mirrors
  * `scott::planning::VisibilityPoint` field for field. The four `*_ok`
  * flags are the individual gates and [`observable`](Self::observable) is
  * their conjunction, so a caller sees WHICH condition closed a window.
  */
 struct EmpyreanVisibilityPoint {
     /**
-     * Epoch — MJD, TDB.
+     * Epoch (MJD, TDB).
      */
     double epoch_mjd_tdb;
     /**
@@ -7715,7 +14165,7 @@ struct EmpyreanVisibilityPoint {
     uint8_t elongation_ok;
     /**
      * 1 when [`mag`](Self::mag) carries a predicted apparent magnitude; 0
-     * when the orbit has no photometry — the magnitude gate is then NOT
+     * when the orbit has no photometry; the magnitude gate is then NOT
      * applicable (and [`magnitude_ok`](Self::magnitude_ok) is 0, never a
      * vacuous pass).
      */
@@ -7772,24 +14222,57 @@ struct EmpyreanVisibilityPoint {
      */
     double moon_illuminated_fraction;
     /**
-     * Target–observer–Moon angle (degrees), independent of any horizon.
+     * Target-observer-Moon angle (degrees), independent of any horizon.
      */
     double lunar_elongation_deg;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` of the sky covariance this row was
+     * delivered with; `-1` when the row carries none (an orbit without a
+     * covariance, or one the engine withheld). Under `Auto` each row is
+     * certified on its own, so the kinds of one survey can differ by row.
+     */
+    int32_t covariance_kind;
+    /**
+     * 1 when this row is past an encounter that may have destroyed the
+     * object with a probability too large for a Gaussian, and the next four
+     * fields state it; 0 otherwise.
+     */
+    uint8_t has_destruction_probability;
+    /**
+     * The best estimate of the destruction probability before this row's
+     * emission epoch; NaN when `has_destruction_probability` is 0.
+     */
+    double destruction_probability;
+    /**
+     * The bound the decisions read; equal to `destruction_probability` unless the object is
+     * captured, or an encounter's target-plane covariance is stretched so far that its
+     * determinant is rounding error and the bound also covers the minor axis the rounding
+     * hides. NaN when `has_destruction_probability` is 0.
+     */
+    double destruction_probability_upper;
+    /**
+     * The `EMPYREAN_COVARIANCE_KIND_*` rung the probability was read on.
+     */
+    uint8_t destruction_probability_rung;
+    /**
+     * 1 when the row's covariance is conditioned on survival.
+     */
+    uint8_t destruction_probability_conditioned;
 };
 
 /**
- * A contiguous window of observability — mirrors
+ * A contiguous window of observability; mirrors
  * `scott::planning::VisibilityWindow`. Used both for the whole-survey
  * windows and for a [`EmpyreanNight`]'s intervals (whose boundaries are
  * bisection-refined to one second).
  */
 struct EmpyreanVisibilityWindow {
     /**
-     * Window start — MJD, TDB.
+     * Window start (MJD, TDB).
      */
     double start_epoch_mjd_tdb;
     /**
-     * Window end — MJD, TDB.
+     * Window end (MJD, TDB).
      */
     double end_epoch_mjd_tdb;
     /**
@@ -7824,18 +14307,18 @@ struct EmpyreanVisibilityWindow {
      */
     uint8_t has_max_altitude_epoch;
     /**
-     * Epoch of the maximum altitude — MJD, TDB.
+     * Epoch of the maximum altitude (MJD, TDB).
      */
     double max_altitude_epoch_mjd_tdb;
     /**
-     * The gate that closed the window — an `EMPYREAN_GATE_*` value
+     * The gate that closed the window: an `EMPYREAN_GATE_*` value
      * (`EMPYREAN_GATE_NONE` when the engine reported none).
      */
     uint8_t closing_gate;
 };
 
 /**
- * The circumstances at a night anchor epoch — mirrors
+ * The circumstances at a night anchor epoch; mirrors
  * `scott::planning::AnchorCircumstances`. Read off the single ephemeris row
  * generated at the anchor epoch (never interpolated). The target and Moon
  * altitudes are villeneuve's geocentric vertical; the Sun altitude is
@@ -7863,7 +14346,7 @@ struct EmpyreanAnchorCircumstances {
      */
     double phase_angle_deg;
     /**
-     * Target–observer–Moon angle (degrees).
+     * Target-observer-Moon angle (degrees).
      */
     double lunar_elongation_deg;
     /**
@@ -7929,13 +14412,13 @@ struct EmpyreanAnchorCircumstances {
      */
     uint8_t has_sky_covariance;
     /**
-     * Derivation tag of the sky covariance — an `EMPYREAN_COVARIANCE_KIND_*`
+     * Derivation tag of the sky covariance: an `EMPYREAN_COVARIANCE_KIND_*`
      * value; `EMPYREAN_COVARIANCE_KIND_UNKNOWN` when absent.
      */
     uint8_t sky_covariance_kind;
     /**
      * The row's sky covariance under the requested uncertainty method, as
-     * ONE self-describing packed joint — the same `EmpyreanPackedJoint`
+     * ONE self-describing packed joint: the same `EmpyreanPackedJoint`
      * struct and lower-triangle packing the propagation / ephemeris rows
      * carry. The absent joint (`width == 0`, null `tri`) when
      * [`has_sky_covariance`](Self::has_sky_covariance) is 0. Freed by
@@ -7946,11 +14429,11 @@ struct EmpyreanAnchorCircumstances {
 
 /**
  * A night anchor: the epoch chosen under one policy and the circumstances
- * there — mirrors `scott::planning::Anchor`.
+ * there; mirrors `scott::planning::Anchor`.
  */
 struct EmpyreanAnchor {
     /**
-     * The policy that chose the epoch — an `EMPYREAN_ANCHOR_POLICY_*` value.
+     * The policy that chose the epoch: an `EMPYREAN_ANCHOR_POLICY_*` value.
      */
     uint8_t policy;
     /**
@@ -7960,7 +14443,7 @@ struct EmpyreanAnchor {
      */
     uint8_t has_epoch;
     /**
-     * The chosen epoch — MJD, TDB. Meaningful only when
+     * The chosen epoch (MJD, TDB). Meaningful only when
      * [`has_epoch`](Self::has_epoch) is 1.
      */
     double epoch_mjd_tdb;
@@ -7984,7 +14467,7 @@ struct EmpyreanAnchor {
 };
 
 /**
- * The structure of one local night at one observatory — mirrors
+ * The structure of one local night at one observatory; mirrors
  * `scott::planning::Night`. The two solar-noon epochs always carry a value;
  * the nine twilight / midnight epochs are `has_*` + value (a `None` crossing
  * is a polar case, or a surveyed span that did not reach it, with the reason
@@ -7996,19 +14479,19 @@ struct EmpyreanNight {
      */
     int64_t local_date_year;
     /**
-     * Local civil date month (1–12).
+     * Local civil date month (1-12).
      */
     uint32_t local_date_month;
     /**
-     * Local civil date day (1–31).
+     * Local civil date day (1-31).
      */
     uint32_t local_date_day;
     /**
-     * Local solar noon that opens the night — MJD, TDB.
+     * Local solar noon that opens the night (MJD, TDB).
      */
     double noon_start_mjd_tdb;
     /**
-     * Local solar noon that closes the night — MJD, TDB.
+     * Local solar noon that closes the night (MJD, TDB).
      */
     double noon_end_mjd_tdb;
     /**
@@ -8016,7 +14499,7 @@ struct EmpyreanNight {
      */
     uint8_t has_sunset;
     /**
-     * Evening crossing of the sunset threshold — MJD, TDB.
+     * Evening crossing of the sunset threshold (MJD, TDB).
      */
     double sunset_mjd_tdb;
     /**
@@ -8024,7 +14507,7 @@ struct EmpyreanNight {
      */
     uint8_t has_civil_dusk;
     /**
-     * Evening civil-twilight crossing — MJD, TDB.
+     * Evening civil-twilight crossing (MJD, TDB).
      */
     double civil_dusk_mjd_tdb;
     /**
@@ -8032,7 +14515,7 @@ struct EmpyreanNight {
      */
     uint8_t has_nautical_dusk;
     /**
-     * Evening nautical-twilight crossing — MJD, TDB.
+     * Evening nautical-twilight crossing (MJD, TDB).
      */
     double nautical_dusk_mjd_tdb;
     /**
@@ -8040,7 +14523,7 @@ struct EmpyreanNight {
      */
     uint8_t has_astronomical_dusk;
     /**
-     * Evening astronomical-twilight crossing — MJD, TDB.
+     * Evening astronomical-twilight crossing (MJD, TDB).
      */
     double astronomical_dusk_mjd_tdb;
     /**
@@ -8048,7 +14531,7 @@ struct EmpyreanNight {
      */
     uint8_t has_local_solar_midnight;
     /**
-     * Local solar midnight (Sun-altitude minimum) — MJD, TDB.
+     * Local solar midnight (Sun-altitude minimum; MJD, TDB).
      */
     double local_solar_midnight_mjd_tdb;
     /**
@@ -8056,7 +14539,7 @@ struct EmpyreanNight {
      */
     uint8_t has_astronomical_dawn;
     /**
-     * Morning astronomical-twilight crossing — MJD, TDB.
+     * Morning astronomical-twilight crossing (MJD, TDB).
      */
     double astronomical_dawn_mjd_tdb;
     /**
@@ -8064,7 +14547,7 @@ struct EmpyreanNight {
      */
     uint8_t has_nautical_dawn;
     /**
-     * Morning nautical-twilight crossing — MJD, TDB.
+     * Morning nautical-twilight crossing (MJD, TDB).
      */
     double nautical_dawn_mjd_tdb;
     /**
@@ -8072,7 +14555,7 @@ struct EmpyreanNight {
      */
     uint8_t has_civil_dawn;
     /**
-     * Morning civil-twilight crossing — MJD, TDB.
+     * Morning civil-twilight crossing (MJD, TDB).
      */
     double civil_dawn_mjd_tdb;
     /**
@@ -8080,7 +14563,7 @@ struct EmpyreanNight {
      */
     uint8_t has_sunrise;
     /**
-     * Morning sunrise crossing — MJD, TDB.
+     * Morning sunrise crossing (MJD, TDB).
      */
     double sunrise_mjd_tdb;
     /**
@@ -8110,7 +14593,7 @@ struct EmpyreanNight {
 };
 
 /**
- * Per-observatory visibility data — mirrors
+ * Per-observatory visibility data; mirrors
  * `scott::planning::ObservatoryVisibility`.
  */
 struct EmpyreanObservatoryVisibility {
@@ -8153,12 +14636,12 @@ struct EmpyreanObservatoryVisibility {
 };
 
 /**
- * One orbit's visibility survey outcome — mirrors
+ * One orbit's visibility survey outcome; mirrors
  * `scott::planning::VisibilityResult`, plus the per-orbit delivery channel
  * (the engine returns each orbit's survey as its own `Result`).
  *
- * The survey-wide provenance — the resolved covariance method and the
- * Earth-orientation summary — is carried here (as in the engine), where it
+ * The survey-wide provenance, the resolved covariance method and the
+ * Earth-orientation summary, is carried here (as in the engine), where it
  * belongs to the whole survey rather than to one observatory.
  */
 struct EmpyreanVisibilityResult {
@@ -8172,7 +14655,7 @@ struct EmpyreanVisibilityResult {
      */
     uint8_t delivered;
     /**
-     * `EMPYREAN_PLANNING_ERROR_*` code — `_NONE` (0) when delivered.
+     * `EMPYREAN_PLANNING_ERROR_*` code: `_NONE` (0) when delivered.
      */
     int32_t error_code;
     /**
@@ -8181,7 +14664,7 @@ struct EmpyreanVisibilityResult {
      */
     char *error_message;
     /**
-     * The covariance method every sky search box was produced under — an
+     * The covariance method every sky search box was produced under: an
      * `EMPYREAN_COVARIANCE_KIND_*` value (never `Auto`). Meaningful only when
      * delivered.
      */
@@ -8198,7 +14681,7 @@ struct EmpyreanVisibilityResult {
     uintptr_t earth_orientation_bpc_epochs;
     /**
      * Survey epochs served by the analytic IAU 2006 model (below the
-     * 1962-02-01 mandate floor) — NON-ZERO means degraded site geometry.
+     * 1962-02-01 mandate floor): NON-ZERO means degraded site geometry.
      */
     uintptr_t earth_orientation_analytic_iau_2006_epochs;
     /**
@@ -8233,7 +14716,7 @@ struct EmpyreanVisibilityBatch {
 /**
  * One entry of a resolved covariance series: a propagated nominal state and
  * its uncertainty at one output epoch. The covariance is the single packed
- * [`joint`](Self::joint) — which absorbs the matrix, the derivation `kind`,
+ * [`joint`](Self::joint), which absorbs the matrix, the derivation `kind`,
  * the definiteness `quality` (and its side values), the `functional`, and
  * the solved `width`; the fields beside it are the per-entry quantities the
  * joint cannot hold.
@@ -8248,13 +14731,16 @@ struct EmpyreanTaggedCovariance {
      */
     double epoch_mjd_tdb;
     /**
-     * Propagated nominal state [x, y, z, vx, vy, vz] (AU, AU/day). The
-     * CORRECTED mean is
-     * `state + (has_mean_shift_prop ? mean_shift_prop : 0)`.
+     * Propagated nominal state [x, y, z, vx, vy, vz] (au, au/day). The
+     * row's mean is
+     * `state + (has_mean_shift_prop ? mean_shift_prop : 0)`, where the shift
+     * is the engine's first moment relative to the nominal (the
+     * second-order shift, a sampled row's mean offset or a mixture's
+     * collapse shift).
      */
     double state[6];
     /**
-     * The covariance as the single packed joint — its covariance home.
+     * The covariance as the single packed joint, its covariance home.
      * Carries the derivation `kind`, the `quality` (+ its side values), the
      * `functional`, and the `width`. **Library-owned** `tri`, freed with
      * the series (or, for a single joint written by
@@ -8263,7 +14749,7 @@ struct EmpyreanTaggedCovariance {
      */
     struct EmpyreanPackedJoint joint;
     /**
-     * RNG seed — valid iff `has_mc_seed == 1`, which implies
+     * RNG seed, valid iff `has_mc_seed == 1`, which implies
      * `joint.kind == EMPYREAN_COVARIANCE_KIND_MONTE_CARLO` but is **not**
      * implied by it: an entropy-seeded Monte-Carlo run is not reproducible
      * by construction, and such a row carries `has_mc_seed == 0`. Read the
@@ -8318,7 +14804,7 @@ struct EmpyreanTaggedCovarianceSeries {
  *
  * Owns observations, the mask state, and the fit history. Construct
  * with [`empyrean_session_new`]; release with
- * [`empyrean_session_free`]. The handle is **not** thread-safe — do
+ * [`empyrean_session_free`]. The handle is **not** thread-safe: do
  * not share between threads without external synchronization.
  */
 typedef Session EmpyreanSession;
@@ -8333,8 +14819,8 @@ struct EmpyreanSessionDiff {
     double reduced_chi2_delta;
     /**
      * Δ iteration count, over
-     * [`EmpyreanODResult::iterations`](crate::od::EmpyreanODResult::iterations)
-     * — a TOTAL across each fit's solves. Two fits that reached the
+     * [`EmpyreanODResult::iterations`](crate::od::EmpyreanODResult::iterations),
+     * a TOTAL across each fit's solves. Two fits that reached the
      * same orbit by different ladders differ here without either being
      * worse.
      */
@@ -8346,7 +14832,7 @@ struct EmpyreanSessionDiff {
     int64_t n_observations_delta;
     /**
      * [`EmpyreanODResult::update_norm`](crate::od::EmpyreanODResult::update_norm)
-     * on the current fit — the μ-DAMPED last accepted step, **not** a
+     * on the current fit, the μ-DAMPED last accepted step, **not** a
      * convergence metric and **not** comparable to
      * [`EmpyreanODConfig::convergence_tol`](crate::od::EmpyreanODConfig::convergence_tol).
      * It is here as a damping-trajectory diagnostic between two fits of
@@ -8369,13 +14855,13 @@ struct EmpyreanState {
      */
     double epoch_mjd_tdb;
     /**
-     * Position (AU).
+     * Position (au).
      */
     double x;
     double y;
     double z;
     /**
-     * Velocity (AU/day).
+     * Velocity (au/day).
      */
     double vx;
     double vy;
@@ -8410,7 +14896,7 @@ struct EmpyreanStateResult {
  * Create a **minimal** `EmpyreanContext` from a DE440 SPK file and a
  * GM TPC file.
  *
- * Loads ONLY the planetary ephemeris and gravitational parameters —
+ * Loads ONLY the planetary ephemeris and gravitational parameters,
  * no Earth/Moon BPC kernels, no SB441-N16 asteroid perturbers, no
  * MPC observatory codes, no Earth gravity field. This is sufficient
  * for coordinate transforms and basic propagation under the
@@ -8441,7 +14927,7 @@ struct EmpyreanStateResult {
  *
  * Returns 0 on success; negative error code on failure. The context
  * pointer remains valid and unchanged when this function returns
- * non-zero — failure does not invalidate `ctx`.
+ * non-zero; failure does not invalidate `ctx`.
  */
  int32_t empyrean_context_with_spk(EmpyreanContext *ctx, const char *spk_path);
 
@@ -8463,7 +14949,7 @@ struct EmpyreanStateResult {
 
 /**
  * Create a new `EmpyreanContext` from a data directory under explicit
- * options — the superset of [`empyrean_context_from_data_dir`].
+ * options, the superset of [`empyrean_context_from_data_dir`].
  *
  * Pass `options = NULL` (or a `memset(0)` struct) for exactly the
  * behaviour of [`empyrean_context_from_data_dir`]: acquire and load the
@@ -8474,15 +14960,16 @@ struct EmpyreanStateResult {
  * `options->refresh = EMPYREAN_DATA_REFRESH_OFF` is the reason this
  * entry point exists. It resolves the tier's kernels from `data_dir`
  * alone and fails if any is absent, naming **every** missing file
- * through [`empyrean_missing_data_files`] — villeneuve's kernels plus
- * the catalog-debiasing table — so an offline context can never come up
+ * through [`empyrean_missing_data_files`] (villeneuve's kernels plus
+ * the catalog-debiasing table), so an offline context can never come up
  * silently missing part of its data. No lower-tier fallback, no
  * download-just-this-one, no partially-loaded context.
  *
- * This entry point reads **no environment variable** to decide
- * `refresh`. `EMPYREAN_OFFLINE` is a *channel*-level floor applied by
- * the layers above (the Rust wrapper, the CLI, the Python package); the
- * C ABI honours exactly what the caller passed.
+ * The engine's data manager reads two environment variables here.
+ * `EMPYREAN_OFFLINE=1` is a floor: it switches the network off whatever
+ * `refresh` says, and nothing switches it back on, so `refresh` can turn
+ * the network off but not on under the variable. A null `data_dir`
+ * resolves through `EMPYREAN_DATA_DIR`, then the platform data directory.
  *
  * Returns a heap-allocated pointer on success, or null on error. Call
  * `empyrean_last_error()` for the message, and
@@ -8502,7 +14989,7 @@ EmpyreanContext *empyrean_context_from_data_dir_with(const char *data_dir,
  * [`empyrean_context_from_data_dir`] performs, but stops at the resolved
  * kernel paths: nothing is loaded or parsed, and no `EmpyreanContext` is
  * allocated. This is the cheap provisioning primitive behind the
- * wrapper's `download_data` — it exists so a caller that only wants to
+ * wrapper's `download_data`; it exists so a caller that only wants to
  * warm a data directory does not pay for a full Standard-tier context
  * build (and discard). After it returns `0`, a later
  * [`empyrean_context_from_data_dir`] over the same directory loads with
@@ -8527,15 +15014,15 @@ EmpyreanContext *empyrean_context_from_data_dir_with(const char *data_dir,
  * `-2` is the missing-data **category**, and two of its shapes carry a
  * signature this entry point's callers can key on:
  *
- * * **Files absent, no fetch attempted** — `num_files > 0` from
+ * * **Files absent, no fetch attempted**: `num_files > 0` from
  *   [`empyrean_missing_data_files`] names every file, and the message
  *   reads `"Missing data files: <names>"`. The
  *   remedy is to fetch or stage exactly those names.
- * * **A fetch was attempted and failed** — `num_files == 0` (the list
+ * * **A fetch was attempted and failed**: `num_files == 0` (the list
  *   is empty, which is not itself an error), and the message starts
  *   `"Data download failed: "`, naming the failing
- *   kernel by its URL. The remedy is connectivity, or — when the URL
- *   404s because an upstream rotated or withdrew a pinned kernel —
+ *   kernel by its URL. The remedy is connectivity, or, when the URL
+ *   404s because an upstream rotated or withdrew a pinned kernel,
  *   staging that file by hand or moving to an engine whose pin is
  *   still served. Never local file repair.
  *
@@ -8543,7 +15030,7 @@ EmpyreanContext *empyrean_context_from_data_dir_with(const char *data_dir,
  * means the named-files shape, and the download prefix always means a
  * failed acquisition. A `-2` with an empty list and any other message
  * is one of the category's other residents (a kernel that read but
- * would not parse, a coverage gap) — the message states its own
+ * would not parse, a coverage gap); the message states its own
  * remedy. An empty list after a `-2` therefore does **not** mean
  * "nothing was missing": read `empyrean_last_error()`.
  */
@@ -8558,8 +15045,8 @@ EmpyreanContext *empyrean_context_from_data_dir_with(const char *data_dir,
  * caller can fetch or report exactly those names instead of splitting a
  * string (file names may contain the separator).
  *
- * Returns 0 and fills `out` on success. `out->num_files == 0` — with
- * `out->files` null — means the last error on this thread was not a
+ * Returns 0 and fills `out` on success. `out->num_files == 0`, with
+ * `out->files` null, means the last error on this thread was not a
  * missing-data-files failure; it is not itself an error. Returns `-1`
  * for a null `out`, `-5` on allocation failure, `-99` on a caught panic.
  *
@@ -8582,8 +15069,8 @@ EmpyreanContext *empyrean_context_from_data_dir_with(const char *data_dir,
  * against a kernel role's mandate, without building a context.
  *
  * Reuses the engine's own BPC reader and its per-kernel Earth-orientation
- * mandate — the same reader and the same requirement the three-Earth-kernel
- * mandate applies when a context loads — so a slot verified here and a
+ * mandate: the same reader and the same requirement the three-Earth-kernel
+ * mandate applies when a context loads, so a slot verified here and a
  * context built from the same files later agree by construction. It never
  * parses a BPC a second way.
  *
@@ -8617,7 +15104,7 @@ int32_t empyrean_earth_orientation_kernel_coverage(const char *path,
  * Returns `-1` for a null `out`, `-5` when the recorded `orbit_id`
  * contains an interior NUL and so cannot be handed back as a C string,
  * and `-99` on a caught panic. **On any non-zero return `out` is left
- * exactly as the caller passed it** — nothing was handed over, so do
+ * exactly as the caller passed it**; nothing was handed over, so do
  * not call [`empyrean_error_location_free`] unless this returned 0.
  *
  * Nothing here is inferred from the message text. A field is filled
@@ -8639,6 +15126,32 @@ int32_t empyrean_earth_orientation_kernel_coverage(const char *path,
  void empyrean_error_location_free(struct EmpyreanErrorLocation *out);
 
 /**
+ * Retrieve the typed cause of the most recent observation-file refusal
+ * on this thread.
+ *
+ * The companion to `empyrean_last_error()`: `empyrean_read_ades`
+ * returns the engine's category and the prose names the line; this
+ * returns the line, the column, the offending value and which refusal it
+ * was, as fields. Read it immediately after the failing call: the next
+ * call that records an error clears it.
+ *
+ * Returns 0 and fills `out`. `out->code == EMPYREAN_ADES_ERROR_NONE`
+ * means the last error was not an observation-file refusal; it is not
+ * itself an error. Returns `-1` for a null `out` and `-99` on a caught
+ * panic; on a non-zero return `out` is left as the caller passed it.
+ * **The caller owns the filled struct and releases it with
+ * [`empyrean_ades_error_free`].**
+ */
+ int32_t empyrean_last_ades_error(struct EmpyreanAdesError *out);
+
+/**
+ * Free an [`EmpyreanAdesError`] filled by [`empyrean_last_ades_error`].
+ * Null or a zeroed struct is a no-op; the struct is left zeroed so a
+ * double free is safe.
+ */
+ void empyrean_ades_error_free(struct EmpyreanAdesError *out);
+
+/**
  * Free an `EmpyreanContext` previously returned by
  * `empyrean_context_from_data_dir`, `empyrean_context_from_data_dir_with`
  * or `empyrean_context_new_minimal`.
@@ -8652,7 +15165,7 @@ int32_t empyrean_earth_orientation_kernel_coverage(const char *path,
  * heap-allocated, NUL-terminated UTF-8 string.
  *
  * Mirrors the engine's `DataManager::new` resolution: honors
- * `EMPYREAN_DATA_DIR` first, then falls back to `dirs::data_dir()` —
+ * `EMPYREAN_DATA_DIR` first, then falls back to `dirs::data_dir()`,
  * `~/.local/share/empyrean/data/` on Linux, `~/Library/Application
  * Support/empyrean/data/` on macOS, `%APPDATA%\empyrean\data\` on
  * Windows. Cheap (no filesystem I/O).
@@ -8675,11 +15188,11 @@ int32_t empyrean_earth_orientation_kernel_coverage(const char *path,
  void empyrean_string_free(char *s);
 
 /**
- * Multi-line version report — `empyrean-core <ver>\nvilleneuve <ver>\n…`.
+ * Multi-line version report: `empyrean-core <ver>\nvilleneuve <ver>\n…`.
  *
  * Mirrors [`empyrean_core::version_string`]. Useful for `--version`-style
  * output and for verifying the build provenance of a deployed cdylib.
- * Returns null on allocation failure (extremely unlikely — the strings
+ * Returns null on allocation failure (extremely unlikely; the strings
  * are short and `&'static` underneath); call `empyrean_last_error()` if
  * it does.
  *
@@ -8692,7 +15205,7 @@ int32_t empyrean_earth_orientation_kernel_coverage(const char *path,
  * Populate `out` with the per-crate versions of the empyrean stack.
  *
  * Returns 0 on success, non-zero on failure (`empyrean_last_error()`
- * has the details). On failure `out` is left zero-initialized — no
+ * has the details). On failure `out` is left zero-initialized; no
  * allocation needs freeing.
  *
  * **The caller owns the strings inside `out` and must release the
@@ -8703,7 +15216,7 @@ int32_t empyrean_earth_orientation_kernel_coverage(const char *path,
 /**
  * Free the version strings inside `versions` (each was heap-allocated
  * by a previous successful [`empyrean_versions`] call). After this
- * returns, `versions` itself is zero-initialized — safe to drop on
+ * returns, `versions` itself is zero-initialized, safe to drop on
  * the caller's stack.
  *
  * Passing null is a no-op. Calling this twice on the same struct, or
@@ -8725,7 +15238,7 @@ int32_t empyrean_earth_orientation_kernel_coverage(const char *path,
  *
  * The handle snapshots `ctx`'s kernel manifest at construction so
  * [`empyrean_builtsystem_describe`] is self-contained. After you load any
- * additional kernel into `ctx`, rebuild the handle — a stale handle is
+ * additional kernel into `ctx`, rebuild the handle; a stale handle is
  * rejected loudly by every forward-model call, never silently reused.
  *
  * Returns [`EMPYREAN_BUILTSYSTEM_OK`] on success; on error, `out` is left
@@ -8748,7 +15261,7 @@ int32_t empyrean_builtsystem_new(const EmpyreanContext *ctx,
  * `ODConfig` exposes no frame or divisor knob, and the fit derives both
  * from the engine defaults.
  *
- * Use this — not [`empyrean_builtsystem_new`] — for
+ * Use this, not [`empyrean_builtsystem_new`], for
  * [`empyrean_builtsystem_determine`] / `_evaluate` / `_refine`. A handle
  * built with `frame = 0` (ICRF), which every propagation example in this
  * header uses, is rejected on the OD path with
@@ -8761,7 +15274,7 @@ int32_t empyrean_builtsystem_new(const EmpyreanContext *ctx,
  *   call.
  * - `out`: receives the heap-allocated handle on success.
  *
- * The handle it returns is an ordinary one — free it with
+ * The handle it returns is an ordinary one; free it with
  * [`empyrean_builtsystem_free`], describe it with
  * [`empyrean_builtsystem_describe`], and use it for propagation too if a
  * matching config asks for the same frame.
@@ -8814,7 +15327,7 @@ int32_t empyrean_builtsystem_propagate(const struct EmpyreanBuiltSystem *handle,
  * bit-identical to the one-shot. Note the C-ABI ephemeris config carries no
  * divisor knob, so a handle frozen at a non-default divisor is rejected here
  * with [`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_ENCOUNTER_FLOOR`] rather than served under
- * the wrong dynamics — build the handle with the default divisor for
+ * the wrong dynamics; build the handle with the default divisor for
  * ephemeris reuse.
  *
  * On success populates `result_out`; free it with
@@ -8841,7 +15354,7 @@ int32_t empyrean_builtsystem_generate_ephemeris(const struct EmpyreanBuiltSystem
  * [`empyrean_builtsystem_propagate`] relates to `empyrean_propagate`.
  * Every other argument keeps its name, position and meaning. Results are
  * bit-identical to the one-shot with the same config and a matching
- * handle — the handle only changes *when* the force model is assembled.
+ * handle; the handle only changes *when* the force model is assembled.
  *
  * # The handle must be an OD handle
  *
@@ -8851,7 +15364,7 @@ int32_t empyrean_builtsystem_generate_ephemeris(const struct EmpyreanBuiltSystem
  * [`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_FRAME`].
  *
  * The identity guard runs before any fitting and **refuses** on a
- * mismatch — data identity ([`EMPYREAN_BUILTSYSTEM_DATA_MISMATCH`]),
+ * mismatch: data identity ([`EMPYREAN_BUILTSYSTEM_DATA_MISMATCH`]),
  * frozen key ([`EMPYREAN_BUILTSYSTEM_KEY_MISMATCH_FRAME`] /
  * `_FORCE_MODEL` / `_DIVISOR`), staleness
  * ([`EMPYREAN_BUILTSYSTEM_STALE`]). It never degrades to a per-solve
@@ -8906,6 +15419,8 @@ int32_t empyrean_builtsystem_evaluate(const struct EmpyreanBuiltSystem *handle,
                                       const struct EmpyreanOrbit *orbit,
                                       const struct EmpyreanObservation *observations,
                                       uintptr_t num_observations,
+                                      const struct EmpyreanRadarObservation *radar,
+                                      uintptr_t num_radar,
                                       const struct EmpyreanODConfig *config,
                                       struct EmpyreanEvaluateResult *result_out);
 
@@ -8928,6 +15443,8 @@ int32_t empyrean_builtsystem_refine(const struct EmpyreanBuiltSystem *handle,
                                     const struct EmpyreanOrbit *orbit,
                                     const struct EmpyreanObservation *observations,
                                     uintptr_t num_observations,
+                                    const struct EmpyreanRadarObservation *radar,
+                                    uintptr_t num_radar,
                                     const struct EmpyreanODConfig *config,
                                     struct EmpyreanODResult *result_out);
 
@@ -8936,7 +15453,7 @@ int32_t empyrean_builtsystem_refine(const struct EmpyreanBuiltSystem *handle,
  * force model and its captured kernel manifest.
  *
  * Every field is populated from the system description and the manifest
- * snapshot — no field is left defaulted. Returns
+ * snapshot; no field is left defaulted. Returns
  * [`EMPYREAN_BUILTSYSTEM_OK`] on success. The caller owns the heap arrays
  * inside `out` and must release them with
  * [`empyrean_builtsystem_description_free`].
@@ -8949,15 +15466,69 @@ int32_t empyrean_builtsystem_describe(const struct EmpyreanBuiltSystem *handle,
  * Free the heap arrays inside a description populated by
  * [`empyrean_builtsystem_describe`] (the perturber-id array and the kernel
  * records with their C strings). After this returns `desc` is
- * zero-initialized — safe to drop on the caller's stack. Passing null is a
+ * zero-initialized, safe to drop on the caller's stack. Passing null is a
  * no-op.
  */
  void empyrean_builtsystem_description_free(struct EmpyreanSystemDescription *desc);
 
 /**
+ * Fill `out` with the orbit-determination defaults of every channel.
+ *
+ * Returns 0, or -1 (with the last error set) if `out` is null.
+ *
+ * # Safety
+ * `out` must be null or point to writable memory for one
+ * `EmpyreanODConfig`.
+ */
+ int32_t empyrean_od_config_default(struct EmpyreanODConfig *out);
+
+/**
+ * Fill `out` with the propagation defaults of every channel: the standard
+ * force model, the J2000 ecliptic frame, every event kind on, the engine's
+ * own step choice and no diagnostic thresholds.
+ *
+ * Returns 0, or -1 (with the last error set) if `out` is null.
+ *
+ * # Safety
+ * `out` must be null or point to writable memory for one
+ * `EmpyreanPropagationConfig`.
+ */
+ int32_t empyrean_propagation_config_default(struct EmpyreanPropagationConfig *out);
+
+/**
+ * Fill `out` with the ephemeris defaults of every channel: the propagation
+ * defaults without events (an ephemeris reads states, not events) and the
+ * diagnostics on.
+ *
+ * Returns 0, or -1 (with the last error set) if `out` is null.
+ *
+ * # Safety
+ * `out` must be null or point to writable memory for one
+ * `EmpyreanEphemerisConfig`.
+ */
+ int32_t empyrean_ephemeris_config_default(struct EmpyreanEphemerisConfig *out);
+
+/**
+ * Fill `out` with the planning defaults of every channel: the standard force
+ * model, every available core, and no observatory (the caller states the
+ * survey's limits, which have no default).
+ *
+ * Returns 0, or -1 (with the last error set) if `out` is null.
+ *
+ * # Safety
+ * `out` must be null or point to writable memory for one
+ * `EmpyreanPlanningConfig`.
+ */
+ int32_t empyrean_planning_config_default(struct EmpyreanPlanningConfig *out);
+
+/**
  * Generate predicted ephemeris for orbits and observers.
  *
- * Returns 0 on success, negative error code on failure.
+ * Returns 0 on success, negative error code on failure. A refusal of the
+ * call itself takes the engine's category: `-1` for a refused input (a
+ * repeated orbit id, an empty time grid, a frame or a handle's key that does
+ * not match), `-2` for data the context does not carry (a kernel), `-4` for
+ * a flight that did not converge.
  * On success, `result_out` is populated with ephemeris entries:
  * `num_orbits * num_observers` rows, orbit-major, and within each orbit
  * in **observer-input order** (sensitivity rows follow the same order).
@@ -8987,8 +15558,74 @@ int32_t empyrean_generate_ephemeris(const EmpyreanContext *ctx,
  * Caller is responsible for freeing the result via
  * [`empyrean_compute_impact_probabilities_result_free`].
  *
+ * # Typed warnings
+ * The engine's run of each method raises typed warnings, and the result
+ * carries every one beside the records, as `empyrean_propagate` delivers
+ * them: a withheld or conditioned covariance, a Monte Carlo run below its
+ * ensemble floor, a destruction probability a moment method's uncertainty
+ * states at an encounter. `warning_method_tags[i]` is the method that raised
+ * `warnings[i]`. Orbit ids are the caller's.
+ *
  * # Returns
  * `0` on success, negative on failure (see [`crate::set_last_error`]).
+ *
+ * # A failed orbit refuses the call
+ * The engine carries one outcome per orbit, and an orbit it refuses or
+ * cannot fly has no events, so its missing records would read as "no
+ * impact risk". Every method's run is read before any record: when any
+ * orbit of a run failed, the call returns no record, the message names
+ * every failed orbit by the caller's `orbit_id` with the engine's reason,
+ * and `empyrean_error_location` places the first of them. The code is the
+ * failure's category: `-1` for a refused input (an orbit whose state sits
+ * on a perturber's own ephemeris and declares a covariance the SPK
+ * substitution cannot transport, a malformed declared joint), `-4` for a
+ * flight that could not be carried through. An orbit that propagated and
+ * met no encounter is not a failure: the call returns `0` with no record
+ * for it, and that absence means no qualifying close approach.
+ *
+ * # An orbit with no covariance refuses the call
+ * An impact probability is the share of an orbit's uncertainty that meets
+ * the body, so an orbit whose `has_covariance` is `0` has none, and its
+ * absence of records would read as "no impact risk". A batch holding any
+ * such orbit is refused before anything flies, under every method: code `-1`,
+ * no record, a message naming every such orbit by the caller's `orbit_id`,
+ * and `empyrean_error_location` placing the first of them.
+ * `empyrean_compute_b_planes` answers for such an orbit with its nominal
+ * close approach.
+ *
+ * # An encounter without its record refuses the call
+ * A close approach or an impact of any orbit that the run formed no record
+ * for would read as "no close approach", so the call returns no record, the
+ * message names every such encounter by the caller's `orbit_id`, body, epoch
+ * and event, and `empyrean_error_location` places the first. Under Monte
+ * Carlo an orbit whose declared covariance the engine refuses as the source
+ * of its draws (a coordinate declared exactly known, say) has no member and
+ * no record: the call refuses it first, naming every such orbit with the
+ * engine's reason, even when the orbit meets no body. The code is the cause's
+ * category: `-1` for a covariance the engine refused as an input or an impact
+ * stated under a capture (`empyrean_propagate` delivers that one), `-4` when
+ * the flight or the ensemble failed.
+ *
+ * # Whole-call failures
+ * A failure of the call itself takes its own category: `-1` for a refused
+ * input (an empty or malformed request), `-2` for data the context does not
+ * carry (a kernel), `-4` for a flight that did not converge.
+ *
+ * # Tolerance
+ * The call takes no integrator settings: it flies the engine's own tolerance,
+ * `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.
+ *
+ * # What `Auto` decided
+ * For every method of the call that was `Auto`, the result carries the
+ * decision of each input orbit (`auto_decisions`) and the basis of each
+ * orbit's row (`auto_row_bases`), the same records `empyrean_propagate`
+ * delivers, with the method tag of each (`auto_decision_method_tags`,
+ * `auto_row_basis_method_tags`). Both arrays run method by method in the
+ * order of `methods`, skipping methods that were not `Auto`, and within a
+ * method in input order, one entry per input orbit: entry `k` belongs to
+ * input orbit `k % num_orbits`. Where `Auto` states the destruction
+ * probability, it is in these records and not among the warnings. All four
+ * are null with length 0 when no method was `Auto`.
  *
  * # Safety
  * All non-null pointer arguments must point to valid arrays of the
@@ -9022,6 +15659,43 @@ void empyrean_compute_impact_probabilities_result_free(struct EmpyreanImpactProb
  *
  * Caller is responsible for freeing the result via
  * [`empyrean_compute_b_planes_result_free`].
+ *
+ * # Typed warnings
+ * The engine's run of each method raises typed warnings, and the result
+ * carries every one beside the records, as `empyrean_propagate` delivers
+ * them: a withheld or conditioned covariance, a Monte Carlo run below its
+ * ensemble floor, a destruction probability a moment method's uncertainty
+ * states at an encounter. `warning_method_tags[i]` is the method that raised
+ * `warnings[i]`. Orbit ids are the caller's.
+ *
+ * # A failed orbit refuses the call
+ * Exactly as [`empyrean_compute_impact_probabilities`]: a run with any
+ * failed orbit returns no record, the message names every failed orbit
+ * by the caller's `orbit_id` with the engine's reason, and the code is
+ * `-1` for a refused input or `-4` for a flight that could not be carried
+ * through. An orbit that propagated and met no close approach is not a
+ * failure: it has no record, and that absence means no close approach.
+ * An orbit with no covariance is not refused here: its record is the
+ * nominal close approach, with the covariance fields NaN. A close approach
+ * whose record withholds its B-plane refuses the call (the code is the
+ * engine's refusal's category) rather than returning a row without a plane.
+ * A periapsis or an impact the run formed no record for refuses it too, naming
+ * every such encounter by the caller's `orbit_id`, body, epoch and event, with
+ * `empyrean_error_location` placing the first; the code is `-1` where the
+ * engine refused the orbit's declared covariance as an input, `-4` where the
+ * flight or the ensemble failed.
+ * A failure of the call itself takes its own category: `-1` for a refused
+ * input, `-2` for data the context does not carry, `-4` for a flight that did
+ * not converge.
+ *
+ * # Tolerance
+ * The call takes no integrator settings: it flies the engine's own tolerance,
+ * `1e-9`, not the `1e-7` an unset `epsilon` means in `empyrean_propagate`.
+ *
+ * # What `Auto` decided
+ * As for [`empyrean_compute_impact_probabilities`]: `auto_decisions` and
+ * `auto_row_bases`, with `auto_decision_method_tags` and
+ * `auto_row_basis_method_tags`, in the same order.
  *
  * # Safety
  * Same contract as
@@ -9057,6 +15731,10 @@ int32_t empyrean_compute_b_planes(const EmpyreanContext *ctx,
 
 /**
  * Write an orbit batch to a parquet file.
+ *
+ * A batch holding a joint whose kind is not linear is written as an orbit
+ * record (see [`empyrean_orbits_write_csv`]); the file carries a metadata key
+ * that [`empyrean_orbits_read_parquet`] reads it back by.
  */
  int32_t empyrean_orbits_write_parquet(const char *path, const struct EmpyreanOrbitBatch *batch);
 
@@ -9069,24 +15747,27 @@ int32_t empyrean_compute_b_planes(const EmpyreanContext *ctx,
 /**
  * Write an orbit batch to JSON.
  *
- * This is **not** the engine's orbit schema — it is this crate's own
+ * This is **not** the engine's orbit schema; it is this crate's own
  * flat row shape (`OrbitRow`). It carries the state, the full packed
  * joint covariance, and the Marsden coefficients with their g(r)
  * exponents.
  *
- * 0.11.0: the covariance is the **full packed joint** at every width —
+ * 0.11.0: the covariance is the **full packed joint** at every width,
  * the same value parquet stores, in the same `cov_*` field names (the
  * packed lower triangle `cov_tri` plus the scalar tags). A joint carrying
  * solved-parameter axes is written, not refused; the flat 6×6 is the
  * joint's leading block, derived on read, never stored twice. (CSV still
- * refuses a wider-than-state joint by name — see
+ * refuses a wider-than-state joint by name; see
  * [`empyrean_orbits_write_csv`].)
  *
- * Fields this format still drops, because they predate the joint surface
- * and are not covariance: the non-grav DT value, the SRP slot and the
- * photometric block. Their covariance axes (DT / AMRAT / thrust) ride the
- * packed joint and are carried; their model values do not — round-trip
- * through parquet if you need those.
+ * The row carries what the parquet row carries of the orbit: the state, the
+ * whole joint, the Marsden coefficients with their g(r) exponents, the non-grav
+ * delay, the SRP slot, the photometric block with its covariance, and the
+ * joint's expansion index in the engine's `cov_nonlin_*` / `cov_expansion_*`
+ * columns. A value the orbit does not carry is absent from the row and reads
+ * back as not carried; a file written before any of these fields reads as an
+ * orbit that carries none. The non-grav model's name is not written: the
+ * exponents are its definition.
  */
  int32_t empyrean_orbits_write_json(const char *path, const struct EmpyreanOrbitBatch *batch);
 
@@ -9094,7 +15775,7 @@ int32_t empyrean_compute_b_planes(const EmpyreanContext *ctx,
  * Read an orbits CSV file.
  *
  * Uses the engine's own CSV reader, so the file is the same schema the
- * parquet path round-trips — covariance included. The
+ * parquet path round-trips, covariance included. The
  * `_with_non_grav` reader is the one used: the plain reader drops the
  * Marsden A1/A2/A3 block, and an orbit that loses its non-gravitational
  * parameters on a round trip is silently a different orbit.
@@ -9104,12 +15785,19 @@ int32_t empyrean_compute_b_planes(const EmpyreanContext *ctx,
 /**
  * Write an orbit batch to CSV.
  *
- * Routed through the engine's writer — the same `Orbits<AU>` the
- * parquet path writes — so CSV carries the full column set (state,
+ * Routed through the engine's writer, the same orbit batch the
+ * parquet path writes, so CSV carries the full column set (state,
  * covariance as the packed joint, non-grav including `dt`, photometry,
  * SRP) rather than a flattened projection of it. A batch whose joint is
  * wider than the state-only row schema can express is refused by name
  * before the file is created rather than written short.
+ *
+ * A batch holding a joint whose kind is not linear (a propagated second
+ * order, sigma-point, Monte Carlo or mixture result) is written as an orbit
+ * record instead: the state, the model values and the whole packed joint
+ * with its kind, width, axes and every tag, read back with the same bits by
+ * [`empyrean_orbits_read_csv`]. Using such a joint as an input prior is
+ * refused by the engine, by name, where it is used.
  */
  int32_t empyrean_orbits_write_csv(const char *path, const struct EmpyreanOrbitBatch *batch);
 
@@ -9210,6 +15898,66 @@ int32_t empyrean_fit_summary_write_csv(const char *path,
                                        uintptr_t num_summaries);
 
 /**
+ * Write the nuisance covariance of the fits to parquet.
+ */
+
+int32_t empyrean_nuisance_covariance_write_parquet(const char *path,
+                                                   const struct EmpyreanNuisanceCovarianceRow *rows_ptr,
+                                                   uintptr_t num_rows);
+
+/**
+ * Write the nuisance covariance of the fits to JSON.
+ */
+
+int32_t empyrean_nuisance_covariance_write_json(const char *path,
+                                                const struct EmpyreanNuisanceCovarianceRow *rows_ptr,
+                                                uintptr_t num_rows);
+
+/**
+ * Write the nuisance covariance of the fits to CSV (the two list columns
+ * as JSON arrays).
+ */
+
+int32_t empyrean_nuisance_covariance_write_csv(const char *path,
+                                               const struct EmpyreanNuisanceCovarianceRow *rows_ptr,
+                                               uintptr_t num_rows);
+
+/**
+ * Write the TT minus UT1 window offsets of the fits to parquet.
+ */
+
+int32_t empyrean_tt_minus_ut1_offsets_write_parquet(const char *path,
+                                                    const struct EmpyreanTTMinusUT1OffsetRow *rows_ptr,
+                                                    uintptr_t num_rows);
+
+/**
+ * Write the TT minus UT1 window offsets of the fits to JSON.
+ */
+
+int32_t empyrean_tt_minus_ut1_offsets_write_json(const char *path,
+                                                 const struct EmpyreanTTMinusUT1OffsetRow *rows_ptr,
+                                                 uintptr_t num_rows);
+
+/**
+ * Write the TT minus UT1 window offsets of the fits to CSV.
+ */
+
+int32_t empyrean_tt_minus_ut1_offsets_write_csv(const char *path,
+                                                const struct EmpyreanTTMinusUT1OffsetRow *rows_ptr,
+                                                uintptr_t num_rows);
+
+/**
+ * The typed refusal of the most recent `empyrean_split_gaussian` call on
+ * this thread: its kind, and `k` and `max` for a `k` above the library.
+ *
+ * Cleared at the start of every `empyrean_split_gaussian` call, so a read
+ * after a call that succeeded reports `EMPYREAN_SPLIT_ERROR_NONE`. The call
+ * itself returns `-1` for a refusal, with the engine's message on
+ * `empyrean_last_error()`. Returns 0, or `-1` for a null `out`.
+ */
+ int32_t empyrean_split_gaussian_error(struct EmpyreanSplitError *out);
+
+/**
  * Find the dominant eigenvalue and eigenvector of a 6x6 symmetric matrix.
  *
  * Returns 0 on success. `eigenvalue_out` receives the eigenvalue,
@@ -9225,7 +15973,11 @@ int32_t empyrean_eigenvector_max_6x6(const double (*matrix)[6][6],
  * eigenvector of the covariance.
  *
  * `weights_out`, `means_out`, `covariances_out` must point to arrays
- * of size K, K×6, and K×6×6 respectively. Returns 0 on success.
+ * of size K, K×6, and K×6×6 respectively. Returns 0 on success; `-1` for a
+ * null pointer and for a refusal of the input, which
+ * `empyrean_split_gaussian_error` names (a `k` of zero or above the library,
+ * a non-finite input, a covariance with no usable variance along the split
+ * direction).
  */
 
 int32_t empyrean_split_gaussian(const double (*mean)[6],
@@ -9246,7 +15998,7 @@ int32_t empyrean_split_gaussian(const double (*mean)[6],
  * # Choosing a basis
  *
  * `frame = 0` (ICRF) with `origin = 0` (solar-system barycenter) is the
- * **construction basis** — the one every consumer of an observer state
+ * **construction basis**, the one every consumer of an observer state
  * requires, and the one to pass when the observers are headed for
  * `empyrean_generate_ephemeris`,
  * `empyrean_builtsystem_generate_ephemeris`, or orbit determination.
@@ -9265,21 +16017,21 @@ int32_t empyrean_split_gaussian(const double (*mean)[6],
  * `0` on success; `result_out` is populated and the caller must free it
  * with `empyrean_observer_result_free()`.
  *
- * Every rejection aborts the whole call — there is no partial output and
+ * Every rejection aborts the whole call; there is no partial output and
  * no silently untransformed entry. The failure codes are split by
  * **remedy**, not flattened, because a channel that collapses them tells
  * an operator to fix their input when the fix is on disk:
  *
- * - `-1` — retry with different arguments: an observatory code is not in
+ * - `-1`: retry with different arguments: an observatory code is not in
  *   the registry; `frame` is one an observer cannot be rotated into
  *   (anything outside ICRF ↔ EclipticJ2000); `origin` names an MPC site
  *   rather than an SPK body; a null pointer or non-UTF-8 code.
- * - `-2` — load or fetch data, the arguments are fine: the code names a
+ * - `-2`: load or fetch data, the arguments are fine: the code names a
  *   space telescope whose SPK is not loaded; `origin` has no SPK
  *   coverage at a requested epoch; an epoch falls outside the loaded
  *   BPC's window, or this context carries no BPC / no observatory
  *   registry at all.
- * - `-5` — allocation failure. `-99` — a panic was caught at the boundary.
+ * - `-5`: allocation failure. `-99`: a panic was caught at the boundary.
  *
  * Call `empyrean_last_error()` for the message in every failing case.
  */
@@ -9294,6 +16046,38 @@ int32_t empyrean_get_observers(const EmpyreanContext *ctx,
                                struct EmpyreanObserverResult *result_out);
 
 /**
+ * Compute observer states at epochs stated in a named time scale, in a
+ * caller-chosen `(frame, origin)` basis.
+ *
+ * As `empyrean_get_observers`, except that each epoch carries its scale:
+ * `epoch_scales[j]` is an observer-stamp code, NOT an `EmpyreanTimeScale`
+ * value (that coding is UTC = 0, TDB = 1, UT = 2; a TDB epoch passed as `1`
+ * would be read here as UTC, with no error). It is one of
+ * `EMPYREAN_OBSERVER_STAMP_NONE` (0, the
+ * epoch is an MJD TDB, no stamp is kept), `EMPYREAN_OBSERVER_STAMP_UTC`
+ * (1, an MJD UTC at or after 1960-01-01) or `EMPYREAN_OBSERVER_STAMP_UT`
+ * (2, an MJD UT before 1960-01-01). A null `epoch_scales` means every
+ * epoch is TDB, which makes this call the same as `empyrean_get_observers`.
+ *
+ * A stamp is converted to TDB once by the engine; the row keeps the stamp
+ * as stated (`stamp_scale`, `stamp_mjd`) beside the TDB instant
+ * (`epoch_mjd_tdb`), and the Earth's rotation reads a UT stamp as UT1. A
+ * scale code outside 0..=2, a non-finite stamp, a UTC stamp before 1960 and
+ * a UT stamp at or after it are refused by name (`-1`); every other code is
+ * as `empyrean_get_observers`.
+ */
+
+int32_t empyrean_get_observers_at(const EmpyreanContext *ctx,
+                                  const char *const *obs_codes,
+                                  uintptr_t num_codes,
+                                  const double *epochs_mjd,
+                                  const int32_t *epoch_scales,
+                                  uintptr_t num_epochs,
+                                  int32_t frame,
+                                  int32_t origin,
+                                  struct EmpyreanObserverResult *result_out);
+
+/**
  * Free an observer result previously returned by `empyrean_get_observers()`.
  *
  * Passing a zeroed/null result is a no-op.
@@ -9301,7 +16085,7 @@ int32_t empyrean_get_observers(const EmpyreanContext *ctx,
  void empyrean_observer_result_free(struct EmpyreanObserverResult *result);
 
 /**
- * Runtime accessor for [`EMPYREAN_ABI_VERSION`] — lets a dynamically
+ * Runtime accessor for [`EMPYREAN_ABI_VERSION`]: lets a dynamically
  * linked consumer confirm the loaded library's frozen-shape contract
  * matches what it compiled against.
  */
@@ -9312,6 +16096,15 @@ int32_t empyrean_get_observers(const EmpyreanContext *ctx,
  *
  * `path_or_content` is a null-terminated UTF-8 string with the ADES
  * content directly (not a file path).
+ *
+ * Returns 0 on success, `-1` for a null pointer or content that is not valid
+ * UTF-8 and for a record the reader refuses (an unknown header column, a data
+ * record before any header, a deprecated mark other than `X`, an unparsable
+ * field, a radar record with both or neither of delay and Doppler): the
+ * remedy is a different file, and `empyrean_last_error()` names the line and
+ * the refusal. Before 0.12.0 a refused record was `-2`. After a refusal,
+ * `empyrean_last_ades_error()` returns the line, the column, the value and
+ * which refusal it was as fields.
  */
 
 int32_t empyrean_read_ades(const char *content,
@@ -9351,7 +16144,7 @@ int32_t empyrean_observations_from_array(const struct EmpyreanObservation *input
  * `obs_time` / `remarks`) are duplicated into freshly-allocated
  * `CString`s so the returned array owns its own memory independent of the
  * input. All scalar fields (including the ADES-native delay/Doppler
- * values) are copied verbatim — no unit conversion, nothing zeroed.
+ * values) are copied verbatim: no unit conversion, nothing zeroed.
  *
  * On success populates `*out_ptr` with the new array and `*out_num` with
  * its length, both freeable with [`empyrean_radar_observations_free`].
@@ -9389,14 +16182,14 @@ void empyrean_radar_observations_free(struct EmpyreanRadarObservation *observati
  *
  * # Return codes
  *
- * - `0` — the batch ran and **at least one** object delivered a fit.
+ * - `0`: the batch ran and **at least one** object delivered a fit.
  *   Individual failures do not abort the batch; check each slot's
  *   `delivered` flag. `results_out` is populated.
- * - [`EMPYREAN_DETERMINE_NONE_DELIVERED`] (`-4`) — the batch ran but
+ * - [`EMPYREAN_DETERMINE_NONE_DELIVERED`] (`-4`): the batch ran but
  *   every object failed. `results_out` IS populated with the per-object
  *   errors and must still be freed.
- * - `-1` — null pointer or malformed input; nothing is written.
- * - `-3` — a batch-level failure (an unparseable weighting config, an
+ * - `-1`: null pointer or malformed input; nothing is written.
+ * - `-3`: a batch-level failure (an unparseable weighting config, an
  *   observation row with no identifier at all) aborted the run before
  *   any object was fitted; nothing is written.
  *
@@ -9427,7 +16220,7 @@ int32_t empyrean_determine(const EmpyreanContext *ctx,
  * Releases every per-object slot (including the fits inside the
  * delivered ones), the per-object identifier / error strings, and the
  * unmatched-seed list. Safe to call on a table returned with
- * [`EMPYREAN_DETERMINE_NONE_DELIVERED`], and idempotent — the table is
+ * [`EMPYREAN_DETERMINE_NONE_DELIVERED`], and idempotent: the table is
  * left empty.
  */
  void empyrean_determine_results_free(struct EmpyreanDetermineResults *results);
@@ -9448,15 +16241,28 @@ int32_t empyrean_determine(const EmpyreanContext *ctx,
  * Evaluation measures how well a FIXED orbit predicts observations; it
  * forms no prior and performs no estimation, so an orbit carrying a
  * state↔Marsden border or a wide carrier scores exactly as the same
- * orbit without one. Nothing is dropped — there is simply nothing for
+ * orbit without one. Nothing is dropped: there is simply nothing for
  * the joint to affect, and this result type carries no orbit to echo
  * one back on. The nine other orbit-reading entry points consume it.
+ *
+ * # Radar rows
+ *
+ * `radar` and `num_radar` carry the radar (delay and Doppler) rows of the
+ * orbit's own object, fitted or scored with the optical rows exactly as
+ * `empyrean_determine` takes them. `null` with `0` is none; `null` with a
+ * count is refused, as are radar rows with no optical row and a radar row
+ * whose object is not the orbit's `object_id` (an orbit that names none takes
+ * the rows as given). Every radar result reaches the caller: the rows carry
+ * residual, influence, test and minimal detectable bias, and the summary,
+ * the warnings and the acceptability numbers are joint over both families.
  */
 
 int32_t empyrean_evaluate(const EmpyreanContext *ctx,
                           const struct EmpyreanOrbit *orbit,
                           const struct EmpyreanObservation *observations,
                           uintptr_t num_observations,
+                          const struct EmpyreanRadarObservation *radar,
+                          uintptr_t num_radar,
                           const struct EmpyreanODConfig *config,
                           struct EmpyreanEvaluateResult *result_out);
 
@@ -9468,12 +16274,25 @@ int32_t empyrean_evaluate(const EmpyreanContext *ctx,
 /**
  * Refine a single orbit estimate with new observations using a
  * Bayesian prior.
+ *
+ * # Radar rows
+ *
+ * `radar` and `num_radar` carry the radar (delay and Doppler) rows of the
+ * orbit's own object, fitted or scored with the optical rows exactly as
+ * `empyrean_determine` takes them. `null` with `0` is none; `null` with a
+ * count is refused, as are radar rows with no optical row and a radar row
+ * whose object is not the orbit's `object_id` (an orbit that names none takes
+ * the rows as given). Every radar result reaches the caller: the rows carry
+ * residual, influence, test and minimal detectable bias, and the summary,
+ * the warnings and the acceptability numbers are joint over both families.
  */
 
 int32_t empyrean_refine(const EmpyreanContext *ctx,
                         const struct EmpyreanOrbit *orbit,
                         const struct EmpyreanObservation *observations,
                         uintptr_t num_observations,
+                        const struct EmpyreanRadarObservation *radar,
+                        uintptr_t num_radar,
                         const struct EmpyreanODConfig *config,
                         struct EmpyreanODResult *result_out);
 
@@ -9481,15 +16300,24 @@ int32_t empyrean_refine(const EmpyreanContext *ctx,
  * Evaluate an observation plan: how much each candidate observation would
  * tighten the prior orbit covariance.
  *
- * `orbit` must carry a 6×6 Cartesian covariance (e.g. a `determine` result).
+ * `orbit` must carry a covariance (e.g. a `determine` result), in any
+ * representation, frame and origin: the planner restates it as Cartesian
+ * about the Solar System barycentre, in its own frame, with the engine's orbit
+ * transform that `empyrean_transform_orbits` runs, the joint covariance
+ * included, and delivers any warning that transform raised with the plan's.
  * `planned` is an array of `num_planned` candidate observations. `orbit_id`
  * may be null (defaults to `"orbit_0"`). On success populates `*result_out`
  * (caller-allocated); free with [`empyrean_plan_result_free`].
  *
- * Returns 0 on success, -1 for a null/invalid argument, -3 if planning fails
- * (missing/singular prior covariance, an infeasible or invalid candidate, an
- * ephemeris-generation error), -99 on an internal panic. The error message is
- * retrievable via `empyrean_last_error()`.
+ * Returns 0 on success; -1 for a null/invalid argument or a refusal of the
+ * caller's own input (an empty plan, a prior without a covariance or with a
+ * singular one, a custom station's code, a radar spec, the uncertainty
+ * method's settings); -2 when the context lacks data the plan needs (an
+ * observer epoch the loaded kernels do not reach); the engine's own category
+ * for any other planning failure (an infeasible candidate, an
+ * ephemeris-generation error); -99 on an internal panic. Before 0.12.0 every
+ * planning failure was -3. The error message is retrievable via
+ * `empyrean_last_error()`.
  */
 
 int32_t empyrean_evaluate_plan(const EmpyreanContext *ctx,
@@ -9544,7 +16372,12 @@ int32_t empyrean_compute_visibility(const EmpyreanContext *ctx,
 /**
  * Propagate orbits to the requested target times.
  *
- * Returns 0 on success, negative error code on failure.
+ * Returns 0 on success, negative error code on failure. A refusal of the
+ * call itself takes the engine's category: `-1` for a refused input (a
+ * repeated orbit id, an empty time grid, a frame or a handle's key that does
+ * not match), `-2` for data the context does not carry (a kernel), `-4` for
+ * a flight that did not converge. (A failed orbit does not fail the call: see
+ * `EmpyreanPropagationResult::outcomes`.)
  * On success, `result_out` is populated with the propagated states.
  * The caller must free the result with `empyrean_propagation_result_free()`.
  *
@@ -9573,6 +16406,16 @@ int32_t empyrean_propagate(const EmpyreanContext *ctx,
  * Cartesian basis. On success `out_series` owns the array; free with
  * [`empyrean_tagged_covariance_series_free`]. On error `out_series` is
  * left null and the detail is on `empyrean_last_error()`.
+ *
+ * # An orbit the propagation failed
+ *
+ * An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and
+ * no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`
+ * carries its id, its index and the engine's own reason, and the error
+ * location its id and index), and the return code is the failure's core
+ * category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`
+ * did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read
+ * `outcomes[orbit_index].status` first to tell the two apart.
  *
  * # Safety
  * `result` must be a valid pointer returned by `empyrean_propagate`;
@@ -9614,6 +16457,16 @@ int32_t empyrean_propagation_covariance_series_cartesian(const struct EmpyreanPr
  * The same `EMPYREAN_TAGGED_COV_*` codes as the covariance-series
  * accessors, so a caller branches on one set.
  *
+ * # An orbit the propagation failed
+ *
+ * An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and
+ * no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`
+ * carries its id, its index and the engine's own reason, and the error
+ * location its id and index), and the return code is the failure's core
+ * category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`
+ * did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read
+ * `outcomes[orbit_index].status` first to tell the two apart.
+ *
  * # Safety
  * `result` and `out` must be valid pointers; `result` from
  * `empyrean_propagate`.
@@ -9629,7 +16482,7 @@ int32_t empyrean_propagation_joint_at(const struct EmpyreanPropagationResult *re
  * [`EmpyreanPackedJoint`](crate::joint::EmpyreanPackedJoint) written by
  * [`empyrean_propagation_joint_at`].
  *
- * Idempotent — the pointer is nulled and the length zeroed — and a null
+ * Idempotent: the pointer is nulled and the length zeroed, and a null
  * argument is a no-op. Do **not** call it on the `orbit_cov` of an OD
  * result or a propagated state: those are owned by their parent and
  * released by the parent's own free function.
@@ -9644,6 +16497,24 @@ int32_t empyrean_propagation_joint_at(const struct EmpyreanPropagationResult *re
  * Resolved-kind tagged covariance at a single `(orbit_index,
  * epoch_index)`, Cartesian basis (the gm-free point query). `out` is
  * written on success.
+ *
+ * The covariance is the engine's own for that row, the one the propagated
+ * state publishes and `empyrean_propagation_joint_at` returns, with the
+ * expansion index the engine attached to it. A row the engine holds none for
+ * is refused (`EMPYREAN_TAGGED_COV_SAMPLE_COVARIANCE_MISSING`, with the
+ * engine's reason in the last error where it names one) and never rebuilt from
+ * the sensitivity chain. Free `out->joint` with
+ * `empyrean_orbit_covariance_free`.
+ *
+ * # An orbit the propagation failed
+ *
+ * An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and
+ * no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`
+ * carries its id, its index and the engine's own reason, and the error
+ * location its id and index), and the return code is the failure's core
+ * category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`
+ * did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read
+ * `outcomes[orbit_index].status` first to tell the two apart.
  *
  * # Safety
  * `result` and `out` must be valid pointers; `result` from `empyrean_propagate`.
@@ -9712,8 +16583,8 @@ int32_t empyrean_query_horizons(const char *const *object_ids,
  * the epoch in MJD TDB. `cache_dir` may be null to skip caching, or
  * a directory path where Horizons JSON responses are cached on disk.
  *
- * On success writes the position (AU) to `out_pos` (length 3) and the
- * velocity (AU/day) to `out_vel` (length 3) — both solar-system
+ * On success writes the position (au) to `out_pos` (length 3) and the
+ * velocity (au/day) to `out_vel` (length 3), both solar-system
  * barycenter (SSB) centered, ICRF.
  */
 
@@ -9732,7 +16603,8 @@ int32_t empyrean_query_horizons_vectors(const char *command,
  * MPC API returns ADES_DF JSON; this function parses each row into
  * the C-ABI [`EmpyreanObservation`] struct, filling the full ADES
  * schema (perm_id / prov_id / trk_sub / mode / sys / ctr / pos1-3 /
- * rms_corr / mag / rms_mag / band / ast_cat / phot_cat / phot_ap /
+ * rms_corr / rms_time_s / prec_time_microday / mag / rms_mag / band /
+ * ast_cat / phot_cat / phot_ap /
  * log_snr / seeing / exp / rms_fit / n_stars / notes / remarks) when
  * present in the JSON.
  *
@@ -9753,7 +16625,7 @@ int32_t empyrean_query_observations(const char *const *designations,
  *
  * `designations` is an array of `num_designations` null-terminated UTF-8
  * designations (e.g. `"99942"`, `"2024 YR4"`). Asteroid radar astrometry
- * is a JPL SSD product — it is **not** served by the MPC observations API
+ * is a JPL SSD product; it is **not** served by the MPC observations API
  * (`empyrean_query_observations` returns only optical / occultation
  * records), so radar ships as its own live-query entry point. JPL
  * `sb_radar` JSON records are converted to ADES-native scott
@@ -9768,7 +16640,7 @@ int32_t empyrean_query_observations(const char *const *designations,
  * An object with no radar astrometry contributes no records (it is not an
  * error). A JPL record that fails to parse (missing required field, or an
  * unrecognised DSN station code) is rejected loudly rather than silently
- * dropped — the whole call fails so no radar quietly goes missing.
+ * dropped: the whole call fails so no radar quietly goes missing.
  *
  * On success `*out_ptr` carries a heap-allocated array of length
  * `*out_num`. Free with
@@ -9783,13 +16655,17 @@ int32_t empyrean_query_radar(const char *const *designations,
 
 /**
  * Construct a new orbit-determination session over a fixed
- * observation set.
+ * observation set: the optical rows and, beside them, the radar rows (`null`
+ * with 0 is none; `null` with a count is refused). Radar rows with no optical
+ * row are refused. The masking, history and diff index the optical rows
+ * first and the radar rows after them, as one list of
+ * `num_observations + num_radar`.
  *
  * `config` is parsed by the same builder the one-shot
  * `empyrean_determine` / `empyrean_evaluate` / `empyrean_refine`
- * entry points use, so every field — weighting preset and additional
+ * entry points use, so every field, weighting preset and additional
  * layers, debiasing, rejection, solve-for, origin and output-epoch
- * policy — resolves identically on both surfaces. A malformed
+ * policy, resolves identically on both surfaces. A malformed
  * weighting layer is rejected here, before any fitting: the call
  * returns null with the reason in `empyrean_last_error`.
  *
@@ -9800,6 +16676,8 @@ int32_t empyrean_query_radar(const char *const *designations,
 
 EmpyreanSession *empyrean_session_new(const struct EmpyreanObservation *observations,
                                       uintptr_t num_observations,
+                                      const struct EmpyreanRadarObservation *radar,
+                                      uintptr_t num_radar,
                                       const struct EmpyreanODConfig *config);
 
 /**
@@ -9914,9 +16792,7 @@ int32_t empyrean_get_states(const EmpyreanContext *ctx,
  * Parse an ISO 8601 UTC string (e.g. ``"2024-08-01T00:00:00.000Z"``)
  * to MJD in the requested target scale.
  *
- * `scale` is [`EMPYREAN_TIME_SCALE_UTC`](crate::EMPYREAN_TIME_SCALE_UTC)
- * (`0`) for UTC or [`EMPYREAN_TIME_SCALE_TDB`](crate::EMPYREAN_TIME_SCALE_TDB)
- * (`1`) for TDB.
+ * `scale` is an [`EmpyreanTimeScale`] value: `0` UTC, `1` TDB, `2` UT.
  *
  * On success writes the MJD value to `*out_mjd` and returns 0.
  * On failure returns a negative code; consult
@@ -9927,9 +16803,7 @@ int32_t empyrean_get_states(const EmpyreanContext *ctx,
 /**
  * Format an MJD value (in the given scale) as an ISO 8601 UTC string.
  *
- * `scale` is [`EMPYREAN_TIME_SCALE_UTC`](crate::EMPYREAN_TIME_SCALE_UTC)
- * (`0`) for UTC or [`EMPYREAN_TIME_SCALE_TDB`](crate::EMPYREAN_TIME_SCALE_TDB)
- * (`1`) for TDB. Writes a null-terminated
+ * `scale` is an [`EmpyreanTimeScale`] value: `0` UTC, `1` TDB, `2` UT. Writes a null-terminated
  * string of length ≤ `buf_len-1` into `out_buf`. A 32-byte buffer is
  * always sufficient (typical output is 24 bytes:
  * ``"2024-08-01T00:00:00.000Z"``).
@@ -9937,6 +16811,42 @@ int32_t empyrean_get_states(const EmpyreanContext *ctx,
  * Returns 0 on success; negative on failure.
  */
  int32_t empyrean_mjd_to_iso(double mjd, int32_t scale, char *out_buf, uintptr_t buf_len);
+
+/**
+ * Convert an MJD value from one time scale to another, numerically.
+ *
+ * `from` and `to` are [`EmpyreanTimeScale`] values (`0` UTC, `1` TDB,
+ * `2` UT). No text is formed on the way: the two stamps are numbers
+ * end to end. Same-scale pairs validate the stamp (finite, and in
+ * range for UT) and return it unchanged.
+ *
+ * On success writes the converted MJD to `*out` and returns 0.
+ * Returns `-1` for a null pointer or an unknown scale and `-3` when
+ * the conversion is refused (a non-finite stamp, a stamp outside the
+ * range of the scale); consult
+ * [`empyrean_last_error`](crate::empyrean_last_error).
+ */
+ int32_t empyrean_mjd_to_mjd(double mjd, int32_t from, int32_t to, double *out);
+
+/**
+ * Parse a time scale name (`"UTC"`, `"TDB"` or `"UT"`, exactly as
+ * [`empyrean_time_scale_name`] writes them) to its [`EmpyreanTimeScale`]
+ * value.
+ *
+ * Returns 0 and writes the value to `*out` on success; `-1` for a null
+ * pointer, invalid UTF-8 or a name that is not one of the three.
+ */
+ int32_t empyrean_time_scale_parse(const char *name, int32_t *out);
+
+/**
+ * Write the name of a time scale (`"UTC"`, `"TDB"` or `"UT"`) as a
+ * null-terminated string into `buf` (at most `len` bytes including the
+ * terminator; 4 always suffices).
+ *
+ * Returns 0 on success; `-1` for a null buffer, a zero length or an
+ * unknown scale; `-2` when the buffer is too small.
+ */
+ int32_t empyrean_time_scale_name(int32_t scale, char *buf, uintptr_t len);
 
 /**
  * Transform a **batch** of coordinate states to a new representation,
@@ -9949,9 +16859,17 @@ int32_t empyrean_get_states(const EmpyreanContext *ctx,
  * numerical one.
  *
  * `states` and `states_out` are both caller-owned arrays of exactly
- * `num_states` elements — nothing is heap-allocated here and there is no
- * result to free. They may not overlap. `num_states == 0` is a valid
+ * `num_states` elements. They may not overlap. `num_states == 0` is a valid
  * no-op call (both pointers are then ignored and may be null).
+ *
+ * The engine's typed warnings for the batch come back through
+ * `warnings_out` and `num_warnings_out`: on success `*warnings_out` is an
+ * owned array of `*num_warnings_out` records (null and 0 when the transform
+ * raised none), freed with `empyrean_propagation_warnings_free`. Both are
+ * set to null and 0 on every path, failures included. Passing null for
+ * either declines the channel; a transform that then raises a warning fails
+ * with `-2` naming it, so a warning is never dropped. The carrier-less batch
+ * raises none today.
  *
  * # What the batch does and does not buy
  *
@@ -9959,13 +16877,13 @@ int32_t empyrean_get_states(const EmpyreanContext *ctx,
  * state and the engine pays each once per distinct key rather than once
  * per state: gravitational-parameter resolution (keyed on the origin)
  * and the origin shift (keyed on `(from, to, epoch)`). States sharing an
- * epoch — a catalogue snapshot, a sigma-point cloud — reuse one shift.
+ * epoch (a catalogue snapshot, a sigma-point cloud) reuse one shift.
  *
  * Note what that does **not** buy: those memos are scoped to the
  * context, not to the call, so a loop over
  * [`empyrean_transform_coordinates_single`] on the same context hits
  * them too. Measured against such a loop the batch is ~17% faster from a
- * thousand states up and indistinguishable at one — what it saves is the
+ * thousand states up and indistinguishable at one; what it saves is the
  * per-call boundary crossing, not the shift. Reach for it for the shape
  * (one call, one error, one index) rather than for a large speedup. A
  * batch that reuses nothing costs the same as the equivalent
@@ -9974,13 +16892,13 @@ int32_t empyrean_get_states(const EmpyreanContext *ctx,
  * # Returns
  *
  * `0` on success. `-1` for a null pointer or an unresolvable target
- * basis — an argument-shaped failure of the call as a whole; `-2` when
+ * basis: an argument-shaped failure of the call as a whole; `-2` when
  * an individual element fails, whether the input state is malformed,
  * the engine refuses it, or its result cannot be marshaled back out.
  * **Fail-fast, with the index**: the first failing element aborts the
  * batch, `states_out` is left untouched, and `empyrean_last_error()`
  * names the zero-based index of the element that failed along with its
- * underlying cause. No partial output is ever written — a batch either
+ * underlying cause. No partial output is ever written: a batch either
  * transforms completely or not at all.
  */
 
@@ -9990,7 +16908,9 @@ int32_t empyrean_transform_coordinates(const EmpyreanContext *ctx,
                                        int32_t target_representation,
                                        int32_t target_frame,
                                        int32_t target_origin,
-                                       struct CoordinateState *states_out);
+                                       struct CoordinateState *states_out,
+                                       struct EmpyreanPropagationWarning **warnings_out,
+                                       uintptr_t *num_warnings_out);
 
 /**
  * Transform **one** coordinate state to a new representation, frame,
@@ -9998,7 +16918,7 @@ int32_t empyrean_transform_coordinates(const EmpyreanContext *ctx,
  *
  * The single-state unit of work; [`empyrean_transform_coordinates`] is
  * the batched form that transforms a whole array in one call. Reach for
- * the batch when a whole table is going to the same target basis — for
+ * the batch when a whole table is going to the same target basis, for
  * the call shape (one call, one error, one index), not for a large
  * speedup: the engine's memos are scoped to the context, so a loop over
  * this function on the same context amortizes them just as well. See
@@ -10023,8 +16943,8 @@ int32_t empyrean_transform_coordinates_single(const EmpyreanContext *ctx,
                                               struct CoordinateState *output);
 
 /**
- * Transform a batch of **orbits** — state AND its full packed-joint
- * covariance — to a new representation, frame, and/or origin.
+ * Transform a batch of **orbits** (state AND its full packed-joint
+ * covariance) to a new representation, frame, and/or origin.
  *
  * The orbit-level dual of [`empyrean_transform_coordinates`]: where that
  * transforms a bare [`CoordinateState`] and **refuses** a covariance-bearing
@@ -10035,19 +16955,35 @@ int32_t empyrean_transform_coordinates_single(const EmpyreanContext *ctx,
  *
  * `orbits` is a caller-owned array of `num_orbits` [`EmpyreanOrbit`]; `out` is
  * a caller-allocated [`EmpyreanOrbitBatch`] the library fills and the caller
- * releases with [`empyrean_orbits_batch_free`] — each output joint's triangle
+ * releases with [`empyrean_orbits_batch_free`]; each output joint's triangle
  * is library-owned, the same ownership the orbit readers use. Each output
  * orbit's covariance is the transported joint, marshaled through the one
  * packed-joint wire (angular state rows in degrees); the flat
  * `CoordinateState.covariance` is its state block, derived from the joint.
  *
+ * The engine's typed warnings for the transform (a covariance carried
+ * through a singular map, say) come back through `warnings_out` and
+ * `num_warnings_out`: on success `*warnings_out` is an owned array of
+ * `*num_warnings_out` records (null and 0 when the transform raised none),
+ * freed with `empyrean_propagation_warnings_free`. Both are set to null and 0
+ * on every path, failures included. Passing null for either declines the
+ * channel; a transform that then raises a warning fails with `-2` naming it,
+ * so a warning is never dropped.
+ *
+ * **Ids.** Every orbit comes back under the ids it went in with, row for row,
+ * in `out`'s `orbit_ids` and `object_ids` arrays (the output orbit's own
+ * `orbit_id` and `object_id` pointers stay null, as on every batch the library
+ * hands out). An orbit whose `orbit_id` is null or empty is named by its
+ * position, `orbit_<row>`, and an `object_id` that was null comes back null.
+ * No positional name is ever put over an `orbit_id` the caller supplied.
+ *
  * # Returns
  *
  * `0` on success. `-1` for a null pointer or an unresolvable target basis. A
  * per-orbit input refusal keeps its packed-joint code (−40…−49, e.g. a
- * malformed wire joint). `-2` when the engine refuses the transform — the
+ * malformed wire joint). `-2` when the engine refuses the transform: the
  * failing orbit's index is named in `empyrean_last_error` (the engine's
- * `TransformError::Element`) — or when the result cannot be marshaled back
+ * `TransformError::Element`), or when the result cannot be marshaled back
  * out. `num_orbits == 0` is a valid no-op leaving `out` empty.
  */
 
@@ -10057,6 +16993,18 @@ int32_t empyrean_transform_orbits(const EmpyreanContext *ctx,
                                   int32_t target_representation,
                                   int32_t target_frame,
                                   int32_t target_origin,
-                                  struct EmpyreanOrbitBatch *out);
+                                  struct EmpyreanOrbitBatch *out,
+                                  struct EmpyreanPropagationWarning **warnings_out,
+                                  uintptr_t *num_warnings_out);
+
+/**
+ * Free an array of warning records returned by a call that hands one out
+ * directly (the coordinate and orbit transforms). A result that owns its
+ * warnings frees them with itself; passing those here is a double free.
+ * Null or a zero count is a no-op.
+ */
+
+void empyrean_propagation_warnings_free(struct EmpyreanPropagationWarning *warnings,
+                                        uintptr_t num_warnings);
 
 #endif  /* EMPYREAN_H */

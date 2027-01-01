@@ -9,7 +9,7 @@ extension.
 The contracts locked here:
 
 * Every ``PlannedObservation`` field reaches the wire, and an absent
-  optional lowers to the NaN sentinel the C ABI reads — never to a
+  optional lowers to the NaN sentinel the C ABI reads, never to a
   substituted number. ``radar_snr=None`` is a *request* to derive the
   SNR from the link budget, not a missing value, and it lowers the same
   way.
@@ -95,10 +95,24 @@ EXPECTED_COLUMNS = [
     "radar_snr",
     "radar_range_km",
     "radar_provenance",
+    "destruction_probability",
+    "destruction_probability_upper",
+    "destruction_probability_rung",
+    "destruction_probability_conditioned",
+    "sky_mean_shift_arcsec",
+    "curvature_index",
+    "sigma_ra_stated_arcsec",
+    "sigma_dec_stated_arcsec",
+    "sigma_ra_used_arcsec",
+    "sigma_dec_used_arcsec",
+    "sigma_scale_applied",
+    "sigma_source",
+    "weighting_catalog",
+    "weighting_program",
 ]
 
 # The PlanMetrics schema, in order. `stage` labels which end of the
-# campaign a row describes; the rest mirror EmpyreanCovarianceMetrics —
+# campaign a row describes; the rest mirror EmpyreanCovarianceMetrics,
 # the five summary scalars plus the log-det delivered/withheld contract.
 EXPECTED_METRIC_COLUMNS = [
     "stage",
@@ -112,7 +126,7 @@ EXPECTED_METRIC_COLUMNS = [
 ]
 
 # Apophis state at MJD 61000 TDB, shifted to the barycentric ecliptic
-# basis the planner evaluates in. Hardcoded so the fixture is hermetic —
+# basis the planner evaluates in. Hardcoded so the fixture is hermetic:
 # no SBDB/Horizons fetch, no bundled file.
 _EPOCH_MJD_TDB = 61000.0
 _APOPHIS_SSB_ECLIPTIC = {
@@ -200,7 +214,7 @@ def test_optical_candidate_lowers_every_field():
     assert wire["optical_code"] == "F51"
     assert wire["optical_sigma_ra_arcsec"] == 0.2
     assert wire["optical_sigma_dec_arcsec"] == 0.35
-    # Every radar slot still ships — the C struct is flat and reads the
+    # Every radar slot still ships; the C struct is flat and reads the
     # radar half only when kind == 1, but a missing key would be a
     # KeyError at the binding, not a silent default.
     for key in ("radar_snr", "radar_target_h_mag", "radar_target_diameter_km"):
@@ -254,7 +268,7 @@ def test_supplied_snr_lowers_as_a_number():
 def test_planning_config_default_lowering_is_a_no_op():
     wire = PlanningConfig()._to_wire_dict()
     assert wire["force_model"] == "standard"
-    assert wire["epsilon"] == 1e-9, "epsilon default must match the engine default"
+    assert wire["epsilon"] == 1e-7, "epsilon default must match the distribution GR15 default"
     assert wire["observatories"] == []
     # The Python surface spells "all available cores" 0 (matching
     # ODConfig.num_threads); the C ABI spells it -1.
@@ -267,7 +281,7 @@ def test_config_knobs_evaluate_plan_never_reads_are_refused_at_its_call():
 
     Since ``compute_visibility`` **does** read the observatories (they
     carry its gates and twilight thresholds), a config carrying them is
-    valid to CONSTRUCT — the refusal is specific to ``evaluate_plan`` and
+    valid to CONSTRUCT; the refusal is specific to ``evaluate_plan`` and
     fires at its call, with a message naming the field and the
     alternative. Delete the matching arm in
     ``PlanningConfig._reject_unread_knobs`` if a release ever wires one of
@@ -280,7 +294,7 @@ def test_config_knobs_evaluate_plan_never_reads_are_refused_at_its_call():
         )
     ]
 
-    # Construction no longer refuses observatories — compute_visibility reads them.
+    # Construction no longer refuses observatories; compute_visibility reads them.
     cfg = PlanningConfig(observatories=[_observatory()])
     with pytest.raises(ValueError) as exc:
         evaluate_plan(orbit, planned, cfg)
@@ -299,7 +313,7 @@ def test_unread_config_knobs_set_after_construction_are_still_refused_as_valueer
     field assigned after construction never re-runs ``__post_init__``.
     Without the second check inside ``evaluate_plan`` the caller would
     fall through to the Rust wrapper's guard and get a ``RuntimeError``
-    from the engine layer — the wrong class for a caller mistake caught
+    from the engine layer, the wrong class for a caller mistake caught
     before the engine runs, and not what the field docstrings promise.
     """
     orbit = _plan_orbit()
@@ -371,7 +385,7 @@ def test_observatory_config_lowering_covers_every_dataclass_field():
     """Forcing function: a new ObservatoryConfig field must reach the wire.
 
     The twin of the PlanningConfig check below. This class drifted once
-    already — it mirrored four of the Rust struct's six fields, and the
+    already; it mirrored four of the Rust struct's six fields, and the
     two it dropped were the ones with no test naming them.
 
     Every field is set here, so an optional that lowers only when set is
@@ -402,7 +416,7 @@ def test_observatory_config_lowering_covers_every_dataclass_field():
     )
     missing = declared - lowered
     assert not missing, (
-        f"ObservatoryConfig field(s) never reach the wire: {sorted(missing)} — "
+        f"ObservatoryConfig field(s) never reach the wire: {sorted(missing)}, "
         f"add them to ObservatoryConfig._to_wire_dict and to the binding's "
         f"build_planning_config_from_dict."
     )
@@ -419,7 +433,7 @@ def test_config_lowering_covers_every_dataclass_field():
     lowered = set(PlanningConfig()._to_wire_dict())
     missing = declared - lowered
     assert not missing, (
-        f"PlanningConfig field(s) never reach the wire: {sorted(missing)} — "
+        f"PlanningConfig field(s) never reach the wire: {sorted(missing)}, "
         f"add them to PlanningConfig._to_wire_dict and to the binding's "
         f"build_planning_config_from_dict."
     )
@@ -437,7 +451,7 @@ def test_planned_observation_lowering_covers_every_dataclass_field():
     )
     missing = declared - lowered
     assert not missing, (
-        f"PlannedObservation field(s) never reach the wire: {sorted(missing)} — "
+        f"PlannedObservation field(s) never reach the wire: {sorted(missing)}, "
         f"add them to _to_wire_dict, to _PLANNED_COLUMNS, and to the "
         f"binding's build_planned_observations."
     )
@@ -488,7 +502,7 @@ def test_optical_sigma_must_be_positive():
 
 def test_non_positive_snr_is_rejected_rather_than_read_as_absent():
     """A zero or negative SNR is a mistake, not a request to run the link
-    budget — only ``None`` means that."""
+    budget, only ``None`` means that."""
     with pytest.raises(ValueError, match="radar_snr"):
         PlannedObservation.radar(
             Epochs.from_mjd(61000.0, scale="tdb"),
@@ -553,7 +567,7 @@ def _metrics_out(
     post_withheld: int,
     post_method: int,
 ) -> dict[str, object]:
-    """A minimal binding output dict feeding ``_metrics_table`` — the two
+    """A minimal binding output dict feeding ``_metrics_table``, the two
     metric blocks with a chosen log-det contract per stage. A non-zero
     withheld code carries a NaN value, mirroring the binding."""
     out: dict[str, object] = {}
@@ -574,7 +588,7 @@ def _metrics_out(
 def test_metrics_table_decodes_the_log_det_contract():
     """A delivered metric carries a finite ``log_det`` and the ``"none"``
     reason; a metric past a second-order transport carries a NaN AND the
-    ``SECOND_ORDER_MOMENT`` reason — the pair, never a NaN without it."""
+    ``SECOND_ORDER_MOMENT`` reason, the pair, never a NaN without it."""
     # prior delivered (code 0), posterior withheld under second-order (1).
     metrics = _metrics_table(_metrics_out(0, -1, 1, -1))
     prior = metrics.prior()
@@ -604,7 +618,7 @@ def test_metrics_table_names_the_sampled_transport_kind():
 
 def test_metrics_table_refuses_an_unknown_withheld_code():
     """An unrecognized reason is refused by name, never coerced to
-    'delivered' — which would read a NaN as a real log-det."""
+    'delivered', which would read a NaN as a real log-det."""
     with pytest.raises(RuntimeError, match="withheld"):
         _metrics_table(_metrics_out(0, -1, 9, -1))
 
@@ -659,7 +673,7 @@ def test_best_by_information_gain_returns_rank_order():
     """The rows come back best-first, not in table order.
 
     ``apply_mask`` returns the right SET in table order, which silently
-    breaks the ranking the method promises — the reason this helper goes
+    breaks the ranking the method promises, the reason this helper goes
     through ``take`` with the sorted index array.
     """
     # Best (smallest reduction factor) is the LAST row, so a table-order
@@ -725,32 +739,34 @@ def test_evaluate_plan_rejects_an_orbit_without_covariance():
         evaluate_plan(bare, _full_plan())
 
 
-def test_evaluate_plan_names_the_fix_for_a_non_barycentric_orbit():
-    """A heliocentric fit is the common input; the refusal has to say how
-    to convert it, not just that it is wrong."""
-    orbit = _plan_orbit()
-    coords = orbit.coordinates
-    helio = CartesianOrbits.from_kwargs(
-        orbit_id=orbit.orbit_id,
-        object_id=orbit.object_id,
-        coordinates=CartesianCoordinates.from_kwargs(
-            epochs=coords.epochs,
-            x=coords.x,
-            y=coords.y,
-            z=coords.z,
-            vx=coords.vx,
-            vy=coords.vy,
-            vz=coords.vz,
-            frame="ecliptic_j2000",
-            origin=["Sun"],
-            covariance=coords.covariance,
-        ),
-    )
-    with pytest.raises(ValueError) as exc:
-        evaluate_plan(helio, _full_plan())
-    message = str(exc.value)
-    assert "barycenter" in message, message
-    assert "transform_coordinates" in message, message
+def _tables_equal(a, b) -> bool:
+    return a.table.equals(b.table)
+
+
+def test_evaluate_plan_takes_a_heliocentric_orbit_like_the_one_moved_by_hand():
+    """A fit is about the Sun: the plan restates it, with the engine's own
+    transform, so its metrics equal those of the orbit moved by hand."""
+    helio = transform_orbits(_plan_orbit_with_joint(), CartesianOrbits, origin="Sun").orbits
+    by_hand = transform_orbits(helio, CartesianOrbits, origin="SSB").orbits
+    assert helio.coordinates.x.to_pylist() != by_hand.coordinates.x.to_pylist(), "a real shift"
+    planned = _full_plan()
+    direct = evaluate_plan(helio, planned)
+    moved = evaluate_plan(by_hand, planned)
+    assert _tables_equal(direct.metrics, moved.metrics)
+    assert _tables_equal(direct.candidates, moved.candidates)
+
+
+@pytest.mark.parametrize("target", ["cometary", "keplerian"])
+def test_evaluate_plan_takes_an_orbit_in_elements_like_the_one_moved_by_hand(target):
+    from empyrean import CometaryOrbits, KeplerianOrbits
+
+    orbit_cls = CometaryOrbits if target == "cometary" else KeplerianOrbits
+    elements = transform_orbits(_plan_orbit_with_joint(), orbit_cls, origin="Sun").orbits
+    by_hand = transform_orbits(elements, CartesianOrbits, origin="SSB").orbits
+    planned = _full_plan()
+    direct = evaluate_plan(elements, planned)
+    moved = evaluate_plan(by_hand, planned)
+    assert _tables_equal(direct.metrics, moved.metrics)
 
 
 # ── Engine round-trip ────────────────────────────────────────────────
@@ -763,7 +779,7 @@ def plan():
 
 
 def _observatory() -> ObservatoryConfig:
-    """A fully specified site — the dataclass invents no defaults, so a
+    """A fully specified site; the dataclass invents no defaults, so a
     refusal test has to say what it is refusing."""
     return ObservatoryConfig(
         obs_code="F51",
@@ -775,7 +791,7 @@ def _observatory() -> ObservatoryConfig:
 
 @pytest.mark.validation
 def test_plan_round_trip_populates_every_block(plan):
-    """One plan, four candidates, both kinds — each block populated only
+    """One plan, four candidates, both kinds; each block populated only
     on its own rows, and the campaign can only add information."""
     assert plan.orbit_id == "apophis_plan", plan.orbit_id
     assert plan.active_width == 6, plan.active_width
@@ -800,7 +816,7 @@ def test_plan_round_trip_populates_every_block(plan):
 @pytest.mark.validation
 def test_log_det_is_delivered_and_the_gain_is_finite(plan):
     """This seam runs the single-linearization (Linear) fold, so both
-    metric rows DELIVER log_det (finite) and name no withheld reason — the
+    metric rows DELIVER log_det (finite) and name no withheld reason; the
     delivered half of the complementary pair. The epoch-invariant gain
     rides the result and is finite regardless."""
     prior = plan.metrics.prior()
@@ -930,7 +946,7 @@ def test_selection_helpers_run_against_a_real_plan(plan):
     gains = plan.candidates.marginal_volume_reduction.to_numpy(zero_copy_only=False)
     kept = best.marginal_volume_reduction.to_numpy(zero_copy_only=False)
     assert max(kept) <= sorted(gains)[1], (kept, gains)
-    # Rank order, not table order — see test_best_by_information_gain_returns_rank_order.
+    # Rank order, not table order; see test_best_by_information_gain_returns_rank_order.
     assert list(kept) == sorted(kept), f"best-first ranking not preserved: {kept}"
 
     codes = plan.candidates.obs_code.to_pylist()
@@ -992,8 +1008,8 @@ def test_radar_rows_always_report_observable_true(plan):
     """The column means different things per kind, and the radar half is
     a structural constant.
 
-    No radar feasibility test runs on this entry point — not even the
-    antenna-elevation limit the station capability itself declares — so a
+    No radar feasibility test runs on this entry point, not even the
+    antenna-elevation limit the station capability itself declares, so a
     radar row can never carry ``False``. Pinning it keeps the docstring
     honest: if the engine ever starts gating radar rows, this fails and
     the doc has to be rewritten.
@@ -1051,7 +1067,7 @@ def test_every_candidate_actually_informed_the_fit(plan):
     The engine has a silent no-op fallback: a candidate whose Jacobian is
     missing is reported with a reduction factor of exactly 1.0, zero
     position improvement, and the prior σ copied into the post-fold
-    fields — indistinguishable from a candidate that was evaluated and
+    fields, indistinguishable from a candidate that was evaluated and
     found worthless. Every band below excludes those values, so a fixture
     that stopped informing the fit fails here rather than passing
     vacuously.
@@ -1084,8 +1100,8 @@ def test_every_candidate_actually_informed_the_fit(plan):
         assert np.isfinite(values).all(), f"{column} is not finite: {values}"
         assert (values > 0.0).all(), f"{column} carries a structural zero: {values}"
 
-    # The seventh sky-plane column cannot carry a `> 0` band — it is an
-    # atan2 result that is legitimately negative for westward sky motion —
+    # The seventh sky-plane column cannot carry a `> 0` band: it is an
+    # atan2 result that is legitimately negative for westward sky motion,
     # so it gets a range assertion instead. Without it this is the one
     # column with no finiteness check at any layer, and it is the one
     # whose formula can produce NaN from a degenerate motion vector.
@@ -1099,7 +1115,7 @@ def test_radar_index_ranks_the_radar_candidates_by_epoch(plan):
     """The radar half of the ``index`` cross-link contract.
 
     A radar row carries no epoch, so ``index`` is the only key back to
-    the input — and it numbers the radar candidates in epoch order, not
+    the input, and it numbers the radar candidates in epoch order, not
     submission order.
     """
     kinds = plan.candidates.kind.to_pylist()
@@ -1148,7 +1164,7 @@ def test_a_radar_only_plan_returns_an_empty_ephemeris():
 @pytest.mark.validation
 def test_a_singular_prior_covariance_is_refused():
     """The documented ``RuntimeError`` for a prior that cannot be
-    inverted — the guard that replaced a silent fall-back to the prior."""
+    inverted, the guard that replaced a silent fall-back to the prior."""
     orbit = _plan_orbit()
     cov = np.zeros((1, 6, 6))
     # Rank-deficient: the last state direction carries no information, so
@@ -1274,7 +1290,7 @@ def test_force_model_accepts_the_enum_and_a_bare_string_and_refuses_junk():
 
 def test_planned_columns_map_covers_the_whole_wire_dict():
     """The transposition map is the layer where a new wire field would be
-    dropped for the whole batch — the dataclass-side reflection test
+    dropped for the whole batch; the dataclass-side reflection test
     above cannot see it."""
     from empyrean.planning.plan import _PLANNED_COLUMNS
 
@@ -1310,75 +1326,16 @@ def _state_joint(cov6: np.ndarray) -> PackedJoint:
 
 
 def _plan_orbit_with_joint() -> CartesianOrbits:
-    """:func:`_plan_orbit` carrying a width-6 state joint — the covariance
+    """:func:`_plan_orbit` carrying a width-6 state joint, the covariance
     authority ``transform_orbits`` transports to a non-Cartesian basis."""
     cov6 = np.diag([1e-14, 1e-14, 1e-14, 1e-18, 1e-18, 1e-18])
     return _plan_orbit().set_column("covariance", PackedJoints.from_joints([_state_joint(cov6)]))
 
 
-@pytest.mark.parametrize("target", ["cometary", "keplerian"])
-def test_evaluate_plan_refuses_a_non_cartesian_orbit(target):
-    """The covariance is consumed as a Cartesian state prior and is never
-    converted.
-
-    Nothing below this guard inspects the representation: the engine tags
-    a covariance by representation and then reads indices 0-2 as AU
-    positions and 3-5 as AU/day velocities regardless. A cometary
-    covariance therefore produced plausible finite numbers that meant
-    nothing — the worst failure shape, since no exception ever surfaced.
-
-    The covariance rides the orbit's packed joint, so a non-Cartesian
-    covariance-bearing orbit is built via :func:`transform_orbits` (the
-    covariance-bearing transform) — and the guard must still refuse it.
-    """
-    from empyrean import CometaryOrbits, KeplerianOrbits
-
-    orbit_cls = CometaryOrbits if target == "cometary" else KeplerianOrbits
-    orbit = transform_orbits(_plan_orbit_with_joint(), orbit_cls)
-
-    assert not orbit.covariance.row_is_empty(0), "fixture must keep its covariance"
-    with pytest.raises(ValueError) as exc:
-        evaluate_plan(orbit, _full_plan())
-    message = str(exc.value)
-    assert "Cartesian" in message, message
-    assert "transform_coordinates" in message, f"the refusal must name the fix: {message}"
-
-
-def test_both_basis_guards_name_the_same_one_call_conversion():
-    """A caller whose orbit is wrong on both axes should not have to
-    discover the fix twice."""
-    from empyrean.planning.plan import _CONVERSION_HINT
-
-    assert "CartesianCoordinates" in _CONVERSION_HINT
-    assert "SSB" in _CONVERSION_HINT
-
-    helio = _plan_orbit()
-    coords = helio.coordinates
-    helio = CartesianOrbits.from_kwargs(
-        orbit_id=helio.orbit_id,
-        object_id=helio.object_id,
-        coordinates=CartesianCoordinates.from_kwargs(
-            epochs=coords.epochs,
-            x=coords.x,
-            y=coords.y,
-            z=coords.z,
-            vx=coords.vx,
-            vy=coords.vy,
-            vz=coords.vz,
-            frame="ecliptic_j2000",
-            origin=["Sun"],
-            covariance=coords.covariance,
-        ),
-    )
-    with pytest.raises(ValueError) as exc:
-        evaluate_plan(helio, _full_plan())
-    assert _CONVERSION_HINT in str(exc.value), str(exc.value)
-
-
 @pytest.mark.validation
 def test_a_spin_capped_link_budget_records_the_cap():
     """A *fully specified* link budget still emits a provenance note when
-    a known spin period caps the requested integration — the case the
+    a known spin period caps the requested integration, the case the
     docs used to describe as note-free."""
     plan = evaluate_plan(
         _plan_orbit(),

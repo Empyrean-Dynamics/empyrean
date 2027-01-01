@@ -1,14 +1,14 @@
 //! Reusable pre-built force-model handle.
 //!
-//! A [`BuiltSystem`] assembles the force model — perturber set,
+//! A [`BuiltSystem`] assembles the force model (perturber set,
 //! spherical-harmonic gravity, the post-Newtonian relativistic correction,
-//! and the integration frame — **once** for a frozen
+//! and the integration frame) **once** for a frozen
 //! `{force_model, frame, encounter_floor}` key, then reuses it across every
 //! propagation or ephemeris call made through it. For workloads dominated by
 //! short forward models (fit / predict / screen loops) the per-call
 //! force-model assembly is the dominant cost; the handle amortizes it away.
 //! Results are bit-identical to the one-shot [`Context::propagate`] /
-//! [`Context::generate_ephemeris`] entry points on the matching key — the
+//! [`Context::generate_ephemeris`] entry points on the matching key; the
 //! handle only changes *when* the assembly happens, never the numerics.
 //!
 //! ```no_run
@@ -32,8 +32,8 @@
 //! Every forward-model call validates, before it runs, that (a) the handle
 //! was built from the SAME ephemeris data the passed [`Context`] holds,
 //! (b) the per-call config matches the frozen key, and (c) the source data
-//! has not been mutated since the handle was built. Any mismatch — data
-//! identity, frame, force model, encounter-floor angle, or staleness —
+//! has not been mutated since the handle was built. Any mismatch (data
+//! identity, frame, force model, encounter-floor angle, or staleness)
 //! returns a loud,
 //! distinct [`Error`] (classify it with [`Error::builtsystem_guard`]). The
 //! handle never silently rebuilds and never serves wrong physics. **Rebuild
@@ -43,7 +43,7 @@
 //! # Sharing across threads
 //!
 //! [`BuiltSystem`] is `Send + Sync` and every forward-model method takes
-//! `&self`, so a single handle can be shared by reference across threads —
+//! `&self`, so a single handle can be shared by reference across threads;
 //! hand `&system` to as many workers as you like and run them concurrently.
 //! It borrows nothing from the context after construction.
 //!
@@ -109,7 +109,7 @@ impl Error {
     /// or `None` for any non-guard error.
     ///
     /// Lets a caller react per axis to a forward-model rejection without
-    /// pattern-matching raw integer codes — every guard axis is a distinct,
+    /// pattern-matching raw integer codes: every guard axis is a distinct,
     /// loud failure, never a silent rebuild.
     pub fn builtsystem_guard(&self) -> Option<BuiltSystemGuardError> {
         match self.code {
@@ -153,6 +153,9 @@ pub enum KernelKind {
     Gravity,
     /// Observatory-code registry.
     ObsCodes,
+    /// Earth-orientation uncertainty table (IERS C04 or Rapid Service): the
+    /// UT1 and polar-motion sigmas the orbit-determination weight reads.
+    EopSigma,
 }
 
 /// Where a kernel in a handle's manifest came from.
@@ -180,7 +183,7 @@ pub enum KernelProvenance {
 }
 
 /// One entry of the kernel-identity manifest a handle captured at
-/// construction. Names the provenance of each loaded data file — never any
+/// construction. Names the provenance of each loaded data file, never any
 /// tuning rationale.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelRecord {
@@ -193,7 +196,7 @@ pub struct KernelRecord {
 /// A reproducibility summary of a [`BuiltSystem`]'s frozen force model plus
 /// the kernel-identity manifest it captured from the context.
 ///
-/// Every field is populated by [`BuiltSystem::describe`] — nothing is
+/// Every field is populated by [`BuiltSystem::describe`], nothing is
 /// defaulted. Names the citable menu (tier, frame, GR, perturbers, BPC,
 /// kernel hashes) so a run can be reproduced and audited.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,7 +238,7 @@ pub struct BuiltSystem {
     raw: NonNull<empyrean_sys::EmpyreanBuiltSystem>,
 }
 
-// Safety: libempyrean documents `EmpyreanBuiltSystem` as `Send + Sync` — it
+// Safety: libempyrean documents `EmpyreanBuiltSystem` as `Send + Sync`; it
 // holds only `Arc`-shared kernels and, after construction, borrows nothing
 // from the context. A single `&BuiltSystem` may be shared across threads and
 // every forward-model call takes `&self`.
@@ -243,7 +246,7 @@ unsafe impl Send for BuiltSystem {}
 unsafe impl Sync for BuiltSystem {}
 
 // Structural canary: `BuiltSystem` MUST stay `Send + Sync` so one handle can
-// be shared by `&handle` across threads (its reason to exist — assemble once,
+// be shared by `&handle` across threads (its reason to exist, assemble once,
 // reuse everywhere). This fails to compile if a future field breaks that.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -261,7 +264,7 @@ impl Context {
     /// Reuse the returned handle across many [`BuiltSystem::propagate`] /
     /// [`BuiltSystem::generate_ephemeris`] calls with a config matching the
     /// frozen key. **After loading any additional kernel into this context,
-    /// rebuild the handle** — a stale handle is rejected loudly by every
+    /// rebuild the handle**; a stale handle is rejected loudly by every
     /// forward-model call, never silently reused.
     pub fn built_system(&self, force_model: ForceModelTier, frame: Frame) -> Result<BuiltSystem> {
         let mut raw: *mut empyrean_sys::EmpyreanBuiltSystem = std::ptr::null_mut();
@@ -288,8 +291,8 @@ impl BuiltSystem {
     /// [`BuiltSystem::refine`].
     ///
     /// [`Context::built_system`] asks for a frame and a divisor. An OD fit
-    /// picks both itself — [`ODConfig`](crate::ODConfig) exposes no knob
-    /// for either — so naming them at the call site is an invitation to
+    /// picks both itself; [`ODConfig`](crate::ODConfig) exposes no knob
+    /// for either, so naming them at the call site is an invitation to
     /// name them wrong, and the wrong frame is the likely mistake: every
     /// propagation example in this crate builds
     /// [`Frame::ICRF`](crate::Frame::ICRF) handles, and OD does not
@@ -344,7 +347,7 @@ impl BuiltSystem {
     /// Before dispatch the identity guard runs: the handle must have been
     /// built from `ctx`'s ephemeris data, the `config` must match the frozen
     /// key, and the data must be unmutated since build. Any mismatch returns
-    /// a loud, distinct [`Error`] (see [`Error::builtsystem_guard`]) — never
+    /// a loud, distinct [`Error`] (see [`Error::builtsystem_guard`]), never
     /// a silent rebuild. On pass the result is bit-identical to the one-shot
     /// with the same config.
     pub fn propagate(
@@ -354,7 +357,7 @@ impl BuiltSystem {
         epochs: &[crate::Epoch],
         config: &PropagationConfig,
     ) -> Result<PropagationResult> {
-        // Same refusal as the one-shot path — the handle changes when
+        // Same refusal as the one-shot path; the handle changes when
         // the force model is assembled, not what a config may ask for.
         config.validate()?;
         let request = crate::time::request_scale(epochs)?;
@@ -403,7 +406,7 @@ impl BuiltSystem {
         let (ffi_orbits, _orbit_keep) = orbits_to_ffi(orbits)?;
         // Refuse a mixed-scale observer batch, then build the echo map that
         // hands each output row back the caller's own observer epoch.
-        observers_request_scale(observers)?;
+        let request = observers_request_scale(observers)?;
         let echo = observer_echo(observers)?;
         let ffi_observers = observers_to_ffi(observers)?;
         let (ffi_config, _config_keep) = config.to_ffi_with()?;
@@ -423,13 +426,13 @@ impl BuiltSystem {
         if code != 0 {
             return Err(Error::capture(code));
         }
-        marshal_ephemeris_result(&mut ffi_result, &echo)
+        marshal_ephemeris_result(&mut ffi_result, &echo, request)
     }
 
     /// Return a full reproducibility summary of the frozen force model and
     /// the kernel manifest captured at construction.
     ///
-    /// Every field of the returned [`SystemDescription`] is populated —
+    /// Every field of the returned [`SystemDescription`] is populated,
     /// nothing is defaulted. Self-contained: needs no context (the manifest
     /// was snapshotted when the handle was built).
     pub fn describe(&self) -> Result<SystemDescription> {
@@ -457,7 +460,7 @@ impl Drop for BuiltSystem {
 // ────────────────────────────────────────────────────────────────────
 
 /// Marshal a populated FFI description into the owned [`SystemDescription`].
-/// Reads pointers but takes no ownership — the caller frees the C arrays.
+/// Reads pointers but takes no ownership; the caller frees the C arrays.
 fn system_description_from_ffi(
     d: &empyrean_sys::EmpyreanSystemDescription,
 ) -> Result<SystemDescription> {
@@ -522,7 +525,7 @@ fn kernel_record_from_ffi(r: &empyrean_sys::EmpyreanKernelRecord) -> Result<Kern
 }
 
 /// Map a native kernel-kind tag to [`KernelKind`]. An unknown tag is a loud
-/// error — never a silent fallback into a wrong category.
+/// error, never a silent fallback into a wrong category.
 fn int_to_kernel_kind(v: i32) -> Result<KernelKind> {
     match v {
         x if x == empyrean_sys::EMPYREAN_KERNEL_KIND_SPK as i32 => Ok(KernelKind::SPK),
@@ -530,6 +533,7 @@ fn int_to_kernel_kind(v: i32) -> Result<KernelKind> {
         x if x == empyrean_sys::EMPYREAN_KERNEL_KIND_TPC as i32 => Ok(KernelKind::TPC),
         x if x == empyrean_sys::EMPYREAN_KERNEL_KIND_GRAVITY as i32 => Ok(KernelKind::Gravity),
         x if x == empyrean_sys::EMPYREAN_KERNEL_KIND_OBSCODES as i32 => Ok(KernelKind::ObsCodes),
+        x if x == empyrean_sys::EMPYREAN_KERNEL_KIND_EOP_SIGMA as i32 => Ok(KernelKind::EopSigma),
         other => Err(Error::invalid_input(format!(
             "unknown kernel kind tag {other}"
         ))),
@@ -610,6 +614,8 @@ mod tests {
                 orbit_index: None,
                 orbit_id: None,
                 epoch_mjd_tdb: None,
+                split: None,
+                ades: None,
             };
             assert_eq!(err.builtsystem_guard(), Some(expected), "code {code}");
         }
@@ -621,6 +627,8 @@ mod tests {
             orbit_index: None,
             orbit_id: None,
             epoch_mjd_tdb: None,
+            split: None,
+            ades: None,
         };
         assert_eq!(ok.builtsystem_guard(), None);
     }
@@ -631,7 +639,7 @@ mod tests {
         Context::from_data_dir(None).ok()
     }
 
-    /// A gravity-only heliocentric Cartesian orbit (AU, AU/day).
+    /// A gravity-only heliocentric Cartesian orbit (au, au/day).
     fn base_orbit() -> Orbit {
         Orbit::new(CoordinateState::cartesian(
             Epoch::from_mjd_tdb(59000.0),
@@ -642,7 +650,7 @@ mod tests {
     }
 
     /// A Standard-tier, ICRF-output config matching a handle frozen the same
-    /// way — so the identity guard passes and the numerics can be compared.
+    /// way, so the identity guard passes and the numerics can be compared.
     fn standard_icrf_config() -> PropagationConfig {
         PropagationConfig {
             force_model: ForceModelTier::Standard,
@@ -652,15 +660,14 @@ mod tests {
     }
 
     /// Propagation through the handle is bit-identical to the one-shot
-    /// [`Context::propagate`] for the same orbit / config — the handle only
+    /// [`Context::propagate`] for the same orbit / config; the handle only
     /// changes *when* the force model is assembled, not the numerics.
     #[test]
     fn builtsystem_propagate_matches_one_shot() {
         let ctx = match try_ctx() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_propagate_matches_one_shot: no data dir");
-                return;
+                panic!("cannot run builtsystem_propagate_matches_one_shot: no data dir");
             }
         };
         let cfg = standard_icrf_config();
@@ -706,8 +713,7 @@ mod tests {
         let ctx = match try_ctx() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_generate_ephemeris_matches_one_shot: no data dir");
-                return;
+                panic!("cannot run builtsystem_generate_ephemeris_matches_one_shot: no data dir");
             }
         };
         // ICRF-output ephemeris config so the handle key matches.
@@ -724,6 +730,7 @@ mod tests {
             observing_night: -1,
             frame: crate::Frame::ICRF,
             origin: crate::Origin::SSB,
+            stamp: None,
         }];
 
         let one_shot = ctx
@@ -752,15 +759,14 @@ mod tests {
     }
 
     /// `describe()` reports the frozen force model plus a fully-populated,
-    /// non-empty kernel manifest — a FILE record carries a well-formed
+    /// non-empty kernel manifest, a FILE record carries a well-formed
     /// SHA-256 whose byte count matches the file on disk.
     #[test]
     fn builtsystem_describe_reports_provenance() {
         let ctx = match try_ctx() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_describe_reports_provenance: no data dir");
-                return;
+                panic!("cannot run builtsystem_describe_reports_provenance: no data dir");
             }
         };
         let system = ctx
@@ -820,14 +826,13 @@ mod tests {
     }
 
     /// A per-call config that diverges from the frozen key fires the identity
-    /// guard loudly and by axis — never a silent rebuild under wrong physics.
+    /// guard loudly and by axis, never a silent rebuild under wrong physics.
     #[test]
     fn builtsystem_guard_fires_on_key_mismatch() {
         let ctx = match try_ctx() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_guard_fires_on_key_mismatch: no data dir");
-                return;
+                panic!("cannot run builtsystem_guard_fires_on_key_mismatch: no data dir");
             }
         };
         let system = ctx
@@ -868,7 +873,7 @@ mod tests {
     }
 
     /// A handle used with a *different* context (distinct ephemeris-data
-    /// instance) is rejected as a data mismatch — never silently rebuilt
+    /// instance) is rejected as a data mismatch, never silently rebuilt
     /// against the foreign kernels. The correct context still passes, proving
     /// the guard is specific.
     #[test]
@@ -876,15 +881,13 @@ mod tests {
         let ctx_a = match try_ctx() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_guard_fires_on_data_mismatch: no data dir");
-                return;
+                panic!("cannot run builtsystem_guard_fires_on_data_mismatch: no data dir");
             }
         };
         let ctx_b = match try_ctx() {
             Some(c) => c,
             None => {
-                eprintln!("skipping builtsystem_guard_fires_on_data_mismatch: second context");
-                return;
+                panic!("cannot run builtsystem_guard_fires_on_data_mismatch: second context");
             }
         };
         let system = ctx_a

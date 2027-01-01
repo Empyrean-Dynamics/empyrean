@@ -1,6 +1,6 @@
 //! # empyrean
 //!
-//! High-precision Solar System dynamics — trajectory propagation,
+//! High-precision Solar System dynamics: trajectory propagation,
 //! ephemeris generation, orbit determination, and event analysis
 //! (close approaches, occultations, eclipses, sphere-of-influence
 //! crossings) for real Solar System bodies.
@@ -56,7 +56,7 @@
 //! );
 //! let cart =
 //!     ctx.transform_coordinates_single(&input, Representation::Cartesian, Frame::ICRF, Origin::SUN)?;
-//! println!("x = {:.6} AU", cart.elements[0]);
+//! println!("x = {:.6} au", cart.elements[0]);
 //! # Ok::<(), empyrean::Error>(())
 //! ```
 //!
@@ -68,7 +68,7 @@
 //! | Predict observations at observatories  | [`Context::generate_ephemeris`]                  |
 //! | Fit an orbit to observations           | [`Context::determine`]                           |
 //! | Re-fit with a Bayesian prior           | [`Context::refine`]                              |
-//! | Residuals only — no fit                | [`Context::evaluate`]                            |
+//! | Residuals only (no fit)               | [`Context::evaluate`]                            |
 //! | Stateful, mask-and-refit OD            | [`Session`]                                      |
 //! | Impact probability                     | [`Context::compute_impact_probabilities`]        |
 //! | B-plane geometry                       | [`Context::compute_b_planes`]                    |
@@ -85,11 +85,12 @@
 //!
 //! ## Conventions
 //!
-//! - **Distances** in AU; **velocities** in AU/day; **angles** in
+//! - **Distances** in au; **velocities** in au/day; **angles** in
 //!   **degrees** at the API boundary (radians internally).
 //! - **Epochs** are MJD on the **TDB** scale unless otherwise stated.
 //!   See [`time::Epoch`] for time-scale-aware values and
-//!   [`time::iso_to_mjd`] / [`time::mjd_to_iso`] for ISO 8601 interop.
+//!   [`time::iso_to_mjd`] / [`time::mjd_to_iso`] for ISO 8601 interop and
+//!   [`time::mjd_to_mjd`] for numeric scale conversion.
 //! - **Default integrator** is
 //!   [`IntegratorChoice::GR15`] (median Horizons error ≈ 35 m).
 //!   Switch to [`IntegratorChoice::DOP853`] via
@@ -101,10 +102,15 @@
 #![warn(missing_docs)]
 // Astronomy acronyms are spelled in all caps.
 #![allow(clippy::upper_case_acronyms)]
+// `Error` carries the call's typed refusals (the split and the observation
+// file) beside its message, so it is larger than clippy's 128-byte bound; it
+// is the error of every fallible call and is boxed nowhere by design.
+#![allow(clippy::result_large_err)]
 
 mod built_system;
 mod context;
 mod coordinate;
+mod encounter;
 mod ephemeris;
 mod error;
 mod impact;
@@ -114,6 +120,7 @@ mod math;
 mod observers;
 mod od;
 mod orbit;
+mod plan_survival;
 mod planning;
 // Public because [`propagate::MixtureComponent`] cannot be flattened to
 // the crate root: [`MixtureComponent`] there is already the
@@ -123,6 +130,7 @@ mod planning;
 // here is also re-exported at the root, so the module adds exactly the
 // two mixture read-back types plus a second path to what the root
 // already exposes.
+mod auto;
 pub mod propagate;
 mod query;
 mod session;
@@ -131,6 +139,7 @@ mod thrust;
 pub mod time;
 mod transform;
 mod version;
+mod warnings;
 
 pub use built_system::{
     BuiltSystem, BuiltSystemGuardError, KernelKind, KernelProvenance, KernelRecord,
@@ -144,13 +153,21 @@ pub use coordinate::{
     CoordinateState, Frame, Origin, Representation, frame_to_int, int_to_frame, int_to_rep,
     rep_to_int,
 };
-pub use ephemeris::{
-    EphemerisConfig, EphemerisEntry, EphemerisResult, ObservationSensitivity, SENSITIVITY_ROW_DEC,
-    SENSITIVITY_ROW_RA, SENSITIVITY_ROW_RANGE, SENSITIVITY_ROW_VDEC, SENSITIVITY_ROW_VRA,
-    SENSITIVITY_ROW_VRANGE,
+pub use encounter::{
+    DiscRefusalKind, PlaneRefusal, PlaneRefusalKind, PlaneRegion, PlaneStatePoint, RowRefusal,
 };
-pub use error::{ENGINE_NOT_LOADED, Error, PushError, Result};
-pub use impact::{BPlane, ImpactProbability};
+pub use ephemeris::{
+    EphemerisConfig, EphemerisEntry, EphemerisFailure, EphemerisResult, ObservationSensitivity,
+    SENSITIVITY_ROW_DEC, SENSITIVITY_ROW_RA, SENSITIVITY_ROW_RANGE, SENSITIVITY_ROW_VDEC,
+    SENSITIVITY_ROW_VRA, SENSITIVITY_ROW_VRANGE,
+};
+pub use error::{
+    AdesError, AdesErrorKind, ENGINE_NOT_LOADED, Error, GaussianSplitRefusal, PushError, Result,
+};
+pub use impact::{
+    BPlane, BPlaneUncertaintyStatus, BPlanes, ImpactProbabilities, ImpactProbability, MethodAuto,
+    MethodWarning,
+};
 pub use io::{
     FitSummaryRow, OrbitBatch, read_orbits_csv, read_orbits_json, read_orbits_parquet,
     write_ephemeris_csv, write_ephemeris_json, write_ephemeris_parquet, write_events_csv,
@@ -159,44 +176,76 @@ pub use io::{
     write_residuals_csv, write_residuals_json, write_residuals_parquet,
 };
 pub use joint::{
-    AssertedSource, AxisLayout, JointFunctional, JointProvenance, JointQuality, PackedJoint,
-    ParamDisposition,
+    AssertedSource, AxisLayout, ExpansionIndex, JointFunctional, JointProvenance, JointQuality,
+    Nonlinearity, PackedJoint, ParamDisposition,
 };
 // NAME COLLISION, resolved by module path. This root `MixtureComponent`
 // is the `split_gaussian` primitive at t₀ (weight / mean / covariance,
-// no basis tags). The AGM *read-back* component — the basis-tagged one
-// named after `empyrean_core::propagation::MixtureComponent` — is
+// no basis tags). The AGM *read-back* component, the basis-tagged one
+// named after `empyrean_core::propagation::MixtureComponent`, is
 // [`propagate::MixtureComponent`] and is deliberately NOT re-exported
 // here: flattening both names to the root would need one of them
 // renamed away from the core name the parity rule pins.
+pub use auto::{
+    AutoBase, AutoClimbTrigger, AutoDecision, AutoGate, AutoKappaSource, AutoLegs, AutoMonteCarlo,
+    AutoPass2, AutoRowBasis, AutoWholeArcReason, AutoWindow,
+};
 pub use math::{MixtureComponent, eigenvector_max_6x6, split_gaussian};
-pub use observers::Observer;
+pub use observers::{ObservationStamp, Observer, ObserverEpoch};
 pub use od::{
-    AcceptabilityReport, AcceptabilityThresholds, AutoEscalationPolicy, BandConversion,
-    BandConversions, BandStat, CovarianceInformation, CovarianceRepresentation, CovarianceTrust,
-    DebiasingConfig, DebiasingResolution, DeliveredNoiseModel, DeliveredRejectionKind,
-    DetermineEntry, DetermineFailure, DetermineFailureKind, DetermineResult, DetermineResults,
-    EvaluateResult, GateRecord, IODConfig, MAX_THRUST_SEGMENTS, NoiseModel, ODConfig, ODError,
-    Observation, ObservationResidual, Observations, OriginPolicy, OutputEpoch, PhotometryConfig,
-    PhotometryModel, PhotometryResult, RadarMeasurement, RadarObservation, RadarResidual,
-    RadarResidualKind, RejectionConfig, RejectionKind, RejectionReason, ResidualSummary,
-    SigmaPolicy, SigmaSource, SolveFor, SolveForParams, SolvedCovariance, SolverStop,
-    StallDelivery, StationBias, StationRADecConfig, TrustGateEvent, WeightingConfig,
-    WeightingLayer, WeightingPreset,
+    AcceptabilityReport, AcceptabilityThresholds, AlternateOutcome, AlternateSolution,
+    AutoEscalationPolicy, BandConversion, BandConversions, BandStat, CovarianceInformation,
+    CovarianceRepresentation, CovarianceTrust, DebiasingConfig, DebiasingResolution,
+    DeliveredNoiseModel, DeliveredRejectionKind, Delivery, DetermineEntry, DetermineFailure,
+    DetermineFailureKind, DetermineResult, DetermineResults, EvaluateResult, FailureCategory,
+    GateRecord, IODConfig, IodError, IodObservationFamily, IodSolver, IodValue,
+    MAX_THRUST_SEGMENTS, NightlyScheme, NightlyScope, NightlyUsed, NoiseModel, NotDebiased,
+    NotDebiasedCount, ODConfig, ODError, ODWarning, ODWarningKind, Observation,
+    ObservationResidual, Observations, OdErrorDetail, OriginPolicy, OutputEpoch, PhotometryConfig,
+    PhotometryModel, PhotometryResult, PossibleDestruction, RadarMeasurement, RadarObservation,
+    RadarResidual, RadarResidualKind, RejectionConfig, RejectionKind, RejectionReason,
+    RejectionSchedule, ResidualSummary, SeedGateQuantity, SeedPrior, SigmaPolicy, SigmaScope,
+    SigmaSource, SolveFor, SolveForParams, SolvedCovariance, SolverStop, StallDelivery,
+    StationBias, StationRADecConfig, TrustGateEvent, TypeReading, WeightingConfig, WeightingLayer,
+    WeightingPreset, WeightingTable, WeightingUsed,
+};
+pub use od::{
+    ArcTruncationEscalation, ArcTruncationOutcome, LadderMerge, LadderMergeKind,
+    NonGravModelComparison, NonGravModelFamilyScore, NonGravModelSource, NonGravModelVerdict,
+    ObservationFamily,
+};
+pub use od::{
+    CandidateModel, CandidateNonConvergence, CandidateOutcome, CandidateRefusal, CaptureCheck,
+    CaptureFound, CrAreaToMass, GeodesicDecline, GeodesicDeclines, MagnitudeCheck,
+    NonGravCandidate, NonGravSelection, NonGravSignificance, NonGravSignificanceTest,
+    NonGravUnscoredCause, NuisanceColumn, NuisanceColumnKind, NuisanceCovariance,
+    NuisanceCovarianceRow, NuisanceUnit, OffsetConditioning, PriorOutcome, RadialLaw, RadialTest,
+    RejectionScheduleRun, TTMinusUT1Offset, TTMinusUT1OffsetRow, write_nuisance_covariance_csv,
+    write_nuisance_covariance_json, write_nuisance_covariance_parquet,
+    write_tt_minus_ut1_offsets_csv, write_tt_minus_ut1_offsets_json,
+    write_tt_minus_ut1_offsets_parquet,
 };
 pub use orbit::{Orbit, PhaseFunction};
+pub use plan_survival::{
+    DestructionProbability, DetectionInformation, EscalationTrigger, PlanBranchGain, PlanLeg,
+    PlanPossibleDestruction, PlanProduct, PlanStage, PlanSurvival, PlanningWarning, SurvivalCensus,
+    SurvivalWindow,
+};
 pub use planning::{
-    Anchor, AnchorCircumstances, AnchorPolicy, CandidateKind, CovarianceMetrics,
-    EarthOrientationSummary, Gate, LogDetWithheld, Night, ObservatoryConfig, ObservatoryVisibility,
-    PlanCandidate, PlanEphemerisPoint, PlanResult, PlannedObservation, PlannedObservationKind,
-    PlanningConfig, RadarMode, RadarPlanSpec, RadarStation, TargetRadarProperties,
-    TwilightThresholds, VisibilityPoint, VisibilityResult, VisibilityWindow,
+    Anchor, AnchorCircumstances, AnchorPolicy, CandidateKind, CandidateWeighting,
+    CovarianceMetrics, DEFAULT_PLANNED_CATALOG, EarthOrientationSummary, Gate, LogDetWithheld,
+    Night, ObservatoryConfig, ObservatoryVisibility, PlanCandidate, PlanEphemerisPoint, PlanResult,
+    PlannedObservation, PlannedObservationKind, PlanningConfig, RadarMode, RadarPlanSpec,
+    RadarStation, TargetRadarProperties, TwilightThresholds, VisibilityPoint, VisibilityResult,
+    VisibilityWindow,
 };
 pub use propagate::{
-    AdvancedIntegratorConfig, CaptureCriterion, CovarianceKind, DenseOrigin, DiagnosticsConfig,
-    EphemerisOverlapPolicy, Event, EventConfig, ForceModelTier, IntegratorChoice, MixtureTally,
-    OrbitOutcome, OriginSwitchingConfig, PropagatedState, PropagationConfig, PropagationResult,
-    TaggedCovariance, UncertaintyMethod,
+    AdvancedIntegratorConfig, CaptureCriterion, ContactKind, ContactSurface, CovarianceKind,
+    DOP853_DEFAULT_EPSILON, DenseOrigin, DiagnosticsConfig, EncounterPoint, EphemerisOverlapPolicy,
+    EpisodeProbabilityStatus, Event, EventConfig, ExpansionValidityKind, ForceModelTier,
+    GR15_DEFAULT_EPSILON, IntegratorChoice, MixtureTally, OrbitOutcome, OriginSwitchingConfig,
+    PropagatedState, PropagationConfig, PropagationResult, SampleMethod, TaggedCovariance,
+    UnattributedContactReason, UncertaintyMethod,
 };
 pub use query::{
     query_horizons, query_horizons_vectors, query_observations, query_radar, query_sbdb,
@@ -204,13 +253,18 @@ pub use query::{
 pub use session::{Session, SessionDiff};
 pub use states::State;
 pub use thrust::{SteeringLaw, ThrustArc, ThrustParams};
-pub use time::{Epoch, TimeScale, iso_to_mjd, mjd_to_iso};
+pub use time::{Epoch, TimeScale, iso_to_mjd, mjd_to_iso, mjd_to_mjd};
+pub use transform::{TransformResult, TransformedCoordinates};
 pub use version::{Versions, version_string, versions};
+pub use warnings::{
+    BisectionExit, CovarianceRefusal, DenseSolveKind, MemberFailure, PropagationWarning,
+    PropagationWarningKind, StopEvent, WarningValue,
+};
 
 // Compile the Rust examples in both READMEs as doctests under
 // `cargo test --doc` so they cannot rot against the public API. The
 // `cfg(doctest)` gate keeps these synthetic structs out of the public
-// rustdoc — they exist only during doc-test compilation. `../README.md`
+// rustdoc; they exist only during doc-test compilation. `../README.md`
 // is the crate (crates.io) README; `../../README.md` is the top-level
 // workspace README.
 #[cfg(doctest)]

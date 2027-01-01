@@ -14,7 +14,7 @@
 //! process cannot simulate a missing engine: the resolution order ends at the
 //! build-time path, which by construction exists on the machine running the
 //! test, and hiding it would break every other test in the binary. So this
-//! checks the structure instead — that the guard is *there* — which is the
+//! checks the structure instead, that the guard is *there*, which is the
 //! property that actually regresses when someone adds an entry point.
 
 use std::collections::BTreeSet;
@@ -26,6 +26,10 @@ use std::path::{Path, PathBuf};
 /// demonstrably loaded already, or it is a private helper on the far side of a
 /// guarded public function. Anything else belongs guarded, not listed here.
 const ALLOWED: &[(&str, &str)] = &[
+    (
+        "error.rs::last",
+        "reads the record of the failure just returned by a guarded read_ades call",
+    ),
     (
         "built_system.rs::new_for_od",
         "takes a &Context, which cannot exist unless the engine opened",
@@ -117,7 +121,7 @@ fn function_name(line: &str) -> Option<&str> {
     (end > 0).then(|| &rest[..end])
 }
 
-/// Whether a signature's first parameter is a receiver — `self`, `&self`,
+/// Whether a signature's first parameter is a receiver: `self`, `&self`,
 /// `&mut self`, `&'a self`, `mut self`.
 ///
 /// Parsed rather than substring-matched because a signature wraps across
@@ -255,8 +259,8 @@ fn every_entry_point_that_can_precede_a_context_opens_the_engine_first() {
         gaps.is_empty(),
         "these reach an empyrean_sys shim with no Context and no ensure_engine_loaded, so on a \
          broken install they panic instead of returning the lookup diagnosis:\n  {}\n\nAdd \
-         `crate::context::ensure_engine_loaded()?;` as the first statement, or — if the engine \
-         is provably open by the time it runs — add it to ALLOWED in this file with the reason.",
+         `crate::context::ensure_engine_loaded()?;` as the first statement, or, if the engine \
+         is provably open by the time it runs, add it to ALLOWED in this file with the reason.",
         gaps.join("\n  ")
     );
 }
@@ -264,7 +268,7 @@ fn every_entry_point_that_can_precede_a_context_opens_the_engine_first() {
 #[test]
 fn the_sweep_can_still_see_an_unguarded_entry_point() {
     // Positive control. The test above passes trivially if the sweep stops
-    // finding functions — a parser that silently matches nothing is exactly
+    // finding functions: a parser that silently matches nothing is exactly
     // the failure mode a structural check has. So: the sweep must find a
     // healthy number of functions, must find the ones it is meant to exempt,
     // and must classify a known-guarded and a known-unguarded function

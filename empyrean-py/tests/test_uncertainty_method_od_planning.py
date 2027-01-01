@@ -3,7 +3,7 @@
 Closes the API-parity gap that pinned both seams to first order internally:
 a Python caller can now request a method on ``ODConfig`` / ``PlanningConfig``
 exactly as on ``PropagationConfig``, and the result reports what it resolved
-to. The OD fit is first-order by construction — ``FIRST_ORDER`` delivered,
+to. The OD fit is first-order by construction: ``FIRST_ORDER`` delivered,
 ``AUTO`` resolved to it (and said so on ``warnings``), every richer method
 refused by name. The planning fold honours each method and reports the
 resolved covariance kind.
@@ -36,7 +36,7 @@ from empyrean.propagation.config import Auto, SigmaPoint, UncertaintyMethod
 DATA_DIR = Path(__file__).parent / "fixtures"
 APOPHIS_MULTIAPP = DATA_DIR / "99942_apophis_multiapp.psv"
 
-# Apophis at MJD 61000 TDB, barycentric ecliptic — the same hermetic state
+# Apophis at MJD 61000 TDB, barycentric ecliptic, the same hermetic state
 # test_planning.py uses, so the planning round-trip needs no fetch.
 _EPOCH_MJD_TDB = 61000.0
 _APOPHIS_SSB_ECLIPTIC = {
@@ -53,7 +53,7 @@ _APOPHIS_SSB_ECLIPTIC = {
 
 
 def test_od_config_default_lowers_to_first_order():
-    """A default ODConfig carries the first-order tag — byte-identical to a
+    """A default ODConfig carries the first-order tag, byte-identical to a
     pre-0.11.0 caller, who had no knob at all."""
     sub = ODConfig()._to_wire_dict()["uncertainty_method"]
     assert sub["tag"] == 0, sub
@@ -61,7 +61,7 @@ def test_od_config_default_lowers_to_first_order():
 
 def test_od_config_explicit_first_order_matches_the_default():
     """Setting FIRST_ORDER explicitly lowers to the same sub-dict as the
-    default — the unset path and the explicit path are one."""
+    default; the unset path and the explicit path are one."""
     assert (
         ODConfig(uncertainty_method=UncertaintyMethod.FIRST_ORDER)._to_wire_dict()[
             "uncertainty_method"
@@ -86,12 +86,17 @@ def test_planning_config_default_lowers_to_first_order():
     assert sub["tag"] == 0, sub
 
 
-def test_planning_config_lowers_sigma_point_params():
-    cfg = PlanningConfig(uncertainty_method=SigmaPoint(n_sigma=1.0, samples_per_plane=8))
+def test_planning_config_lowers_sigma_point_to_its_tag_alone():
+    """The canonical sigma-point set is parameter-free: the method lowers to
+    its tag, carries no sigma columns, and takes no constructor arguments."""
+    cfg = PlanningConfig(uncertainty_method=SigmaPoint())
     sub = cfg._to_wire_dict()["uncertainty_method"]
     assert sub["tag"] == 2
-    assert sub["sigma_n_sigma"] == 1.0
-    assert sub["sigma_samples_per_plane"] == 8
+    assert not [k for k in sub if k.startswith("sigma_")], sub
+    with pytest.raises(TypeError):
+        SigmaPoint(n_sigma=1.0)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        SigmaPoint(samples_per_plane=8)  # type: ignore[call-arg]
 
 
 # ── OD round-trip (needs kernels + fixture) ──────────────────────────
@@ -100,15 +105,15 @@ def test_planning_config_lowers_sigma_point_params():
 @pytest.fixture(scope="module")
 def apophis_observations():
     if not APOPHIS_MULTIAPP.exists():
-        pytest.skip(f"missing fixture: {APOPHIS_MULTIAPP}")
+        pytest.fail(f"missing fixture: {APOPHIS_MULTIAPP}", pytrace=False)
     optical, _radar = read_ades(APOPHIS_MULTIAPP)
     return optical
 
 
 def test_od_resolved_method_rides_the_covariance_kind_vocabulary():
     """The OD result's ``resolved_method`` is a :class:`CovarianceKind`, decoded
-    on the covariance-kind wire codes — the one vocabulary every covariance-
-    bearing result is tagged in — not the uncertainty-method codes. The two
+    on the covariance-kind wire codes, the one vocabulary every covariance-
+    bearing result is tagged in, not the uncertainty-method codes. The two
     vocabularies disagree at ``SIGMA_POINT``: it is code 5 here but code 2 in the
     method table (whose code 5 is ``GAUSSIAN_MIXTURE``). So a synthetic code-5
     result round-trips to ``SIGMA_POINT``; a revert of the OD decode to the
@@ -119,7 +124,7 @@ def test_od_resolved_method_rides_the_covariance_kind_vocabulary():
     assert _KIND_TO_CODE[CovarianceKind.SIGMA_POINT] == 5
     assert _KIND_BY_CODE[5] == CovarianceKind.SIGMA_POINT
     assert _KIND_BY_CODE[0] == CovarianceKind.LINEAR
-    # The uncertainty-method table decodes the same code 5 differently —
+    # The uncertainty-method table decodes the same code 5 differently:
     # the distinguishing round trip the two vocabularies disagree on.
     assert _uncertainty_method_from_int(5) != CovarianceKind.SIGMA_POINT
 
@@ -146,7 +151,7 @@ def test_auto_od_fit_resolves_to_first_order_and_says_so(apophis_observations):
 
 def test_second_order_od_is_refused_by_name(apophis_observations):
     """`SECOND_ORDER` has no honest OD implementation, so it is refused by
-    name — the method and the entry point in the message — never silently
+    name (the method and the entry point in the message), never silently
     downgraded to a first-order fit."""
     results = determine(
         apophis_observations,

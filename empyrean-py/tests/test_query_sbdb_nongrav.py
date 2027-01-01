@@ -1,8 +1,8 @@
 """Lock the SBDB non-grav round-trip.
 
 ``query_sbdb`` -> ``orbit_batch_dict_to_orbits`` must carry the FULL
-Marsden-Sekanina g(r) — the exponents (alpha/r0/m/n/k) AND the thermal-lag
-``dt`` — not just A1/A2/A3. Dropping the exponents silently re-propagates a
+Marsden-Sekanina g(r): the exponents (alpha/r0/m/n/k) AND the thermal-lag
+``dt``, not just A1/A2/A3. Dropping the exponents silently re-propagates a
 comet as inverse-square with no lag (the real 67P divergence that motivated
 this fix).
 
@@ -63,7 +63,7 @@ def test_sbdb_marsden_gr_survives_round_trip() -> None:
     """Custom SBDB g(r) exponents + dt must reach the Orbits table intact."""
     orbits = orbit_batch_dict_to_orbits(_sbdb_dict())
     ng = orbits.non_grav
-    assert ng is not None, "non_grav dropped entirely — comet would propagate gravity-only"
+    assert ng is not None, "non_grav dropped entirely; comet would propagate gravity-only"
     assert ng.model[0].as_py() == "marsden", (
         "custom SBDB g(r) must map to model='marsden', not inverse_square"
     )
@@ -71,7 +71,7 @@ def test_sbdb_marsden_gr_survives_round_trip() -> None:
     np.testing.assert_allclose(ng.a1.to_numpy(zero_copy_only=False), [P67_A1], rtol=0, atol=0)
     np.testing.assert_allclose(ng.a2.to_numpy(zero_copy_only=False), [P67_A2], rtol=0, atol=0)
     np.testing.assert_allclose(ng.a3.to_numpy(zero_copy_only=False), [P67_A3], rtol=0, atol=0)
-    # g(r) exponents — the bit that silently vanished and caused the 67P drift.
+    # g(r) exponents, the bit that silently vanished and caused the 67P drift.
     np.testing.assert_allclose(ng.alpha.to_numpy(zero_copy_only=False), [P67_ALPHA])
     np.testing.assert_allclose(ng.r0.to_numpy(zero_copy_only=False), [P67_R0])
     np.testing.assert_allclose(ng.m.to_numpy(zero_copy_only=False), [P67_M])
@@ -95,7 +95,7 @@ def test_sbdb_inverse_square_sentinel_keeps_yarkovsky() -> None:
     )
     orbits = orbit_batch_dict_to_orbits(d)
     ng = orbits.non_grav
-    assert ng is not None, "non_grav dropped — Yarkovsky A2 would vanish on re-propagation"
+    assert ng is not None, "non_grav dropped; Yarkovsky A2 would vanish on re-propagation"
     assert ng.model[0].as_py() == "inverse_square"
     np.testing.assert_allclose(ng.a2.to_numpy(zero_copy_only=False), [P67_A2])
 
@@ -130,7 +130,7 @@ def test_no_nongrav_when_all_coefficients_zero() -> None:
 
 def test_sbdb_photometric_covariance_survives_round_trip() -> None:
     """SBDB's ``phys_par`` publishes H / G sigmas, which the engine ingests
-    as a diagonal 3×3. The distribution used to throw it away — the C ABI
+    as a diagonal 3×3. The distribution used to throw it away: the C ABI
     had no covariance slot on ``EmpyreanOrbit``, so an SBDB query lost the
     published H uncertainty and downstream ``mag_sigma`` reported the state
     contribution alone.
@@ -164,7 +164,7 @@ def test_sbdb_photometric_covariance_survives_round_trip() -> None:
 
 def test_sbdb_photometry_without_a_covariance_stays_null() -> None:
     """Absence stays absence: an SBDB row whose ``phys_par`` published no
-    sigmas gets a NULL covariance, never a block of zeros — which would
+    sigmas gets a NULL covariance, never a block of zeros, which would
     read as a supplied zero uncertainty."""
     orbits = orbit_batch_dict_to_orbits(
         _sbdb_dict(

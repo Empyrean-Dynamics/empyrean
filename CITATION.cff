@@ -5,12 +5,12 @@ authors:
   - family-names: Moeyens
     given-names: Joachim
     orcid: "https://orcid.org/0000-0001-5820-3925"
-version: 0.11.0
-date-released: 2026-12-02
+version: 0.12.0-rc.0
+date-released: 2027-01-01
 identifiers:
   - type: doi
     value: 10.5281/zenodo.21318471
-    description: "Concept DOI — resolves to the latest archived release"
+    description: "Concept DOI: resolves to the latest archived release"
 url: "https://github.com/Empyrean-Dynamics/empyrean"
 repository-code: "https://github.com/Empyrean-Dynamics/empyrean"
 license: BSD-3-Clause

@@ -24,7 +24,7 @@ package, each owning one layer of the stack:
 | Library | What it owns |
 |---|---|
 | **[nolan](https://github.com/Empyrean-Dynamics/nolan)** | Forward-mode automatic differentiation. The `Jet1` / `Jet2` number types that ride through every position, velocity, and force computation, so state-transition matrices (STMs) and state-transition tensors (STTs) come out as a by-product of integration, with no finite differences. This is what makes uncertainty-first propagation possible at production speed. |
-| **villeneuve** | Numerical propagation. Force models from approximate (point-mass planets, Moon, and Pluto) through standard (planets, sixteen asteroid perturbers, EIH general relativity, Earth zonal harmonics, and Marsden non-gravitationals for an orbit that carries their parameters). High-order adaptive integration. Ephemeris generation against the MPC observatory catalog. Event detection: close approaches, eclipses (shadow entry / exit), gravitational capture, atmospheric entry / exit. |
+| **villeneuve** | Numerical propagation. Force models from approximate (point-mass planets, Moon, and Pluto, and the Sun's relativistic term) through standard (planets, sixteen asteroid perturbers, EIH general relativity, and Earth zonal harmonics). Every tier applies Marsden non-gravitationals, radiation pressure, and thrust for an orbit that carries their parameters. High-order adaptive integration. Ephemeris generation against the MPC observatory catalog. Event detection: close approaches, eclipses (shadow entry / exit), gravitational capture, atmospheric entry / exit. |
 | **scott** | Orbit determination. Initial-orbit determination (Gauss, Herget, systematic ranging) and differential correction with adaptive multi-layer outlier rejection, per-station bias fitting, and catalog astrometric debiasing (EFCC2020). Returns the fitted orbit + covariance + per-observation residuals + an acceptability verdict you can gate on.|
 
 nolan is open source under the BSD-3-Clause license; villeneuve and
@@ -101,7 +101,7 @@ A typical end-to-end workflow exercises every layer:
 
 ```python
 import empyrean
-from empyrean import CartesianOrbits
+from empyrean import CartesianOrbits, ODConfig, ParamDisposition, SolveFor
 
 empyrean.initialize()
 
@@ -112,13 +112,16 @@ orbits = empyrean.query_sbdb(["99942"])             # nolan + villeneuve I/O
 #    transports the full packed joint (state plus covariance) through the
 #    representation change; transform_coordinates moves bare states and
 #    refuses a covariance-bearing orbit by name, pointing you here.
-cart = empyrean.transform_orbits(orbits, CartesianOrbits)
+cart = empyrean.transform_orbits(orbits, CartesianOrbits).orbits
 
 # 3. Pull historical observations from MPC → ADESObservations.
 obs = empyrean.query_observations(["99942"])
 
-# 4. Re-fit the orbit from the observations → DetermineResult.
-fit = empyrean.refine(cart, obs)                    # scott + villeneuve
+# 4. Re-fit the orbit from the observations → DetermineResult. The SBDB
+#    orbit declares A1 and A2 (not A3), so the fit solves those two and
+#    holds A3 fixed.
+solve = SolveFor(marsden=[ParamDisposition.SOLVED, ParamDisposition.SOLVED, ParamDisposition.FIXED])
+fit = empyrean.refine(cart, obs, config=ODConfig(solve_for_flags=solve))   # scott + villeneuve
 
 # 5. Propagate the fitted orbit forward 10 years → states + events.
 #    Every time column is an Epochs sub-table carrying its own scale;

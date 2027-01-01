@@ -24,7 +24,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "99942_apophis_multiapp.psv"
 def apophis_optical() -> ADESObservations:
     empyrean.initialize()
     if not FIXTURE.exists():
-        pytest.skip(f"missing fixture: {FIXTURE}")
+        pytest.fail(f"missing fixture: {FIXTURE}", pytrace=False)
     optical, _radar = read_ades(FIXTURE)
     return optical
 
@@ -42,7 +42,7 @@ def _relabel_stn(obs: ADESObservations, code: str) -> ADESObservations:
 def test_four_char_code_reaches_engine_observer_resolution() -> None:
     """A four-character code handed to observer resolution reaches the
     engine with all four characters. The engine's registry has no such
-    code, so it refuses by name — and the error carries the *full* code.
+    code, so it refuses by name, and the error carries the *full* code.
     Clipped to ``W68`` it would resolve to a real, different observatory
     and never error.
     """
@@ -58,7 +58,7 @@ def test_four_char_code_round_trips_through_od_fit(apophis_optical) -> None:
     """The observatory code crosses the OD observation-input field into the
     engine and returns in the per-observation residual rows. With every
     station relabelled to a four-character code, the fitted result's codes
-    must read back as those same four characters — never a three-byte
+    must read back as those same four characters, never a three-byte
     prefix.
 
     This exercises both ``[u8; 4]`` carriers on the path (the observation
@@ -73,7 +73,7 @@ def test_four_char_code_round_trips_through_od_fit(apophis_optical) -> None:
         result = determine(relabelled).single()
     except (RuntimeError, ValueError) as err:
         # If the fit raises, the engine must at least have seen the full
-        # four-character code — a clipped ``"W68"`` would fail without ever
+        # four-character code; a clipped ``"W68"`` would fail without ever
         # naming it.
         assert "W68a" in str(err), (
             f"a failing fit must still name the full four-character code: {err}"

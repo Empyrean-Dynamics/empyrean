@@ -2,8 +2,6 @@
 
 import empyrean
 from empyrean import (
-    CartesianCoordinates,
-    CartesianOrbits,
     Epochs,
     GaussianMixture,
     NonGravParams,
@@ -13,33 +11,34 @@ from empyrean import (
 )
 
 
-def _make_test_orbit(*, with_non_grav: bool) -> CartesianOrbits:
-    """Build a single-orbit batch with or without non-gravitational params.
+def _make_test_orbit(*, with_non_grav: bool):
+    """The published JPL SBDB record of Apophis with its covariance (from the
+    parity manifest, as every channel's parity test starts), with or without
+    a non-gravitational parameter set on top.
 
-    Heliocentric, near-1 AU, near-circular — won't trigger Earth events
-    in the short propagation window the tests use, but still exercises
-    the input-marshalling code path.
+    An impact probability needs a declared covariance, so the orbit carries the
+    published one. The window the tests use is ten days from the record's
+    epoch, in which Apophis has no Earth event, so the tests exercise the
+    input-marshalling code path.
     """
-    coords = CartesianCoordinates.from_kwargs(
-        epochs=Epochs.from_kwargs(mjd=[60000.0], scale="tdb"),
-        x=[1.0],
-        y=[0.0],
-        z=[0.0],
-        vx=[0.0],
-        vy=[0.017],
-        vz=[0.0],
-        frame="ecliptic_j2000",
-        origin=[str(Origin.SUN)],
-    )
-    kwargs = {"orbit_id": ["test"], "coordinates": coords}
+    from test_core_parity import SCENARIOS, _build_orbit
+
+    orbit = _build_orbit(SCENARIOS["apophis"])
     if with_non_grav:
-        kwargs["non_grav"] = NonGravParams.from_kwargs(
-            a1=[1.0e-9],
-            a2=[0.0],
-            a3=[0.0],
-            model=["inverse_square"],
+        orbit = orbit.set_column(
+            "non_grav",
+            NonGravParams.from_kwargs(
+                a1=[1.0e-9],
+                a2=[0.0],
+                a3=[0.0],
+                model=["inverse_square"],
+            ),
         )
-    return CartesianOrbits.from_kwargs(**kwargs)
+    return orbit
+
+
+# Ten days past the published record's epoch (MJD 59215 TDB).
+_END = Epochs.from_mjd([59225.0], scale="tdb")
 
 
 def test_compute_impact_probabilities_without_non_grav():
@@ -55,14 +54,14 @@ def test_compute_impact_probabilities_without_non_grav():
     """
     empyrean.initialize()
     orbits = _make_test_orbit(with_non_grav=False)
-    # Plain call — no body filter, no methods of substance — just
+    # Plain call, no body filter, no methods of substance, just
     # exercise `_common_orbit_args` end-to-end. Should not raise.
     ips = compute_impact_probabilities(
         orbits,
-        end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
+        end_epoch=_END,
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     # Heliocentric near-1-AU orbit with a 10-day window won't have
     # any Earth events; what matters is that the call succeeded.
     assert isinstance(ips, type(ips))
@@ -70,7 +69,7 @@ def test_compute_impact_probabilities_without_non_grav():
 
 def test_compute_impact_probabilities_accepts_gaussian_mixture():
     """GaussianMixture (AGM) is accepted by the impact-probability harness
-    in all three spec forms — dataclass, enum, and string — mapping to
+    in all three spec forms (dataclass, enum, and string), mapping to
     tag 5; its mixture-corrected impact probability is reported on the
     ``ip_agm`` column (populated when the splitter fires above its
     nonlinearity threshold). Before the fix it raised
@@ -90,22 +89,22 @@ def test_compute_impact_probabilities_accepts_gaussian_mixture():
     # GaussianMixture is accepted end-to-end rather than eager-rejected.
     ips = compute_impact_probabilities(
         orbits,
-        end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
+        end_epoch=_END,
         methods=[GaussianMixture()],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     assert isinstance(ips, type(ips))
 
 
 def test_compute_impact_probabilities_with_non_grav_present():
-    """Same call shape, but with non_grav populated — confirms the
+    """Same call shape, but with non_grav populated; confirms the
     happy path still works after the fix."""
     empyrean.initialize()
     orbits = _make_test_orbit(with_non_grav=True)
     ips = compute_impact_probabilities(
         orbits,
-        end_epoch=Epochs.from_mjd([60010.0], scale="tdb"),
+        end_epoch=_END,
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     assert isinstance(ips, type(ips))

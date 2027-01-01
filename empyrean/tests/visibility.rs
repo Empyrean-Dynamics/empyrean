@@ -1,4 +1,4 @@
-//! `Context::compute_visibility` end to end — through the C ABI and the
+//! `Context::compute_visibility` end to end, through the C ABI and the
 //! wrapper's `from_ffi`, against a real catalog orbit (99942 Apophis) and a
 //! ground observatory plus a horizonless one.
 //!
@@ -56,15 +56,15 @@ fn apophis() -> Orbit {
         .with_orbit_id("apophis-visibility")
         .with_object_id("99942")
         // Apophis's absolute magnitude (HG, H = 19.7, G = 0.15) so apparent
-        // magnitude is computed from the geometry rather than left NaN —
+        // magnitude is computed from the geometry rather than left NaN:
         // without it the magnitude gate can never pass and `observable`
         // (the four-gate conjunction) is structurally all-False.
         .with_photometry(PhaseFunction::HG, 19.7, 0.15, 0.0)
 }
 
 fn ground_and_geocenter() -> PlanningConfig {
-    // F51 (Pan-STARRS 1, Haleakala) — a ground site with a local horizon.
-    // 500 — the geocentre, a horizonless observer.
+    // F51 (Pan-STARRS 1, Haleakala), a ground site with a local horizon.
+    // 500, the geocentre, a horizonless observer.
     let f51 = ObservatoryConfig {
         obs_code: "F51".to_string(),
         sigma_arcsec: [0.2, 0.2],
@@ -91,8 +91,7 @@ fn ground_and_geocenter() -> PlanningConfig {
 #[test]
 fn a_ground_site_gets_nights_anchors_and_moon_a_horizonless_one_does_not() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping compute_visibility from-engine test: no data dir");
-        return;
+        panic!("cannot run compute_visibility from-engine test: no data dir");
     };
     let config = ground_and_geocenter();
     let result = ctx
@@ -125,7 +124,7 @@ fn a_ground_site_gets_nights_anchors_and_moon_a_horizonless_one_does_not() {
     // the target clears the configured limit (here ~mag 21.3 vs a 24.0 limit).
     // Until the C ABI carried the orbit's photometry into the survey
     // (`empyrean_orbit_to_orbits`), `mag` was `None` on every point and the
-    // magnitude gate — hence `observable` — could never pass. The engine
+    // magnitude gate, hence `observable`, could never pass. The engine
     // computes `mag` independently of the elongation geometry, so this holds
     // even though this near-conjunction window has no fully observable point.
     assert!(
@@ -197,10 +196,9 @@ fn a_ground_site_gets_nights_anchors_and_moon_a_horizonless_one_does_not() {
 #[test]
 fn a_non_descending_twilight_set_is_refused_by_the_observatory_code() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping twilight-validation test: no data dir");
-        return;
+        panic!("cannot run twilight-validation test: no data dir");
     };
-    // Civil ABOVE sunset — not strictly descending. The engine's group
+    // Civil ABOVE sunset, not strictly descending. The engine's group
     // validator refuses the survey, naming the observatory.
     let bad = ObservatoryConfig {
         obs_code: "F51".to_string(),

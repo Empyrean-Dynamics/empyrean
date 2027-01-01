@@ -1,7 +1,7 @@
 """Per-orbit delivery status for batch results.
 
 The engine carries a per-input-orbit delivery verdict: one orbit's failure
-no longer ends a batch — the failing orbit is recorded and every other
+no longer ends a batch; the failing orbit is recorded and every other
 orbit delivers its rows, and the call still succeeds. This module surfaces
 that verdict as a first-class quivr table shared by
 :class:`~empyrean.propagation.result.PropagationResult` and

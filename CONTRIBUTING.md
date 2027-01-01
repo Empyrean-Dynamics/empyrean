@@ -5,10 +5,10 @@ is in an early phase and the authorial surface is deliberately narrow.
 
 ## What we welcome
 
-- **Bug reports** — [file an issue](https://github.com/Empyrean-Dynamics/empyrean/issues)
-- **Feature requests** — same tracker
-- **Questions and discussion** — [GitHub Discussions](https://github.com/Empyrean-Dynamics/empyrean/discussions)
-- **Validation findings** — if your results differ from ours, please tell us
+- **Bug reports**: [file an issue](https://github.com/Empyrean-Dynamics/empyrean/issues)
+- **Feature requests**: same tracker
+- **Questions and discussion**: [GitHub Discussions](https://github.com/Empyrean-Dynamics/empyrean/discussions)
+- **Validation findings**: if your results differ from ours, please tell us
 
 ## What we don't merge right now
 

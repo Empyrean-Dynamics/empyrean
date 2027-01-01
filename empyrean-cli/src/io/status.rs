@@ -2,7 +2,7 @@
 //! `ephemeris`).
 //!
 //! The engine carries a per-input-orbit delivery verdict: one orbit's
-//! failure no longer ends a batch — the failing orbit is recorded and
+//! failure no longer ends a batch; the failing orbit is recorded and
 //! every other orbit delivers its rows. These helpers surface that verdict
 //! the way `determine` surfaces its fit summary: a status table the
 //! operator reads on stderr, and a status file written beside the
@@ -43,7 +43,7 @@ pub struct OrbitStatusRow {
     pub first_row: Option<usize>,
     /// Delivered row count for this orbit (`0` for a failed orbit, and also
     /// `0` for a delivered orbit whose marker stop fired before its first
-    /// requested epoch — delivery is `status`, never this count).
+    /// requested epoch; delivery is `status`, never this count).
     pub num_rows: usize,
 }
 
@@ -90,33 +90,48 @@ pub fn delivered_count(rows: &[OrbitStatusRow]) -> usize {
     rows.iter().filter(|r| r.status == "delivered").count()
 }
 
-/// Print the per-orbit status table to stderr, then list the failures in
-/// full with their messages. The table is the command's primary accounting
-/// output: one line per input orbit, so a partial run reads as such.
-pub fn report_status(rows: &[OrbitStatusRow]) {
-    eprintln!("\n  {:<24} {:>9} {:>8}", "Orbit", "Status", "Rows");
-    eprintln!("  {}", "-".repeat(43));
+/// The per-orbit status table, then the failures in full with their
+/// messages. The table is the command's primary accounting output: one line
+/// per input orbit, so a partial run reads as such. The in-process command
+/// prints it ([`report_status`]); the daemon sends it in its reply, so a
+/// served run says the same thing.
+pub fn status_report(rows: &[OrbitStatusRow]) -> String {
+    let mut out = format!("\n  {:<24} {:>9} {:>8}\n", "Orbit", "Status", "Rows");
+    out.push_str(&format!("  {}\n", "-".repeat(43)));
     for r in rows {
-        eprintln!("  {:<24} {:>9} {:>8}", r.orbit_id, r.status, r.num_rows);
+        out.push_str(&format!(
+            "  {:<24} {:>9} {:>8}\n",
+            r.orbit_id, r.status, r.num_rows
+        ));
     }
 
     let failures: Vec<&OrbitStatusRow> = rows.iter().filter(|r| r.status == "failed").collect();
     if !failures.is_empty() {
-        eprintln!("\n  {} of {} orbit(s) failed:", failures.len(), rows.len());
+        out.push_str(&format!(
+            "\n  {} of {} orbit(s) failed:\n",
+            failures.len(),
+            rows.len()
+        ));
         for r in &failures {
-            eprintln!(
-                "    {}: {}",
+            out.push_str(&format!(
+                "    {}: {}\n",
                 r.orbit_id,
                 r.error_message.as_deref().unwrap_or("")
-            );
+            ));
         }
     }
+    out
 }
 
-/// Minimal JSON string escaping — quotes, backslash, and the control
+/// Print the per-orbit status report to stderr.
+pub fn report_status(rows: &[OrbitStatusRow]) {
+    eprint!("{}", status_report(rows));
+}
+
+/// Minimal JSON string escaping: quotes, backslash, and the control
 /// characters a failure message can carry. Enough for the engine's
 /// single-line failure text; the CLI has no JSON serializer dependency.
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
         match c {

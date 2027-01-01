@@ -11,7 +11,7 @@ That is the shape of a silent degrade. An epoch outside the loaded BPC's
 coverage window, or a code the registry does not know, produced
 astrometry computed from stale geometry, returned with a clean success
 and no warning, and threw away the nightly grouping the OD weighting
-depends on — after the engine had gone to the trouble of splitting its
+depends on, after the engine had gone to the trouble of splitting its
 errors by remedy ("retry with different arguments" vs "fetch the
 kernel").
 """
@@ -32,7 +32,7 @@ def orbits():
 
 def _observers_with_code(code: str) -> Observers:
     """A well-formed Observers table carrying real states from code 500
-    but relabelled to `code` — so the state columns are usable and only
+    but relabelled to `code`, so the state columns are usable and only
     the lookup fails. That is exactly the situation the old fallback was
     silently rescuing."""
     real = Observers.from_code("500", Epochs.from_mjd([61000.5, 61010.5], scale="tdb"))
@@ -54,7 +54,7 @@ def test_an_unknown_observatory_code_surfaces_instead_of_falling_back(orbits) ->
 
     message = str(excinfo.value)
     # The message has to name the code, the epoch, and the engine's own
-    # reason — a bare "lookup failed" leaves the caller no better off
+    # reason; a bare "lookup failed" leaves the caller no better off
     # than the fallback did.
     assert "ZZZ" in message
     assert "61000.5" in message

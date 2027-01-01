@@ -6,16 +6,16 @@
 //!
 //! # How `libempyrean` is loaded
 //!
-//! The library is opened at run time with [`libloading`] — there is **no**
+//! The library is opened at run time with [`libloading`]; there is **no**
 //! link-time native dependency and no `install_name_tool` / `patchelf` / rpath /
 //! `LD_LIBRARY_PATH` setup. Every location below is tried in order, and the
 //! first one that opens wins:
 //!
-//! 1. `EMPYREAN_LIB` — an explicit path to the library, passed straight to
+//! 1. `EMPYREAN_LIB`: an explicit path to the library, passed straight to
 //!    `dlopen` (override / offline use / a locally built engine). A bare name
 //!    defers to the OS loader search; pass a full path for an exact file.
 //! 2. A `libempyrean.{dylib,so}` sitting next to the **currently loaded module**
-//!    — the `.so`/`.dylib`/executable that statically links this crate — located
+//!    (the `.so`/`.dylib`/executable that statically links this crate, located
 //!    via `dladdr`. This makes prebuilt, relocatable artifacts self-contained:
 //!    a Python wheel can bundle the engine beside its extension and it is found
 //!    with no build-machine path baked in.
@@ -28,13 +28,13 @@
 //!    resolve against the working directory. The kernel's answer has no such
 //!    ambiguity, which is what makes a container image that bakes the engine
 //!    beside the binary work with no environment set at all.
-//! 4. An **explicitly set, absolute `EMPYREAN_DATA_DIR`** — first the directory
+//! 4. An **explicitly set, absolute `EMPYREAN_DATA_DIR`**: first the directory
 //!    itself, then a `lib/` sibling of it. A deployment that already stages
 //!    kernels under one mount can stage the engine with them.
 //!
 //!    Narrower than the engine's own data-directory resolution, on purpose. The
 //!    platform default is not searched: it is where kernels are *downloaded
-//!    into*, user-writable, and never a place an engine is intentionally put —
+//!    into*, user-writable, and never a place an engine is intentionally put;
 //!    treating it as one would rank a download target ahead of the build-time
 //!    path, the only candidate whose contents were checksum-pinned. A relative
 //!    value is refused by name for the reason rule 2 refuses a relative module
@@ -42,11 +42,11 @@
 //!    library planted there load first.
 //! 5. The absolute path recorded at build time (`LIB_PATH`): a sibling
 //!    `../target/release` build, an `EMPYREAN_LIB_DIR` override, or a
-//!    version-matched, checksum-pinned prebuilt downloaded (in pure Rust — no
+//!    version-matched, checksum-pinned prebuilt downloaded (in pure Rust, no
 //!    `curl`/`tar`) into `~/.cache/empyrean`. This covers `cargo add empyrean`,
 //!    where the build script runs on the consumer's own machine and the cache
 //!    it downloaded into is the engine's real home. Always tried, in every
-//!    profile — but **last**, because it is the one candidate that describes
+//!    profile, but **last**, because it is the one candidate that describes
 //!    the build machine rather than this one, so anything that travelled with
 //!    the binary gets to answer first.
 //!
@@ -80,7 +80,7 @@ use std::sync::OnceLock;
 // shared type/const definitions.
 include!("bindings.rs");
 
-// Absolute path to libempyrean recorded by the build script — resolution
+// Absolute path to libempyrean recorded by the build script; resolution
 // rule #5 (see the module docs).
 include!(concat!(env!("OUT_DIR"), "/lib_path.rs"));
 
@@ -136,7 +136,7 @@ impl Source {
 /// One rule of the lookup, and what came of it.
 ///
 /// `path` is the location the rule produced, absent when the rule could not
-/// produce one at all. `reason` is why this step did not hand back the engine —
+/// produce one at all. `reason` is why this step did not hand back the engine,
 /// filled in by the loader for a path it opened and failed on, and carried from
 /// the start for a rule that produced no path, or produced one this crate
 /// declines to load code from.
@@ -208,12 +208,12 @@ impl fmt::Display for LoadError {
             match &step.path {
                 Some(p) => write!(
                     f,
-                    "\n  {}. {} — {} — {reason}",
+                    "\n  {}. {}, {}, {reason}",
                     i + 1,
                     step.source.label(),
                     p.display(),
                 )?,
-                None => write!(f, "\n  {}. {} — {reason}", i + 1, step.source.label())?,
+                None => write!(f, "\n  {}. {}, {reason}", i + 1, step.source.label())?,
             }
         }
         write!(
@@ -229,8 +229,8 @@ impl std::error::Error for LoadError {}
 /// The directory holding the module `dladdr` named, or the reason it is not
 /// usable.
 ///
-/// Split out of [`self_module_dir`] so the glibc case — a relative `argv[0]`
-/// echoed back for the main executable — can be exercised without arranging a
+/// Split out of [`self_module_dir`] so the glibc case, a relative `argv[0]`
+/// echoed back for the main executable, can be exercised without arranging a
 /// real process to be launched that way.
 ///
 /// Only an ABSOLUTE module directory is trusted. `dladdr` may report a relative
@@ -248,7 +248,7 @@ fn module_dir_from_dli_fname(fname: &str) -> Result<PathBuf, String> {
     };
     if !dir.is_absolute() {
         return Err(format!(
-            "the loader named '{fname}', a relative path — glibc echoes a relative argv[0] for \
+            "the loader named '{fname}', a relative path, glibc echoes a relative argv[0] for \
              the main executable, and resolving it against the working directory would let a \
              library planted there load first"
         ));
@@ -256,8 +256,8 @@ fn module_dir_from_dli_fname(fname: &str) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
-/// Directory of the currently loaded module — the `.so`/`.dylib`/executable that
-/// links this crate — via `dladdr`, or why it could not be determined.
+/// Directory of the currently loaded module, the `.so`/`.dylib`/executable that
+/// links this crate, via `dladdr`, or why it could not be determined.
 #[cfg(unix)]
 fn self_module_dir() -> Result<PathBuf, String> {
     use std::ffi::CStr;
@@ -286,7 +286,7 @@ fn self_module_dir() -> Result<PathBuf, String> {
 /// determined.
 ///
 /// `current_exe` reads `/proc/self/exe` on Linux and `_NSGetExecutablePath` on
-/// macOS, so unlike `dladdr` it is absolute however the process was started —
+/// macOS, so unlike `dladdr` it is absolute however the process was started:
 /// `./myapp`, a bare name resolved through `PATH`, or a full path all give the
 /// same answer. Canonicalizing resolves a symlinked launcher back to the
 /// directory the real binary (and any engine shipped beside it) lives in.
@@ -347,7 +347,7 @@ fn non_empty_env(key: &str) -> Option<std::ffi::OsString> {
 
 /// The build-time recorded path, or why there is none.
 ///
-/// Empty only where the build script never resolved an engine — a docs.rs
+/// Empty only where the build script never resolved an engine: a docs.rs
 /// build, which is network-isolated and never loads the library.
 fn build_time_candidate(lib_path: &str) -> Result<PathBuf, String> {
     if lib_path.is_empty() {
@@ -360,12 +360,12 @@ fn build_time_candidate(lib_path: &str) -> Result<PathBuf, String> {
 /// directory or to the reason there is none.
 ///
 /// Every field is an input rather than something [`plan`] goes and reads, so
-/// the order — the part that broke — is exercised by tests without a container,
+/// the order, the part that broke, is exercised by tests without a container,
 /// a relocated binary, or a mutated environment.
 struct Inputs {
     /// Platform file name of the engine library.
     lib_filename: String,
-    /// The `EMPYREAN_LIB` override — a full path, or a bare name for the OS
+    /// The `EMPYREAN_LIB` override: a full path, or a bare name for the OS
     /// loader search.
     env_lib: Result<PathBuf, String>,
     /// Rule 2: the `dladdr` module directory.
@@ -487,16 +487,16 @@ fn plan(inputs: &Inputs, exists: impl Fn(&Path) -> bool) -> Vec<Step> {
 /// Walk an ordered plan, opening each candidate until one succeeds.
 ///
 /// On success the winning path comes back with the library: with six candidates
-/// rather than three, a later diagnosis — the ABI handshake above all — has to
+/// rather than three, a later diagnosis, the ABI handshake above all, has to
 /// be able to say which file actually answered.
 ///
 /// On total failure every step comes back in the [`LoadError`], in order, with
-/// the reason it did not produce the engine — the ones that were never opened
+/// the reason it did not produce the engine: the ones that were never opened
 /// carrying the reason they were not, and the ones that were carrying the
 /// loader's own message.
 ///
-/// `open` is injected so the failure path — the one a user in a container hits
-/// and the one whose message has to be right — is testable without a broken
+/// `open` is injected so the failure path, the one a user in a container hits
+/// and the one whose message has to be right, is testable without a broken
 /// install to hand.
 fn load_from_plan<L>(
     mut steps: Vec<Step>,
@@ -526,7 +526,7 @@ fn load_from_plan<L>(
 ///
 /// The outcome is memoized, failure included. Opening the engine is a
 /// process-wide, once-only act, and a second attempt would re-derive the same
-/// answer from the same environment — so an `EMPYREAN_LIB` set *after* a failed
+/// answer from the same environment, so an `EMPYREAN_LIB` set *after* a failed
 /// load does not take effect. Set it before the first call.
 ///
 /// A library that opens but reports a different [`EMPYREAN_ABI_VERSION`] still
@@ -561,8 +561,8 @@ pub fn try_lib() -> Result<&'static EmpyreanLib, LoadError> {
 ///
 /// The infallible way in, for the generated `empyrean_*` shims: they mirror the
 /// C ABI's signatures and have no channel to report a failure to open the
-/// library through. Panics if the library cannot be opened — with the same
-/// every-location-tried diagnosis [`try_lib`] returns — or if the library that
+/// library through. Panics if the library cannot be opened, with the same
+/// every-location-tried diagnosis [`try_lib`] returns, or if the library that
 /// opened is built to a different [`EMPYREAN_ABI_VERSION`] than this crate.
 ///
 /// Prefer [`try_lib`] anywhere an error can be returned.
@@ -584,7 +584,7 @@ pub fn try_lib() -> Result<&'static EmpyreanLib, LoadError> {
 /// an integer the caller passed by value; the 0.10.0 ABI shrinks
 /// `EmpyreanSolveFor` and shifts the tail of the `EmpyreanODConfig` that
 /// embeds it. Checking [`empyrean_abi_version`] the moment the library opens
-/// is what that accessor exists for, and it is cheap — one call, once per
+/// is what that accessor exists for, and it is cheap: one call, once per
 /// process.
 pub fn lib() -> &'static EmpyreanLib {
     try_lib().unwrap_or_else(|e| panic!("{e}"))
@@ -594,7 +594,7 @@ mod shims;
 pub use shims::*;
 
 // The header/prebuilt pin the build script enforces. Compiled only for
-// tests here — at build time `build.rs` pulls the same file in directly,
+// tests here; at build time `build.rs` pulls the same file in directly,
 // so the parse the tests cover is the parse the guard runs.
 #[cfg(test)]
 mod header_pin;
@@ -737,7 +737,7 @@ mod lookup_tests {
     #[test]
     fn the_build_time_path_is_last_and_is_still_tried() {
         // `cargo add empyrean` has build.rs download a checksum-pinned engine
-        // into the cache, and this candidate is what finds it again — so it is
+        // into the cache, and this candidate is what finds it again, so it is
         // offered whatever the profile. Being LAST is what makes it safe: an
         // engine that travelled with the binary answers first.
         let cache = "/home/builder/.cache/empyrean/libempyrean.so";
@@ -854,7 +854,7 @@ mod lookup_tests {
     fn a_relative_data_directory_is_refused_by_name() {
         // A relative value would be joined onto the working directory, and a
         // libempyrean planted in whatever directory the process was started
-        // from would then load ahead of the build-time path — the only
+        // from would then load ahead of the build-time path, the only
         // candidate whose contents were checksum-pinned. This is the same
         // cwd-relative load the module rule refuses.
         for relative in ["data", "d", "./data", "../data"] {

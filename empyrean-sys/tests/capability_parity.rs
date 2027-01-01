@@ -2,7 +2,7 @@
 //! it or a recorded decision to have none.
 //!
 //! `empyrean_evaluate_plan` and `empyrean_plan_result_free` shipped in every
-//! release of this distribution as dead planning surface — exported from the
+//! release of this distribution as dead planning surface, exported from the
 //! engine, declared in the public header, mirrored into these bindings, and
 //! reachable from no other channel: no safe Rust wrapper, no Python binding,
 //! no CLI subcommand. Nothing failed, because nothing anywhere compared the
@@ -25,15 +25,15 @@
 //! # What is authoritative here
 //!
 //! `src/shims.rs` is **not** the source of truth for what the engine exports.
-//! It sits at the end of a generator chain — `empyrean-c/src` → cbindgen →
-//! `include/empyrean.h` → bindgen → `src/bindings.rs` → `src/shims.rs` — and
+//! It sits at the end of a generator chain: `empyrean-c/src` → cbindgen →
+//! `include/empyrean.h` → bindgen → `src/bindings.rs` → `src/shims.rs`, and
 //! `tests/abi_surface.txt` is regenerated from `shims.rs` in turn. Comparing
 //! those two alone would compare a file to the file it came from: it catches a
 //! manifest nobody regenerated, and nothing else. A generator that drops a
 //! symbol the engine really exports would leave every such check green on
 //! precisely the bug this gate exists to catch.
 //!
-//! So the anchor is the **compiled `libempyrean`** — the artifact that
+//! So the anchor is the **compiled `libempyrean`**, the artifact that
 //! actually ships and that `dlsym` actually resolves against, read with `nm`.
 //! Check 1 pins the manifest to the compiled engine; check 2 pins the shims to
 //! the manifest, which is what localizes a failure to the generator rather than
@@ -48,7 +48,7 @@
 //! 3. Every manifest symbol is either called from `empyrean/src` or listed in
 //!    `tests/not_yet_wrapped.txt` with a reason.
 //! 4. Every `not_yet_wrapped.txt` entry names a real, still-unwrapped symbol,
-//!    appears once, and carries a reason — so an exception cannot outlive its
+//!    appears once, and carries a reason, so an exception cannot outlive its
 //!    exceptional case, and a merge that duplicates an entry cannot silently
 //!    drop one of the two recorded decisions.
 //!
@@ -74,8 +74,8 @@
 //! left open deliberately rather than papered over:
 //!
 //! - **Orphan files count.** A call in a `.rs` file that no `mod` declaration
-//!   names is never compiled — rustc opens it, warns about it and lints it
-//!   exactly never — yet this scan reads it off disk and credits it. Every
+//!   names is never compiled: rustc opens it, warns about it and lints it
+//!   exactly never, yet this scan reads it off disk and credits it. Every
 //!   file under `empyrean/src` is currently reachable from `lib.rs`, but this
 //!   gate does not enforce that, so a wrapper added without its `mod` line
 //!   would pass here while shipping no reachable API.
@@ -102,7 +102,7 @@ const SYMBOL_PREFIX: &str = "_";
 #[cfg(not(target_os = "macos"))]
 const SYMBOL_PREFIX: &str = "";
 
-/// `nm` flags that list **defined, external** symbols — the ones a consumer can
+/// `nm` flags that list **defined, external** symbols, the ones a consumer can
 /// actually resolve. `-D` alone would also report undefined imports.
 #[cfg(target_os = "macos")]
 const NM_ARGS: &[&str] = &["-gU"];
@@ -125,7 +125,7 @@ fn sys_crate_dir() -> PathBuf {
 ///
 /// Hard-required, never skipped: the gate runs from the repo workspace, where
 /// `../empyrean/src` always exists, and a gate that quietly turns itself off
-/// when its input is missing is not a gate — it is exactly the silence that
+/// when its input is missing is not a gate; it is exactly the silence that
 /// let the planning surface sit unwrapped for every release so far. (`tests/`
 /// is not in the crate's `include` list, so there is no published-package
 /// context in which this path is legitimately absent.)
@@ -144,8 +144,8 @@ fn wrapper_src_dir() -> PathBuf {
 
 /// The engine library this build resolves, following the same order
 /// `empyrean-sys` itself uses: the `EMPYREAN_LIB` override first, then the
-/// absolute path recorded at build time. The crate's middle step — a library
-/// bundled beside the loaded module — is a packaging path for relocatable
+/// absolute path recorded at build time. The crate's middle step, a library
+/// bundled beside the loaded module, is a packaging path for relocatable
 /// artifacts (wheels) and never applies to a workspace test run.
 fn engine_lib_path() -> PathBuf {
     let path = std::env::var_os("EMPYREAN_LIB")
@@ -177,7 +177,7 @@ fn split_ident(s: &str) -> (&str, &str) {
 /// everything from the first `//` outside a string dropped.
 ///
 /// Both halves matter to the consumer scan. A trailing comment is the real
-/// hazard — `let x = todo!(); // route through empyrean_sys::empyrean_foo(…)`
+/// hazard: `let x = todo!(); // route through empyrean_sys::empyrean_foo(…)`
 /// does not start with `//`, so a filter that only skips comment-leading lines
 /// records that mention as a call, and an export whose last true caller was
 /// deleted keeps passing on the note that survived. Blanking string contents
@@ -186,7 +186,7 @@ fn split_ident(s: &str) -> (&str, &str) {
 /// Approximate by design: it tracks `"` and its backslash escapes, and does
 /// not model raw strings, char literals or a string spanning two lines (none
 /// of which occur in `empyrean/src`). Every inaccuracy is confined to one
-/// line, and the direction is conservative — text that is dropped can only
+/// line, and the direction is conservative: text that is dropped can only
 /// *fail* to credit a consumer, never invent one.
 fn code_only(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -256,8 +256,8 @@ fn names(entries: &[Entry]) -> BTreeSet<String> {
     entries.iter().map(|e| e.name.clone()).collect()
 }
 
-/// Collapsing a list into a map or a set hides a repeated name — last write
-/// wins, no diagnostic — in files whose entire job is to carry one record per
+/// Collapsing a list into a map or a set hides a repeated name, last write
+/// wins, no diagnostic, in files whose entire job is to carry one record per
 /// symbol. Report the repeats with their line numbers instead.
 fn duplicate_report(entries: &[Entry], file: &str) -> String {
     let mut lines_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -272,7 +272,7 @@ fn duplicate_report(entries: &[Entry], file: &str) -> String {
         if lines.len() > 1 {
             let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
             report.push_str(&format!(
-                "  {name} — appears {} times in {file} (lines {}). Keep one entry per symbol: \
+                "  {name}, appears {} times in {file} (lines {}). Keep one entry per symbol: \
                  the later line silently replaces the earlier one, so a merge that brings two \
                  records together loses whichever sorts first.\n",
                 lines.len(),
@@ -343,7 +343,7 @@ fn engine_exported_symbols() -> BTreeSet<String> {
     assert!(
         !out.is_empty(),
         "`nm` read {} and reported no empyrean_* exports at all. That file is not the engine, \
-         or it is stripped, or it was built for another architecture — in any case this gate \
+         or it is stripped, or it was built for another architecture, in any case this gate \
          cannot anchor to it.",
         path.display()
     );
@@ -421,7 +421,7 @@ fn consumed_symbols() -> BTreeSet<String> {
     rust_sources(&dir, &mut files);
     assert!(
         !files.is_empty(),
-        "no .rs files under {} — the wrapper sources moved, and this gate is scanning nothing",
+        "no .rs files under {}: the wrapper sources moved, and this gate is scanning nothing",
         dir.display()
     );
     files
@@ -479,13 +479,13 @@ fn the_committed_manifest_matches_the_compiled_engines_exported_symbols() {
     let mut report = String::new();
     for name in exported.difference(&manifest) {
         report.push_str(&format!(
-            "  + {name} — exported by the compiled libempyrean, missing from \
+            "  + {name}, exported by the compiled libempyrean, missing from \
              tests/abi_surface.txt\n"
         ));
     }
     for name in manifest.difference(&exported) {
         report.push_str(&format!(
-            "  - {name} — listed in tests/abi_surface.txt, not exported by the compiled \
+            "  - {name}, listed in tests/abi_surface.txt, not exported by the compiled \
              libempyrean\n"
         ));
     }
@@ -494,10 +494,10 @@ fn the_committed_manifest_matches_the_compiled_engines_exported_symbols() {
         report.is_empty(),
         "the committed ABI surface manifest disagrees with the engine that actually ships:\n\
          {report}\n\
-         `+` means the generator chain dropped a symbol the engine exports — regenerate \
+         `+` means the generator chain dropped a symbol the engine exports, regenerate \
          src/bindings.rs and src/shims.rs from include/empyrean.h, then the manifest from \
          shims.rs, and wire a consumer or record a decision for it.\n\
-         `-` means the manifest names a symbol the engine does not export — either the \
+         `-` means the manifest names a symbol the engine does not export, either the \
          manifest is stale, or the resolved libempyrean is from another build (check \
          EMPYREAN_LIB and rebuild the engine)."
     );
@@ -512,12 +512,12 @@ fn the_committed_manifest_matches_the_generated_shim_surface() {
     let mut report = duplicate_report(&entries, "tests/abi_surface.txt");
     for name in shims.difference(&manifest) {
         report.push_str(&format!(
-            "  + {name} — declared in src/shims.rs, missing from tests/abi_surface.txt\n"
+            "  + {name}, declared in src/shims.rs, missing from tests/abi_surface.txt\n"
         ));
     }
     for name in manifest.difference(&shims) {
         report.push_str(&format!(
-            "  - {name} — listed in tests/abi_surface.txt, not declared in src/shims.rs\n"
+            "  - {name}, listed in tests/abi_surface.txt, not declared in src/shims.rs\n"
         ));
     }
 
@@ -544,7 +544,7 @@ fn every_exported_symbol_is_consumed_or_carries_a_recorded_decision() {
             continue;
         }
         report.push_str(&format!(
-            "  {name} — exported, but never called as `empyrean_sys::{name}(…)` from \
+            "  {name}, exported, but never called as `empyrean_sys::{name}(…)` from \
              empyrean/src outside comments and test-gated code, and no entry in \
              tests/not_yet_wrapped.txt\n"
         ));
@@ -572,7 +572,7 @@ fn every_not_yet_wrapped_entry_is_still_a_live_exception() {
         let name = &entry.name;
         if !manifest.contains(name) {
             report.push_str(&format!(
-                "  {name} (line {}) — not in tests/abi_surface.txt: the symbol does not exist \
+                "  {name} (line {}), not in tests/abi_surface.txt: the symbol does not exist \
                  (check the spelling) or it is gone. Remove the entry.\n",
                 entry.line
             ));
@@ -581,14 +581,14 @@ fn every_not_yet_wrapped_entry_is_still_a_live_exception() {
         }
         if consumed.contains(name) {
             report.push_str(&format!(
-                "  {name} (line {}) — remove the entry: it is now wrapped, called from \
+                "  {name} (line {}), remove the entry: it is now wrapped, called from \
                  empyrean/src. A recorded decision that no longer holds hides the next one.\n",
                 entry.line
             ));
         }
         if entry.reason.is_empty() {
             report.push_str(&format!(
-                "  {name} (line {}) — no reason given. Write `{name} | <why this ships \
+                "  {name} (line {}), no reason given. Write `{name} | <why this ships \
                  unwrapped>`; the list exists to carry the decision, not to grant the \
                  exemption.\n",
                 entry.line
@@ -624,7 +624,7 @@ fn header_const_members(text: &str, prefix: &str) -> BTreeSet<String> {
 }
 
 /// The members of a `pub const <prefix><MEMBER>: … ` const family in the
-/// generated sys bindings — the `pub const` guard likewise skips doc lines.
+/// generated sys bindings; the `pub const` guard likewise skips doc lines.
 fn binding_const_members(text: &str, prefix: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for line in text.lines() {
@@ -642,10 +642,10 @@ fn binding_const_members(text: &str, prefix: &str) -> BTreeSet<String> {
     out
 }
 
-/// The per-orbit outcome const families — the delivery status
+/// The per-orbit outcome const families, the delivery status
 /// (`EMPYREAN_ORBIT_OUTCOME_*`) and the two per-command failure
 /// classifications (`EMPYREAN_PROPAGATE_FAILURE_*`,
-/// `EMPYREAN_EPHEMERIS_FAILURE_*`) — must name the same members in the C
+/// `EMPYREAN_EPHEMERIS_FAILURE_*`), must name the same members in the C
 /// header and the generated sys bindings. The outcome channel surfaces
 /// these codes up through the wrapper, Python (`OrbitStatuses.error_code` /
 /// `OrbitOutcome`) and the CLI (exit codes + the per-orbit status table), so
@@ -665,7 +665,7 @@ fn the_outcome_const_families_match_between_header_and_bindings() {
         let binding_members = binding_const_members(&bindings, prefix);
         assert!(
             !header_members.is_empty(),
-            "no `#define {prefix}*` constants found in the C header — the outcome \
+            "no `#define {prefix}*` constants found in the C header, the outcome \
              channel's {prefix} family is missing from include/empyrean.h"
         );
         let header_only: Vec<&String> = header_members.difference(&binding_members).collect();

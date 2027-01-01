@@ -8,6 +8,9 @@ both the per-epoch geometry and the structured night-by-night product a
 scheduler needs.
 
 ```python
+# Needs `orbits`, `start`, `end`, `step_days` and `config`, built as in the example below.
+import empyrean
+
 vis = empyrean.compute_visibility(orbits, start, end, step_days, config)
 ```
 
@@ -124,7 +127,12 @@ contains it also carries an anchor there.
 (`force_model`, default `STANDARD`), the integrator tolerance
 (`epsilon`), and the uncertainty method for the covariance fold
 (`uncertainty_method`, default `FIRST_ORDER`, the same vocabulary
-{func}`empyrean.propagate` uses).
+{func}`empyrean.propagate` uses). Its keyword-only
+`assess_expansion_validity` (default `False`) asks for each sky row's
+expansion index, which says whether the first-order covariance still
+describes where the object can be; a method that propagates no curvature
+forms it by flying one extra second-order propagation of the orbit, so a
+default call skips it and such a row's index reads `no_curvature_propagated`.
 
 ## Apophis from one observatory over one week
 
@@ -190,5 +198,5 @@ for i in range(min(6, len(a))):
 
 Once an object is observable, {func}`empyrean.evaluate_plan` ranks
 candidate follow-up observations by how much each would tighten the
-orbit, taking one Cartesian, covariance-bearing orbit and a list of
+orbit, taking one covariance-bearing orbit (a fit goes in as it is) and a list of
 candidate observations and reporting what each would buy.

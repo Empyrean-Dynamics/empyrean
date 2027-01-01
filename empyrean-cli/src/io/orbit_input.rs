@@ -48,3 +48,20 @@ fn read_by_extension(path: &Path) -> Result<OrbitBatch> {
         None => bail!("input path has no extension; expected .parquet, .json, or .csv"),
     }
 }
+
+/// Put each orbit's id and object id on the orbit itself.
+///
+/// The ids of an input file live on the batch, beside its orbits. The engine
+/// names a row, an event or a failure by the id the orbit carries, so an orbit
+/// without one would reach a file as `orbit_<i>` while the status and states
+/// files carry the batch's ids.
+pub fn attach_ids(batch: &mut OrbitBatch) {
+    for (i, orbit) in batch.orbits.iter_mut().enumerate() {
+        if orbit.orbit_id.is_none() {
+            orbit.orbit_id = Some(batch.orbit_ids[i].clone());
+        }
+        if orbit.object_id.is_none() {
+            orbit.object_id = batch.object_ids[i].clone();
+        }
+    }
+}

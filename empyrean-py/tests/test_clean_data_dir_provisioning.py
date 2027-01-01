@@ -10,7 +10,7 @@ named at provisioning (slot, linked file, coverage found, required), not
 discovered at ``initialize()``.
 
 No network: every kernel is read from an installed pip data package or the
-warm ``EMPYREAN_DATA_DIR``. Tests skip **by name** — never silently pass —
+warm ``EMPYREAN_DATA_DIR``. Tests fail **by name**, never skip or silently pass,
 when a file they need is not present.
 """
 
@@ -41,10 +41,10 @@ def _warm_file(name: str) -> Path:
         try:
             data_dir = empyrean.default_data_dir()
         except Exception:  # noqa: BLE001 - no resolvable data dir at all
-            pytest.skip("no resolvable data directory (set EMPYREAN_DATA_DIR)")
+            pytest.fail("no resolvable data directory (set EMPYREAN_DATA_DIR)", pytrace=False)
     f = Path(data_dir) / name
     if not f.exists():
-        pytest.skip(f"warm data file {f} not present")
+        pytest.fail(f"warm data file {f} not present", pytrace=False)
     return f
 
 
@@ -54,8 +54,8 @@ def _warm_file(name: str) -> Path:
 def test_predict_role_rejects_short_coverage_and_accepts_sufficient():
     """The predict slot's mandate is end-of-coverage >= the 2125 horizon.
 
-    A kernel that stops well short of 2125 — here the historical kernel,
-    which ends ~2026 — cannot satisfy it; the actual predict kernel does.
+    A kernel that stops well short of 2125, here the historical kernel,
+    which ends ~2026, cannot satisfy it; the actual predict kernel does.
     Both files are real; the verdict is the engine's own, read through the
     same BPC reader the mandate uses at load.
     """
@@ -72,7 +72,7 @@ def test_predict_role_rejects_short_coverage_and_accepts_sufficient():
 
 def test_a_non_bpc_file_is_a_loud_read_error():
     """A file that is not a BPC (here the DE440 SPK) is a read error, not a
-    silent ``satisfied == False`` — the two failure axes stay distinct."""
+    silent ``satisfied == False``; the two failure axes stay distinct."""
     with pytest.raises(RuntimeError):
         _coverage(str(_warm_file("de440.bsp")), _PREDICT)
 
@@ -87,7 +87,7 @@ def test_an_unknown_role_is_rejected():
 
 def test_provisioning_names_a_short_predict_slot(tmp_path):
     """Linking a file that cannot cover the predict slot is refused at
-    provisioning, naming all four facts — the mutation the contract exists
+    provisioning, naming all four facts, the mutation the contract exists
     for. A short file (the historical kernel) stands in for the shipped-wrong
     package so the test is deterministic regardless of the pip package."""
     source = _warm_file(_HISTORICAL_SLOT)
@@ -98,7 +98,7 @@ def test_provisioning_names_a_short_predict_slot(tmp_path):
         empyrean._verify_earth_orientation_slot("earth_predict", _PREDICT_SLOT, link, source)
 
     e = excinfo.value
-    # (1) slot, (2) linked file, (3) coverage found, (4) required — all four,
+    # (1) slot, (2) linked file, (3) coverage found, (4) required, all four,
     # as attributes and in the message.
     assert e.slot == _PREDICT_SLOT
     assert e.linked_file == str(source)
@@ -129,14 +129,18 @@ def test_clean_data_dir_provisioning_from_pip_packages(tmp_path, monkeypatch):
     The shipped predict kernel decides the outcome: a package whose predict
     kernel reaches the 2125 mandate provisions cleanly; a package that ships
     a short kernel (the incident) is refused at the link point, naming the
-    slot and the file. Either way the contract's verdict matches the file —
+    slot and the file. Either way the contract's verdict matches the file,
     this is the fresh-install path the warm data dir used to mask.
     """
     b612 = empyrean._discover_b612_data()
     needed = set(empyrean._B612_TO_VILLENEUVE_FILENAME)
     absent = needed - set(b612)
     if absent:
-        pytest.skip(f"pip data packages not installed: {sorted(absent)}")
+        pytest.fail(
+            f"pip data packages not installed: {sorted(absent)} (they are runtime "
+            "dependencies of the wheel; install it with its dependencies)",
+            pytrace=False,
+        )
 
     monkeypatch.setenv("EMPYREAN_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("EMPYREAN_OFFLINE", raising=False)

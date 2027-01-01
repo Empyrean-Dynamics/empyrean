@@ -1,10 +1,9 @@
-"""AUTO reachable and tunable from empyrean-py.
+"""AUTO reachable from empyrean-py, and parameter-free.
 
-A frozen :class:`Auto` dataclass exposes AUTO's caller-tunable κ band edges
-+ AGM knobs, mirrors the wrapper / C-ABI struct field-for-field (post
-``threshold_second`` removal), maps to tag 4, and — the point of these
-tests — its thresholds actually reach the engine instead of silently
-collapsing to ``auto()`` defaults.
+:class:`Auto` is the data-driven method: it picks the covariance
+transport from the orbit and the encounter, so it carries no tunable
+thresholds. It is a frozen dataclass with no fields, maps to tag 4, and
+lowers to the same flat slots as the ``"auto"`` shorthand.
 """
 
 from __future__ import annotations
@@ -25,32 +24,24 @@ from empyrean.propagation.config import (
 )
 from empyrean.propagation.events import EventConfig
 
-# The exact post-removal field set the current wrapper / C-ABI struct marshals
-# (empyrean::UncertaintyMethod::Auto): threshold_first, threshold_mixture,
-# threshold_ip_skip, gmm_max_depth, gmm_components_per_split. No threshold_second.
-_WRAPPER_AUTO_DEFAULTS = {
-    "threshold_first": 0.1,
-    "threshold_mixture": 10.0,
-    "threshold_ip_skip": 1e-12,
-    "gmm_max_depth": 3,
-    "gmm_components_per_split": 3,
-}
-
-
 # ── Pure-Python surface ──────────────────────────────────────────────
 
 
-def test_auto_is_a_frozen_dataclass_mirroring_the_wrapper() -> None:
-    """PROVING (``Auto`` did not exist pre-fix).
-
-    Field names + defaults match the wrapper struct exactly, and no invented
-    field (notably no ``threshold_second``, which the engine removed) sneaks in.
-    """
-    fields = {f.name: f.default for f in dataclasses.fields(Auto)}
-    assert fields == _WRAPPER_AUTO_DEFAULTS
+def test_auto_is_a_frozen_dataclass_with_no_fields() -> None:
+    """``Auto`` has no tunable thresholds, and none can be invented."""
+    assert dataclasses.fields(Auto) == ()
     a = Auto()
     with pytest.raises(dataclasses.FrozenInstanceError):
-        a.threshold_first = 0.5  # type: ignore[misc]
+        a.threshold_first = 0.5  # type: ignore[misc,attr-defined]
+    for kw in (
+        "threshold_first",
+        "threshold_mixture",
+        "threshold_ip_skip",
+        "gmm_max_depth",
+        "gmm_components_per_split",
+    ):
+        with pytest.raises(TypeError):
+            Auto(**{kw: 1})  # type: ignore[arg-type]
 
 
 def test_auto_maps_to_tag_four() -> None:
@@ -59,33 +50,15 @@ def test_auto_maps_to_tag_four() -> None:
 
 
 def test_default_auto_lowers_to_engine_defaults() -> None:
-    """REGRESSION GUARD: ``Auto()`` is a no-op — same flat slots as ``"auto"``."""
+    """REGRESSION GUARD: ``Auto()`` is a no-op: same flat slots as ``"auto"``."""
     assert _uncertainty_method_params(Auto()) == _UNCERTAINTY_PARAM_DEFAULTS
     assert _uncertainty_method_params(UncertaintyMethod.AUTO) == _UNCERTAINTY_PARAM_DEFAULTS
     assert _uncertainty_method_params("auto") == _UNCERTAINTY_PARAM_DEFAULTS
 
 
-def test_parameterized_auto_lowers_each_knob() -> None:
-    """PROVING: a tuned ``Auto`` lowers every knob (pre-fix had no auto slots)."""
-    p = _uncertainty_method_params(
-        Auto(
-            threshold_first=0.5,
-            threshold_mixture=7.0,
-            threshold_ip_skip=1e-9,
-            gmm_max_depth=4,
-            gmm_components_per_split=5,
-        )
-    )
-    assert p.auto_threshold_first == 0.5
-    assert p.auto_threshold_mixture == 7.0
-    assert p.auto_threshold_ip_skip == 1e-9
-    assert p.auto_gmm_max_depth == 4
-    assert p.auto_gmm_components_per_split == 5
-
-
 def test_auto_serializes_to_the_auto_wire_string() -> None:
-    """The wire dict names the method ``auto``; the knobs ride the flat args."""
-    cfg = PropagationConfig(uncertainty_method=Auto(threshold_first=0.3))
+    """The wire dict names the method ``auto``."""
+    cfg = PropagationConfig(uncertainty_method=Auto())
     assert cfg._to_wire_dict()["uncertainty_method"] == "auto"
 
 
@@ -102,35 +75,16 @@ def _apophis():
     return _auto_escalation_orbit()
 
 
-def test_auto_threshold_first_reaches_the_engine(_apophis) -> None:
-    """PROVING (pre-fix every ``Auto`` collapsed to ``auto()`` defaults).
-
-    Default ``Auto()`` (threshold_first = 0.1) escalates Linear -> SecondOrder
-    over the 2029 flyby and emits covariance-regime-change rows. Pinning
-    ``threshold_first`` above the flyby κ keeps every window First, so no
-    regime change fires — observable only if the tuned threshold actually
-    reached the engine rather than being replaced by the 0.1 default.
-    """
+def test_auto_escalates_over_the_flyby(_apophis) -> None:
+    """``Auto`` decides from the data: over the 2029 flyby it escalates
+    Linear -> SecondOrder and emits covariance-regime-change rows, with no
+    threshold from the caller."""
     t_ca = 62240.0  # ~2029-04-13 Earth flyby
     epochs = Epochs.from_mjd(
         np.array([t_ca - 30.0, t_ca - 5.0, t_ca, t_ca + 5.0, t_ca + 30.0]), scale="tdb"
     )
     events = EventConfig(body_filter=[Origin.EARTH])
-
     default = empyrean.propagate(_apophis, epochs, uncertainty_method=Auto(), events=events)
     assert len(default.events.covariance_regime_changes) > 0, (
-        "default Auto did not escalate — fixture no longer drives regime changes"
-    )
-
-    # A κ band pinned far above the flyby nonlinearity (valid band:
-    # threshold_first < threshold_mixture) keeps every window First.
-    pinned = empyrean.propagate(
-        _apophis,
-        epochs,
-        uncertainty_method=Auto(threshold_first=1.0e6, threshold_mixture=1.0e7),
-        events=events,
-    )
-    assert len(pinned.events.covariance_regime_changes) == 0, (
-        "threshold_first was ignored: a band pinned above the flyby κ still "
-        "escalated, so the tuned Auto threshold did not reach the engine"
+        "Auto did not escalate: the fixture no longer drives regime changes"
     )

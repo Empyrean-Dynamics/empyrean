@@ -59,21 +59,62 @@ wheel itself; it isn't on PyPI separately.
 ## Lazy-fetched extras
 
 A few files not packaged on PyPI are downloaded on demand and cached
-under the same XDG data dir. A fresh install downloads the first two on
-its first {func}`empyrean.initialize`: 23 MB over the network, 50 MB on
+under the same XDG data dir. A fresh install downloads the first four on
+its first {func}`empyrean.initialize`: 32 MB over the network, 59 MB on
 disk.
 
 | File                             | When fetched                                                      | Source                                                    |
 |----------------------------------|-------------------------------------------------------------------|-----------------------------------------------------------|
 | `moon_pa_de440_*.bpc`            | First {func}`empyrean.initialize` (13 MB)                         | `https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/` |
 | `bias.dat`                       | First {func}`empyrean.initialize` (10 MB archive, 37 MB unpacked) | `https://ssd.jpl.nasa.gov/ftp/ssd/debias/`                |
-| Spacecraft SPK (JWST, Gaia, HST) | Only when an observation cites that observatory code              | `https://naif.jpl.nasa.gov/pub/naif/…`                    |
+| `eopc04.1962-now`                | First {func}`empyrean.initialize` (5 MB)                          | `https://hpiers.obspm.fr/iers/eop/eopc04/`                |
+| `finals2000A.all`                | First {func}`empyrean.initialize` (4 MB)                          | `https://maia.usno.navy.mil/ser7/`                        |
+| Spacecraft SPK (JWST, Gaia)      | Only when an observation cites that observatory code              | `https://naif.jpl.nasa.gov/pub/naif/…`                    |
+
+The last two of the four hold the published errors of the Earth's orientation,
+which a fit needs to weight ground observations. They are updated daily, so an
+`initialize` with the network on refreshes them.
+
+A fit fetches the spacecraft kernel its observations cite. Asking for a
+spacecraft's own position, with `Observers.from_codes(["274"], ...)`, fetches
+nothing: attach the kernel yourself, in the call that builds the context
+(see the next section).
 
 The Moon-orientation file is named for its release date; whichever dated
 release is present is resolved by the loader's glob, so a mirror does not
 have to match one exact filename.
 `bias.dat` is the star-catalog debiasing table that orbit determination
 applies to astrometry reduced against pre-Gaia catalogs.
+
+## Attaching a spacecraft kernel
+
+Pass the SPK file to {func}`empyrean.initialize`. The files are attached
+before the context is shared, so give every one of them in the first call:
+
+```python
+import empyrean
+from empyrean import Epochs, Observers
+
+empyrean.initialize(spk=["jwst_rec.bsp"])
+times = Epochs.from_mjd([60000.0, 60001.0], scale="tdb")
+jwst = Observers.from_codes(["274"], times)   # 258 is Gaia, with its own file
+```
+
+A path that is not a file, a file that is not an SPK, and an SPK with no
+body empyrean can place (the planets, the Sun, the Moon, the barycentres,
+numbered asteroids, JWST, Gaia and WISE) are each refused by name, and
+nothing is loaded. A second `initialize` call is a no-op, as it always was,
+when it names no file or only files the first call loaded; one that names
+another file raises `RuntimeError` naming it, because a kernel cannot be
+attached to a context already in use. Restart the process, or pass every
+file in the first call.
+
+The engine reads SPK segments of type 2 (Chebyshev position) and type 13
+(Hermite, unequal steps). JWST and Gaia kernels are of those types and work.
+The registered HST kernel (code `250`) stores the telescope as type 10
+two-line element segments: it attaches, but the engine does not read that
+type, so `Observers.from_codes(["250"], ...)` and a fit that cites `250` are
+refused, naming the segment type and the code, and no other source stands in.
 
 ## Offline and air-gapped operation
 
@@ -109,6 +150,12 @@ except FileNotFoundError as exc:
     for name in exc.missing_data_files:
         print("missing:", name)
 ```
+
+Two files are the exception. A directory with neither ``eopc04.1962-now`` nor
+``finals2000A.all`` loads and propagates, and each fit of ground observations
+is refused, naming both. A directory that 0.11.0 filled has neither: run
+``empyrean init`` once with the network on, or copy the two files in. With only
+one of them the context is not built, and the error names the other.
 
 Set ``EMPYREAN_OFFLINE=1`` in the environment to make it the floor for
 the whole process. It is a floor, never an override: it can only ever
@@ -167,7 +214,7 @@ orbits = empyrean.query_sbdb(["99942"])
 orbits = empyrean.query_sbdb(["99942"], cache_dir=False)
 
 # Pin to a specific cache directory:
-orbits = empyrean.query_sbdb(["99942"], cache_dir="/scratch/sbdb-cache")
+orbits = empyrean.query_sbdb(["99942"], cache_dir="sbdb-cache")
 ```
 
 Cache directories are safe to delete to force a refresh; SBDB and

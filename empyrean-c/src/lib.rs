@@ -9,23 +9,34 @@
 // Astronomy acronyms are spelled in all caps.
 #![allow(clippy::upper_case_acronyms)]
 
+mod auto;
 mod built_system;
 #[cfg(test)]
 mod contract_tests;
+mod defaults;
+#[cfg(test)]
+mod defaults_parity;
+mod encounter;
+mod encounter_points;
 mod ephemeris;
+mod expansion_wire;
 mod impact;
 mod io;
 mod joint;
 mod math;
 mod observers;
 mod od;
+mod plan_survival;
 mod planning;
 mod propagate;
 mod query;
+#[cfg(test)]
+mod row_certificate_tests;
 mod session;
 mod states;
 mod time;
 mod transform;
+mod warnings;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
@@ -35,11 +46,11 @@ use std::sync::Mutex;
 /// Serializes native context CONSTRUCTION across the C ABI.
 ///
 /// The engine's first-init kernel provisioning does writable-cache file I/O
-/// that is not safe to run concurrently — building several contexts at once
+/// that is not safe to run concurrently; building several contexts at once
 /// raced and surfaced as a path-less `I/O error: ... (os error 2)`. Guarding
 /// the constructors here (rather than in a higher-level wrapper) makes the C ABI
-/// itself thread-safe, so every consumer — the Rust wrapper, the Python package,
-/// and direct C SDK users — is protected. It guards construction / in-place
+/// itself thread-safe, so every consumer (the Rust wrapper, the Python package,
+/// and direct C SDK users) is protected. It guards construction / in-place
 /// kernel loading ONLY; propagation, ephemeris, and OD on a built context are
 /// concurrency-safe and never take this lock.
 static CONSTRUCT_LOCK: Mutex<()> = Mutex::new(());
@@ -51,7 +62,7 @@ fn construct_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// C FFI opaque handle. Internally an [`empyrean_core::Context`]; the
-/// C header forward-declares `struct EmpyreanContext` — callers only
+/// C header forward-declares `struct EmpyreanContext`; callers only
 /// see the pointer.
 ///
 /// # Thread safety
@@ -60,14 +71,14 @@ fn construct_lock() -> std::sync::MutexGuard<'static, ()> {
 /// threads**: one pointer may be handed to any number of concurrent
 /// `empyrean_propagate` / `empyrean_generate_ephemeris` /
 /// `empyrean_determine` calls without external locking. Build it once
-/// and share it — construction is the expensive part (it loads the whole
+/// and share it; construction is the expensive part (it loads the whole
 /// kernel set), and every constructor here is serialized internally
 /// through this module's private `CONSTRUCT_LOCK` because the engine's
 /// first-init kernel provisioning does writable-cache file I/O that is
 /// not concurrency safe.
 ///
-/// The two `&mut`-shaped entry points — [`empyrean_context_with_spk`] and
-/// [`empyrean_context_free`] — are the exceptions: they mutate or destroy
+/// The two `&mut`-shaped entry points, [`empyrean_context_with_spk`] and
+/// [`empyrean_context_free`], are the exceptions: they mutate or destroy
 /// the context, so the caller must guarantee no other thread is using the
 /// pointer for the duration of the call. `with_spk` takes the same
 /// construction lock; `free` cannot.
@@ -81,7 +92,7 @@ pub type EmpyreanContext = empyrean_core::Context;
 /// the promise is only as good as the underlying type staying `Send +
 /// Sync`, and nothing else in this crate would notice if an engine-side
 /// change (an interior-mutability cache, a non-atomic memo) took that
-/// away — the C ABI has no borrow checker to catch it at the boundary.
+/// away; the C ABI has no borrow checker to catch it at the boundary.
 /// This fails the build instead.
 #[allow(dead_code)]
 const _: () = {
@@ -103,7 +114,7 @@ const _: () = {
 /// state covariance. An orbit's solved-parameter cross terms (the border,
 /// the non-grav / thrust blocks) ride the orbit's one packed joint
 /// (`EmpyreanPackedJoint`), not this
-/// struct — so `empyrean_transform_coordinates`, which takes a bare
+/// struct, so `empyrean_transform_coordinates`, which takes a bare
 /// `CoordinateState`, rotates the state covariance alone, never a joint.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,62 +169,43 @@ impl CoordinateState {
 /// Test-only helpers shared across this crate's `#[cfg(test)]` modules.
 #[cfg(test)]
 pub(crate) mod testing {
-    /// Build a context, or skip — **unless** the environment says a data
-    /// directory must be present, in which case its absence fails the
-    /// test.
-    ///
-    /// # Why the tripwire exists
-    ///
-    /// A kernel-gated test that returns early when the data directory is
-    /// missing passes *vacuously* in any environment without kernels.
-    /// That is indistinguishable, in the run summary, from a test that
-    /// actually exercised the engine — so a CI job that lost its data
-    /// cache reports green while asserting nothing, and the more
-    /// load-bearing the test, the more damage the false green does.
-    ///
-    /// Two environments say the kernels are supposed to be here, and
-    /// either one turns the skip into a failure:
-    ///
-    /// * `EMPYREAN_DATA_DIR` — the runner was *pointed at* a data
-    ///   directory. A data-gated test that turns itself off on the one
-    ///   runner configured to run it is a green no-op, not a test, so a
-    ///   context failure here is a failure, not a skip. This is the
-    ///   variable CI sets on every job that runs these tests.
-    /// * `EMPYREAN_REQUIRE_DATA` — an explicit "must not skip" for a
-    ///   runner that resolves its kernels through the platform default
-    ///   directory instead.
-    ///
-    /// A developer with neither set, and no local kernel set, still gets
-    /// the skip: a tripwire that blocks local `cargo test` gets disabled,
-    /// and a disabled tripwire protects nothing.
+    /// Build a context for a data-gated test. A context that cannot be built
+    /// fails the test, naming the cause: a test that returns early when the
+    /// kernels are missing passes without asserting anything, and in the run
+    /// summary that is indistinguishable from a test that exercised the
+    /// engine. The `Option` is kept for the callers' `let Some(..) = .. else`
+    /// shape; `None` is never returned.
     pub fn context_or_skip(what: &str) -> Option<empyrean_core::Context> {
         // Take the same lock the C ABI's own constructors take: this builds a
         // native context directly, and an unlocked build can race a concurrent
-        // one on first-init cache I/O (see [`CONSTRUCT_LOCK`]). Without it the
-        // tripwire below would report that race — a known, transient
-        // provisioning collision — as an unusable data directory.
+        // one on first-init cache I/O (see [`CONSTRUCT_LOCK`]).
         let _guard = crate::construct_lock();
-        match empyrean_core::Context::from_data_dir(None) {
-            Ok(ctx) => Some(ctx),
-            Err(e) => {
-                assert!(
-                    std::env::var_os("EMPYREAN_DATA_DIR").is_none(),
-                    "{what}: EMPYREAN_DATA_DIR is set, so the kernels are supposed to be \
-                     here and this test must not skip. Context construction failed: {e}"
-                );
-                if std::env::var("EMPYREAN_REQUIRE_DATA").is_ok_and(|v| v != "0") {
-                    panic!(
-                        "{what}: EMPYREAN_REQUIRE_DATA is set, so a data directory is \
-                         required and this test must not skip. Context construction \
-                         failed: {e}"
-                    );
-                }
-                eprintln!(
-                    "skipping {what}: no data dir ({e}). Set EMPYREAN_REQUIRE_DATA=1 to \
-                     make this a failure instead."
-                );
-                None
-            }
+        Some(context_or_fail(
+            what,
+            empyrean_core::Context::from_data_dir(None),
+        ))
+    }
+
+    /// The outcome of a context construction: the context, or a failure
+    /// naming `what` and the cause.
+    pub fn context_or_fail<E: std::fmt::Display>(
+        what: &str,
+        built: Result<empyrean_core::Context, E>,
+    ) -> empyrean_core::Context {
+        match built {
+            Ok(ctx) => ctx,
+            Err(e) => panic!("{what}: the data directory is required and could not be used: {e}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::context_or_fail;
+
+        #[test]
+        #[should_panic(expected = "the data directory is required")]
+        fn a_context_that_cannot_be_built_fails_the_test() {
+            let _ = context_or_fail("probe", Err::<empyrean_core::Context, _>("no kernels"));
         }
     }
 }
@@ -223,14 +215,18 @@ thread_local! {
     /// File names carried by the most recent
     /// [`EmpyreanError::MissingDataFiles`](empyrean_core::Error::MissingDataFiles),
     /// drained by [`empyrean_missing_data_files`]. Empty whenever the
-    /// last error was anything else — [`set_last_error`] clears it, so a
+    /// last error was anything else; [`set_last_error`] clears it, so a
     /// stale list can never be read against an unrelated failure.
     static LAST_MISSING_DATA_FILES: RefCell<Vec<CString>> = const { RefCell::new(Vec::new()) };
     /// Where in the caller's batch the most recent failure happened,
     /// drained by [`empyrean_error_location`]. Absent whenever the last
-    /// error had no positional anchor — [`set_last_error`] clears it, so
+    /// error had no positional anchor; [`set_last_error`] clears it, so
     /// a stale position can never be read against an unrelated failure.
     static LAST_ERROR_LOCATION: RefCell<Option<ErrorLocation>> = const { RefCell::new(None) };
+    /// The typed cause of the most recent observation-file refusal,
+    /// drained by [`empyrean_last_ades_error`]. Absent whenever the last
+    /// error was anything else; [`set_last_error`] clears it.
+    static LAST_ADES_ERROR: RefCell<Option<AdesErrorRecord>> = const { RefCell::new(None) };
 }
 
 /// Where in the caller's batch a failure happened.
@@ -255,7 +251,7 @@ pub(crate) struct ErrorLocation {
     /// `"orbit_{i}"` the boundary substitutes when the caller left the
     /// field unset.
     pub orbit_id: Option<String>,
-    /// The epoch that identifies the failure, MJD TDB — the requested
+    /// The epoch that identifies the failure, MJD TDB, the requested
     /// output epoch when the failure is tied to one, otherwise the
     /// offending orbit's own epoch.
     pub epoch_mjd_tdb: Option<f64>,
@@ -271,7 +267,7 @@ impl ErrorLocation {
         }
     }
 
-    /// The offending orbit index alone — for the accessors that are
+    /// The offending orbit index alone, for the accessors that are
     /// handed an index and nothing else.
     pub(crate) fn at_orbit_index(index: usize) -> Self {
         Self {
@@ -280,7 +276,7 @@ impl ErrorLocation {
         }
     }
 
-    /// The offending orbit id alone — for a failure that names an orbit
+    /// The offending orbit id alone, for a failure that names an orbit
     /// on a path with no batch to resolve the id against.
     pub(crate) fn named(orbit_id: &str) -> Self {
         Self {
@@ -297,7 +293,7 @@ impl ErrorLocation {
 /// caller slices its own inputs with. Resolution is an exact match
 /// against the ids this boundary pushed into the batch, and an id that
 /// matches nothing (or matches more than one row, which a caller
-/// supplying duplicate ids can produce) resolves to the id alone —
+/// supplying duplicate ids can produce) resolves to the id alone,
 /// naming a wrong index would be worse than naming none.
 pub(crate) struct ErrorBatch<'a> {
     /// Per-orbit ids, positional with the caller's orbit array.
@@ -335,6 +331,7 @@ pub(crate) fn set_last_error(msg: &str) {
     });
     LAST_MISSING_DATA_FILES.with(|f| f.borrow_mut().clear());
     LAST_ERROR_LOCATION.with(|l| *l.borrow_mut() = None);
+    LAST_ADES_ERROR.with(|a| *a.borrow_mut() = None);
 }
 
 /// Attach the position of the failure the caller is about to be told
@@ -344,7 +341,7 @@ pub(crate) fn set_last_error(msg: &str) {
 /// message setter clears this slot, so this is called **after** the
 /// message, on the same thread, and the pair reads as two adjacent lines
 /// at every site. That ordering is what makes a stale position
-/// unreadable — an error recorded with no call to this function leaves
+/// unreadable: an error recorded with no call to this function leaves
 /// the slot empty rather than carrying the previous failure's index.
 pub(crate) fn set_error_location(at: ErrorLocation) {
     LAST_ERROR_LOCATION.with(|slot| *slot.borrow_mut() = Some(at));
@@ -362,7 +359,7 @@ pub(crate) fn set_error_location(at: ErrorLocation) {
 ///   comma-in-a-filename bug waiting to happen, so the list goes to
 ///   [`empyrean_missing_data_files`].
 /// * `EphemerisOverlap` names the orbit whose initial state landed on a
-///   perturber — the engine knows which body it dropped, and this is
+///   perturber: the engine knows which body it dropped, and this is
 ///   what makes the message say so positionally. `batch` is the caller's
 ///   orbit array, which turns that id into the index and epoch the
 ///   caller slices by; pass `None` from any path that has no batch, and
@@ -409,7 +406,7 @@ pub extern "C" fn empyrean_last_error() -> *const c_char {
 /// Create a **minimal** `EmpyreanContext` from a DE440 SPK file and a
 /// GM TPC file.
 ///
-/// Loads ONLY the planetary ephemeris and gravitational parameters —
+/// Loads ONLY the planetary ephemeris and gravitational parameters,
 /// no Earth/Moon BPC kernels, no SB441-N16 asteroid perturbers, no
 /// MPC observatory codes, no Earth gravity field. This is sufficient
 /// for coordinate transforms and basic propagation under the
@@ -487,7 +484,7 @@ pub unsafe extern "C" fn empyrean_context_new_minimal(
 ///
 /// Returns 0 on success; negative error code on failure. The context
 /// pointer remains valid and unchanged when this function returns
-/// non-zero — failure does not invalidate `ctx`.
+/// non-zero; failure does not invalidate `ctx`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_context_with_spk(
     ctx: *mut EmpyreanContext,
@@ -507,7 +504,7 @@ pub unsafe extern "C" fn empyrean_context_with_spk(
         };
         let ctx_ref = unsafe { &mut *ctx };
         let outcome = {
-            // In-place kernel loading mutates the shared native pool — serialize
+            // In-place kernel loading mutates the shared native pool; serialize
             // it with the other constructors.
             let _guard = construct_lock();
             ctx_ref.load_spk(Path::new(path_str))
@@ -596,7 +593,7 @@ pub unsafe extern "C" fn empyrean_context_from_data_dir(
 // upstream default"**, so a `memset(0)` options struct is byte-for-byte
 // equivalent to passing `NULL`, which in turn is equivalent to calling
 // `empyrean_context_from_data_dir`. That equivalence is the whole point
-// of the encoding — an options struct whose zero value differed from
+// of the encoding: an options struct whose zero value differed from
 // `NULL` would be a trap for exactly the callers who zero their structs
 // because the header told them to.
 
@@ -607,7 +604,7 @@ pub const EMPYREAN_DATA_REFRESH_DEFAULT: u8 = 0;
 /// Same as [`EMPYREAN_DATA_REFRESH_DEFAULT`], spelled explicitly.
 pub const EMPYREAN_DATA_REFRESH_ON: u8 = 1;
 /// **Strict offline.** Resolve the tier's kernels from the data
-/// directory alone — no HTTP HEAD, no download, no staleness check — and
+/// directory alone, no HTTP HEAD, no download, no staleness check, and
 /// fail with `-2` (missing data), naming every absent file through
 /// [`empyrean_missing_data_files`], if any is not there.
 ///
@@ -623,19 +620,20 @@ pub const EMPYREAN_DATA_REFRESH_OFF: u8 = 2;
 ///
 /// `EmpyreanPropagationConfig::force_model`
 /// encodes Approximate as `0`, because a propagation config has no
-/// "unset tier" state — it always propagates under some tier. A data
+/// "unset tier" state; it always propagates under some tier. A data
 /// directory does: `NULL` options must mean "what `from_data_dir` does",
 /// and a zeroed struct must agree with `NULL`. So this field spends `0`
 /// on DEFAULT and shifts the ladder by one rather than making
 /// `memset(0)` silently select the Approximate kernel set.
 pub const EMPYREAN_DATA_TIER_DEFAULT: i32 = 0;
-/// Point-mass planets + Moon + Pluto.
+/// Point-mass planets, Moon and Pluto, and the Sun's relativistic term.
 pub const EMPYREAN_DATA_TIER_APPROXIMATE: i32 = 1;
-/// Approximate + EIH GR + Sun J2.
+/// Approximate + EIH general relativity + Sun J2.
 pub const EMPYREAN_DATA_TIER_BASIC: i32 = 2;
-/// Production tier — Basic + the 16 SB441-N16 asteroid perturbers +
-/// Earth J2–J4 + non-gravitational forces. Same as
-/// [`EMPYREAN_DATA_TIER_DEFAULT`], spelled explicitly.
+/// Production tier: Basic + the 16 SB441-N16 asteroid perturbers +
+/// Earth J2-J4. Same as [`EMPYREAN_DATA_TIER_DEFAULT`], spelled explicitly.
+/// (Every tier applies non-gravitational forces, radiation pressure and
+/// thrust when the orbit carries them.)
 pub const EMPYREAN_DATA_TIER_STANDARD: i32 = 3;
 /// Standard + planetary spherical harmonics (~290 MB of extra kernels).
 ///
@@ -645,31 +643,17 @@ pub const EMPYREAN_DATA_TIER_STANDARD: i32 = 3;
 /// the reason rather than a silent downgrade to Standard.
 pub const EMPYREAN_DATA_TIER_FULL: i32 = 4;
 
-/// Time scale tag for `empyrean_iso_to_mjd` / `empyrean_mjd_to_iso`:
-/// Coordinated Universal Time (civil time, with leap seconds).
-///
-/// The public scale set is closed to `{UTC, TDB}` and the integer
-/// contract is pinned: `0` is UTC, `1` is TDB
-/// ([`EMPYREAN_TIME_SCALE_TDB`]). A scale integer is mapped by explicit
-/// match, never cast, so an unknown value is a named error rather than a
-/// silent reinterpretation.
-pub const EMPYREAN_TIME_SCALE_UTC: i32 = 0;
-/// Time scale tag: Barycentric Dynamical Time, the scale every epoch the
-/// engine computes is expressed in, with no leap seconds. See
-/// [`EMPYREAN_TIME_SCALE_UTC`].
-pub const EMPYREAN_TIME_SCALE_TDB: i32 = 1;
-
 /// Options for [`empyrean_context_from_data_dir_with`].
 ///
-/// `memset(0)` — or passing a `NULL` pointer instead of the struct —
+/// `memset(0)`, or passing a `NULL` pointer instead of the struct,
 /// selects exactly what [`empyrean_context_from_data_dir`] does. Set only
 /// the fields you are changing.
 #[repr(C)]
 pub struct EmpyreanDataDirOptions {
-    /// Whether the constructor may reach the network — one of the
+    /// Whether the constructor may reach the network: one of the
     /// `EMPYREAN_DATA_REFRESH_*` constants. `0` = DEFAULT (on).
     pub refresh: u8,
-    /// Force-model tier whose kernel set is acquired and loaded — one of
+    /// Force-model tier whose kernel set is acquired and loaded: one of
     /// the `EMPYREAN_DATA_TIER_*` constants. `0` = DEFAULT (Standard).
     ///
     /// Note the deliberate offset from
@@ -733,7 +717,7 @@ fn build_data_dir_options(
 }
 
 /// Create a new `EmpyreanContext` from a data directory under explicit
-/// options — the superset of [`empyrean_context_from_data_dir`].
+/// options, the superset of [`empyrean_context_from_data_dir`].
 ///
 /// Pass `options = NULL` (or a `memset(0)` struct) for exactly the
 /// behaviour of [`empyrean_context_from_data_dir`]: acquire and load the
@@ -744,15 +728,16 @@ fn build_data_dir_options(
 /// `options->refresh = EMPYREAN_DATA_REFRESH_OFF` is the reason this
 /// entry point exists. It resolves the tier's kernels from `data_dir`
 /// alone and fails if any is absent, naming **every** missing file
-/// through [`empyrean_missing_data_files`] — villeneuve's kernels plus
-/// the catalog-debiasing table — so an offline context can never come up
+/// through [`empyrean_missing_data_files`] (villeneuve's kernels plus
+/// the catalog-debiasing table), so an offline context can never come up
 /// silently missing part of its data. No lower-tier fallback, no
 /// download-just-this-one, no partially-loaded context.
 ///
-/// This entry point reads **no environment variable** to decide
-/// `refresh`. `EMPYREAN_OFFLINE` is a *channel*-level floor applied by
-/// the layers above (the Rust wrapper, the CLI, the Python package); the
-/// C ABI honours exactly what the caller passed.
+/// The engine's data manager reads two environment variables here.
+/// `EMPYREAN_OFFLINE=1` is a floor: it switches the network off whatever
+/// `refresh` says, and nothing switches it back on, so `refresh` can turn
+/// the network off but not on under the variable. A null `data_dir`
+/// resolves through `EMPYREAN_DATA_DIR`, then the platform data directory.
 ///
 /// Returns a heap-allocated pointer on success, or null on error. Call
 /// `empyrean_last_error()` for the message, and
@@ -820,7 +805,7 @@ pub unsafe extern "C" fn empyrean_context_from_data_dir_with(
 /// [`empyrean_context_from_data_dir`] performs, but stops at the resolved
 /// kernel paths: nothing is loaded or parsed, and no `EmpyreanContext` is
 /// allocated. This is the cheap provisioning primitive behind the
-/// wrapper's `download_data` — it exists so a caller that only wants to
+/// wrapper's `download_data`; it exists so a caller that only wants to
 /// warm a data directory does not pay for a full Standard-tier context
 /// build (and discard). After it returns `0`, a later
 /// [`empyrean_context_from_data_dir`] over the same directory loads with
@@ -845,15 +830,15 @@ pub unsafe extern "C" fn empyrean_context_from_data_dir_with(
 /// `-2` is the missing-data **category**, and two of its shapes carry a
 /// signature this entry point's callers can key on:
 ///
-/// * **Files absent, no fetch attempted** — `num_files > 0` from
+/// * **Files absent, no fetch attempted**: `num_files > 0` from
 ///   [`empyrean_missing_data_files`] names every file, and the message
 ///   reads `"Missing data files: <names>"`. The
 ///   remedy is to fetch or stage exactly those names.
-/// * **A fetch was attempted and failed** — `num_files == 0` (the list
+/// * **A fetch was attempted and failed**: `num_files == 0` (the list
 ///   is empty, which is not itself an error), and the message starts
 ///   `"Data download failed: "`, naming the failing
-///   kernel by its URL. The remedy is connectivity, or — when the URL
-///   404s because an upstream rotated or withdrew a pinned kernel —
+///   kernel by its URL. The remedy is connectivity, or, when the URL
+///   404s because an upstream rotated or withdrew a pinned kernel,
 ///   staging that file by hand or moving to an engine whose pin is
 ///   still served. Never local file repair.
 ///
@@ -861,7 +846,7 @@ pub unsafe extern "C" fn empyrean_context_from_data_dir_with(
 /// means the named-files shape, and the download prefix always means a
 /// failed acquisition. A `-2` with an empty list and any other message
 /// is one of the category's other residents (a kernel that read but
-/// would not parse, a coverage gap) — the message states its own
+/// would not parse, a coverage gap); the message states its own
 /// remedy. An empty list after a `-2` therefore does **not** mean
 /// "nothing was missing": read `empyrean_last_error()`.
 #[unsafe(no_mangle)]
@@ -894,7 +879,7 @@ pub unsafe extern "C" fn empyrean_download_data(data_dir: *const c_char) -> i32 
         match outcome {
             Ok(()) => 0,
             // Keeps the missing-file list, not just its rendering, and
-            // returns the engine's own error code — same contract as
+            // returns the engine's own error code, same contract as
             // `empyrean_context_from_data_dir_with`.
             Err(e) => set_last_error_from(&e, None),
         }
@@ -931,8 +916,8 @@ pub struct EmpyreanMissingDataFiles {
 /// caller can fetch or report exactly those names instead of splitting a
 /// string (file names may contain the separator).
 ///
-/// Returns 0 and fills `out` on success. `out->num_files == 0` — with
-/// `out->files` null — means the last error on this thread was not a
+/// Returns 0 and fills `out` on success. `out->num_files == 0`, with
+/// `out->files` null, means the last error on this thread was not a
 /// missing-data-files failure; it is not itself an error. Returns `-1`
 /// for a null `out`, `-5` on allocation failure, `-99` on a caught panic.
 ///
@@ -971,7 +956,7 @@ pub unsafe extern "C" fn empyrean_missing_data_files(out: *mut EmpyreanMissingDa
         0
     }));
     // A panic here leaves the thread-local list untouched and `out`
-    // whatever the caller passed in — nothing was handed over, so there
+    // whatever the caller passed in; nothing was handed over, so there
     // is nothing to free.
     result.unwrap_or(-99)
 }
@@ -1030,10 +1015,10 @@ pub struct EmpyreanEarthOrientationCoverage {
     pub start_mjd_tdb: f64,
     /// End of the file's Earth ITRF93 coverage (MJD TDB). NaN when absent.
     pub end_mjd_tdb: f64,
-    /// Latest start the role allows — coverage must begin at or before this
+    /// Latest start the role allows: coverage must begin at or before this
     /// (MJD TDB). NaN for a role with no start-floor requirement (predict).
     pub required_floor_mjd_tdb: f64,
-    /// Earliest end the role allows — coverage must reach at or beyond this
+    /// Earliest end the role allows: coverage must reach at or beyond this
     /// (MJD TDB).
     pub required_horizon_mjd_tdb: f64,
     /// `1` when the file's coverage satisfies the role, `0` otherwise.
@@ -1044,8 +1029,8 @@ pub struct EmpyreanEarthOrientationCoverage {
 /// against a kernel role's mandate, without building a context.
 ///
 /// Reuses the engine's own BPC reader and its per-kernel Earth-orientation
-/// mandate — the same reader and the same requirement the three-Earth-kernel
-/// mandate applies when a context loads — so a slot verified here and a
+/// mandate: the same reader and the same requirement the three-Earth-kernel
+/// mandate applies when a context loads, so a slot verified here and a
 /// context built from the same files later agree by construction. It never
 /// parses a BPC a second way.
 ///
@@ -1094,7 +1079,7 @@ pub unsafe extern "C" fn empyrean_earth_orientation_kernel_coverage(
             }
         };
 
-        // Map the role to the engine enum and the bounds it checks against —
+        // Map the role to the engine enum and the bounds it checks against,
         // the floor it must begin at or before and the horizon it must reach.
         // `satisfied` below comes from the engine's own `is_satisfied_by`, so
         // these bounds are for naming the shortfall, never the verdict.
@@ -1124,7 +1109,7 @@ pub unsafe extern "C" fn empyrean_earth_orientation_kernel_coverage(
         };
 
         // Read the file's Earth-orientation coverage with the engine's own
-        // BPC reader — never a second parser.
+        // BPC reader, never a second parser.
         let mut set = BPCSet::empty();
         if let Err(e) = set.load_file(path_str) {
             set_last_error(&format!("could not read BPC '{path_str}': {e}"));
@@ -1180,7 +1165,7 @@ pub struct EmpyreanErrorLocation {
     /// Zero-based index of the offending orbit in the caller's batch.
     /// Read only when `has_orbit_index` is non-zero.
     pub orbit_index: usize,
-    /// The epoch that identifies the failure, MJD TDB — the requested
+    /// The epoch that identifies the failure, MJD TDB, the requested
     /// output epoch when the failure is tied to one, otherwise the
     /// offending orbit's own epoch. Read only when `has_epoch` is
     /// non-zero.
@@ -1206,7 +1191,7 @@ pub struct EmpyreanErrorLocation {
 /// Returns `-1` for a null `out`, `-5` when the recorded `orbit_id`
 /// contains an interior NUL and so cannot be handed back as a C string,
 /// and `-99` on a caught panic. **On any non-zero return `out` is left
-/// exactly as the caller passed it** — nothing was handed over, so do
+/// exactly as the caller passed it**; nothing was handed over, so do
 /// not call [`empyrean_error_location_free`] unless this returned 0.
 ///
 /// Nothing here is inferred from the message text. A field is filled
@@ -1251,7 +1236,7 @@ pub unsafe extern "C" fn empyrean_error_location(out: *mut EmpyreanErrorLocation
         0
     }));
     // A panic here leaves the thread-local position untouched and `out`
-    // whatever the caller passed in — nothing was handed over, so there
+    // whatever the caller passed in; nothing was handed over, so there
     // is nothing to free.
     result.unwrap_or(-99)
 }
@@ -1279,6 +1264,286 @@ pub unsafe extern "C" fn empyrean_error_location_free(out: *mut EmpyreanErrorLoc
     }));
 }
 
+// ── Observation-file refusals ───────────────────────────────
+
+/// No observation-file refusal on this thread: the last error was not
+/// one. Never a value of [`EmpyreanAdesError::code`] on a refusal.
+pub const EMPYREAN_ADES_ERROR_NONE: i32 = 0;
+/// The file could not be read (ADES PSV reader).
+pub const EMPYREAN_ADES_ERROR_IO: i32 = 1;
+/// A data row lacks a required field. `line`, `column` (the field).
+pub const EMPYREAN_ADES_ERROR_MISSING_REQUIRED_FIELD: i32 = 2;
+/// A field is not a number. `line`, `column` (the field), `value`.
+pub const EMPYREAN_ADES_ERROR_PARSE_FLOAT: i32 = 3;
+/// A field is not an integer. `line`, `column` (the field), `value`.
+pub const EMPYREAN_ADES_ERROR_PARSE_INT: i32 = 4;
+/// The file holds no data table header.
+pub const EMPYREAN_ADES_ERROR_NO_HEADER: i32 = 5;
+/// A radar record carries both a delay and a Doppler value. `line`.
+pub const EMPYREAN_ADES_ERROR_CONFLICTING_RADAR_MEASUREMENT: i32 = 6;
+/// A radar record carries neither a delay nor a Doppler value. `line`.
+pub const EMPYREAN_ADES_ERROR_MISSING_RADAR_MEASUREMENT: i32 = 7;
+/// A header record names a column that is not an ADES element. `line`,
+/// `column` (the name the header states).
+pub const EMPYREAN_ADES_ERROR_UNKNOWN_COLUMN: i32 = 8;
+/// A data record precedes every header record. `line`.
+pub const EMPYREAN_ADES_ERROR_DATA_ROW_WITHOUT_HEADER: i32 = 9;
+/// An optical record's `deprecated` field holds a value other than `X`.
+/// `line`, `value`.
+pub const EMPYREAN_ADES_ERROR_INVALID_DEPRECATED_MARK: i32 = 10;
+/// The file could not be read (80-column reader).
+pub const EMPYREAN_ADES_ERROR_MPC80_IO: i32 = 21;
+/// An 80-column line could not be parsed. `line`; `message` carries the
+/// reader's own text.
+pub const EMPYREAN_ADES_ERROR_MPC80_PARSE_ERROR: i32 = 22;
+/// A satellite observation line has no position line after it. `line`.
+pub const EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_MISSING: i32 = 23;
+/// A satellite position line follows no satellite observation line.
+/// `line`.
+pub const EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_WITHOUT_OBSERVATION: i32 = 24;
+/// A radar record's first line has no second line after it. `line`.
+pub const EMPYREAN_ADES_ERROR_MPC80_RADAR_SECOND_LINE_MISSING: i32 = 25;
+/// A radar record's second line follows no first line. `line`.
+pub const EMPYREAN_ADES_ERROR_MPC80_RADAR_LINE_WITHOUT_FIRST_LINE: i32 = 26;
+/// A satellite position line repeats a field of its observation line with
+/// a different value. `line`, `column` (the field).
+pub const EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_MISMATCH: i32 = 27;
+
+/// The typed cause of an observation-file refusal, as read from the
+/// engine's own error.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AdesErrorRecord {
+    pub(crate) code: i32,
+    pub(crate) line: Option<u64>,
+    pub(crate) column: Option<String>,
+    pub(crate) value: Option<String>,
+    pub(crate) message: String,
+}
+
+impl AdesErrorRecord {
+    /// Read the typed cause off a core error; `None` for every error that
+    /// is not an observation-file refusal.
+    pub(crate) fn from_core(e: &empyrean_core::Error) -> Option<Self> {
+        use empyrean_core::Error;
+        use empyrean_core::io::ades::{ADESError as A, MPC80Error as M};
+        let message = e.to_string();
+        let rec = |code: i32, line: Option<usize>, column: Option<&str>, value: Option<&str>| {
+            Some(Self {
+                code,
+                line: line.map(|l| l as u64),
+                column: column.map(str::to_string),
+                value: value.map(str::to_string),
+                message: message.clone(),
+            })
+        };
+        match e {
+            Error::AdesParse(a) => match a {
+                A::Io(_) => rec(EMPYREAN_ADES_ERROR_IO, None, None, None),
+                A::MissingRequiredField { line, field } => rec(
+                    EMPYREAN_ADES_ERROR_MISSING_REQUIRED_FIELD,
+                    Some(*line),
+                    Some(field),
+                    None,
+                ),
+                A::ParseFloat { line, field, value } => rec(
+                    EMPYREAN_ADES_ERROR_PARSE_FLOAT,
+                    Some(*line),
+                    Some(field),
+                    Some(value),
+                ),
+                A::ParseInt { line, field, value } => rec(
+                    EMPYREAN_ADES_ERROR_PARSE_INT,
+                    Some(*line),
+                    Some(field),
+                    Some(value),
+                ),
+                A::NoHeader => rec(EMPYREAN_ADES_ERROR_NO_HEADER, None, None, None),
+                A::ConflictingRadarMeasurement { line } => rec(
+                    EMPYREAN_ADES_ERROR_CONFLICTING_RADAR_MEASUREMENT,
+                    Some(*line),
+                    None,
+                    None,
+                ),
+                A::MissingRadarMeasurement { line } => rec(
+                    EMPYREAN_ADES_ERROR_MISSING_RADAR_MEASUREMENT,
+                    Some(*line),
+                    None,
+                    None,
+                ),
+                A::UnknownColumn { line, column } => rec(
+                    EMPYREAN_ADES_ERROR_UNKNOWN_COLUMN,
+                    Some(*line),
+                    Some(column),
+                    None,
+                ),
+                A::DataRowWithoutHeader { line } => rec(
+                    EMPYREAN_ADES_ERROR_DATA_ROW_WITHOUT_HEADER,
+                    Some(*line),
+                    None,
+                    None,
+                ),
+                A::InvalidDeprecatedMark { line, value } => rec(
+                    EMPYREAN_ADES_ERROR_INVALID_DEPRECATED_MARK,
+                    Some(*line),
+                    None,
+                    Some(value),
+                ),
+            },
+            Error::Mpc80Parse(m) => match m {
+                M::Io(_) => rec(EMPYREAN_ADES_ERROR_MPC80_IO, None, None, None),
+                M::ParseError { line_num, .. } => rec(
+                    EMPYREAN_ADES_ERROR_MPC80_PARSE_ERROR,
+                    Some(*line_num),
+                    None,
+                    None,
+                ),
+                M::SatellitePositionMissing { line_num } => rec(
+                    EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_MISSING,
+                    Some(*line_num),
+                    None,
+                    None,
+                ),
+                M::SatellitePositionWithoutObservation { line_num } => rec(
+                    EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_WITHOUT_OBSERVATION,
+                    Some(*line_num),
+                    None,
+                    None,
+                ),
+                M::RadarSecondLineMissing { line_num } => rec(
+                    EMPYREAN_ADES_ERROR_MPC80_RADAR_SECOND_LINE_MISSING,
+                    Some(*line_num),
+                    None,
+                    None,
+                ),
+                M::RadarLineWithoutFirstLine { line_num } => rec(
+                    EMPYREAN_ADES_ERROR_MPC80_RADAR_LINE_WITHOUT_FIRST_LINE,
+                    Some(*line_num),
+                    None,
+                    None,
+                ),
+                M::SatellitePositionMismatch { line_num, field } => rec(
+                    EMPYREAN_ADES_ERROR_MPC80_SATELLITE_POSITION_MISMATCH,
+                    Some(*line_num),
+                    Some(field),
+                    None,
+                ),
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Record the typed cause of an observation-file refusal beside the
+/// message [`set_last_error`] just wrote. Called after it, on the same
+/// thread, like [`set_error_location`].
+pub(crate) fn set_ades_error(rec: AdesErrorRecord) {
+    LAST_ADES_ERROR.with(|slot| *slot.borrow_mut() = Some(rec));
+}
+
+/// The typed cause of the most recent observation-file refusal.
+///
+/// Filled by [`empyrean_last_ades_error`]; release it with
+/// [`empyrean_ades_error_free`]. `line` is one-based and read only when
+/// `has_line` is non-zero. `column` is the ADES column the refusal names
+/// (the field of a bad value, the name an unknown header states), null
+/// when it names none; `value` is the text that could not be read, null
+/// when there is none. A cause that does not apply reads as absent, never
+/// as zero.
+#[repr(C)]
+pub struct EmpyreanAdesError {
+    /// `EMPYREAN_ADES_ERROR_*`; [`EMPYREAN_ADES_ERROR_NONE`] when the last
+    /// error on this thread was not an observation-file refusal.
+    pub code: i32,
+    /// Whether `line` carries a value.
+    pub has_line: u8,
+    /// One-based line of the refused record.
+    pub line: u64,
+    /// The column the refusal names, or null.
+    pub column: *mut c_char,
+    /// The text that could not be read, or null.
+    pub value: *mut c_char,
+    /// The reader's whole message.
+    pub message: *mut c_char,
+}
+
+fn ades_cstring(s: &Option<String>) -> *mut c_char {
+    match s {
+        Some(t) => CString::new(t.replace('\0', "")).map_or(std::ptr::null_mut(), |c| c.into_raw()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Retrieve the typed cause of the most recent observation-file refusal
+/// on this thread.
+///
+/// The companion to `empyrean_last_error()`: `empyrean_read_ades`
+/// returns the engine's category and the prose names the line; this
+/// returns the line, the column, the offending value and which refusal it
+/// was, as fields. Read it immediately after the failing call: the next
+/// call that records an error clears it.
+///
+/// Returns 0 and fills `out`. `out->code == EMPYREAN_ADES_ERROR_NONE`
+/// means the last error was not an observation-file refusal; it is not
+/// itself an error. Returns `-1` for a null `out` and `-99` on a caught
+/// panic; on a non-zero return `out` is left as the caller passed it.
+/// **The caller owns the filled struct and releases it with
+/// [`empyrean_ades_error_free`].**
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn empyrean_last_ades_error(out: *mut EmpyreanAdesError) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return -1;
+        }
+        let rec = LAST_ADES_ERROR.with(|slot| slot.borrow().clone());
+        let filled = match rec {
+            None => EmpyreanAdesError {
+                code: EMPYREAN_ADES_ERROR_NONE,
+                has_line: 0,
+                line: 0,
+                column: std::ptr::null_mut(),
+                value: std::ptr::null_mut(),
+                message: std::ptr::null_mut(),
+            },
+            Some(r) => EmpyreanAdesError {
+                code: r.code,
+                has_line: u8::from(r.line.is_some()),
+                line: r.line.unwrap_or(0),
+                column: ades_cstring(&r.column),
+                value: ades_cstring(&r.value),
+                message: ades_cstring(&Some(r.message)),
+            },
+        };
+        unsafe { *out = filled };
+        0
+    }));
+    result.unwrap_or(-99)
+}
+
+/// Free an [`EmpyreanAdesError`] filled by [`empyrean_last_ades_error`].
+/// Null or a zeroed struct is a no-op; the struct is left zeroed so a
+/// double free is safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn empyrean_ades_error_free(out: *mut EmpyreanAdesError) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return;
+        }
+        for p in unsafe { [(*out).column, (*out).value, (*out).message] } {
+            if !p.is_null() {
+                drop(unsafe { CString::from_raw(p) });
+            }
+        }
+        unsafe {
+            (*out).code = EMPYREAN_ADES_ERROR_NONE;
+            (*out).has_line = 0;
+            (*out).line = 0;
+            (*out).column = std::ptr::null_mut();
+            (*out).value = std::ptr::null_mut();
+            (*out).message = std::ptr::null_mut();
+        }
+    }));
+}
+
 /// Free an `EmpyreanContext` previously returned by
 /// `empyrean_context_from_data_dir`, `empyrean_context_from_data_dir_with`
 /// or `empyrean_context_new_minimal`.
@@ -1299,7 +1564,7 @@ pub unsafe extern "C" fn empyrean_context_free(ctx: *mut EmpyreanContext) {
 /// heap-allocated, NUL-terminated UTF-8 string.
 ///
 /// Mirrors the engine's `DataManager::new` resolution: honors
-/// `EMPYREAN_DATA_DIR` first, then falls back to `dirs::data_dir()` —
+/// `EMPYREAN_DATA_DIR` first, then falls back to `dirs::data_dir()`,
 /// `~/.local/share/empyrean/data/` on Linux, `~/Library/Application
 /// Support/empyrean/data/` on macOS, `%APPDATA%\empyrean\data\` on
 /// Windows. Cheap (no filesystem I/O).
@@ -1353,11 +1618,11 @@ pub unsafe extern "C" fn empyrean_string_free(s: *mut c_char) {
     }));
 }
 
-/// Multi-line version report — `empyrean-core <ver>\nvilleneuve <ver>\n…`.
+/// Multi-line version report: `empyrean-core <ver>\nvilleneuve <ver>\n…`.
 ///
 /// Mirrors [`empyrean_core::version_string`]. Useful for `--version`-style
 /// output and for verifying the build provenance of a deployed cdylib.
-/// Returns null on allocation failure (extremely unlikely — the strings
+/// Returns null on allocation failure (extremely unlikely; the strings
 /// are short and `&'static` underneath); call `empyrean_last_error()` if
 /// it does.
 ///
@@ -1405,7 +1670,7 @@ pub struct EmpyreanVersions {
 /// Populate `out` with the per-crate versions of the empyrean stack.
 ///
 /// Returns 0 on success, non-zero on failure (`empyrean_last_error()`
-/// has the details). On failure `out` is left zero-initialized — no
+/// has the details). On failure `out` is left zero-initialized; no
 /// allocation needs freeing.
 ///
 /// **The caller owns the strings inside `out` and must release the
@@ -1478,7 +1743,7 @@ pub unsafe extern "C" fn empyrean_versions(out: *mut EmpyreanVersions) -> i32 {
 
 /// Free the version strings inside `versions` (each was heap-allocated
 /// by a previous successful [`empyrean_versions`] call). After this
-/// returns, `versions` itself is zero-initialized — safe to drop on
+/// returns, `versions` itself is zero-initialized, safe to drop on
 /// the caller's stack.
 ///
 /// Passing null is a no-op. Calling this twice on the same struct, or
@@ -1514,7 +1779,7 @@ pub unsafe extern "C" fn empyrean_versions_free(versions: *mut EmpyreanVersions)
 /// pointer, a `memset(0)` struct, and the explicit constants. An options
 /// struct whose zero value differed from `NULL` would be a trap for
 /// exactly the callers who zero their structs because the header told
-/// them to — so that equivalence is pinned here rather than left to the
+/// them to, so that equivalence is pinned here rather than left to the
 /// prose.
 #[cfg(test)]
 mod data_dir_options_tests {
@@ -1581,7 +1846,7 @@ mod data_dir_options_tests {
         }
     }
 
-    /// FULL is reserved, and reserved means refused by name — a silent
+    /// FULL is reserved, and reserved means refused by name: a silent
     /// downgrade to Standard would hand back a context that quietly is
     /// not the one that was asked for.
     #[test]
@@ -1616,7 +1881,7 @@ mod data_dir_options_tests {
 ///
 /// `empyrean_last_error()` renders `MissingDataFiles` as
 /// `"Missing data files: a, b, c"`. A caller that wants to *act* on the
-/// names — fetch exactly those — must not have to split that string, so
+/// names, fetch exactly those, must not have to split that string, so
 /// the list is carried separately. These pin the two halves of that
 /// contract: the list is there after a missing-files failure, and it is
 /// gone after anything else (a stale list read against an unrelated
@@ -1655,8 +1920,8 @@ mod missing_data_files_tests {
         assert_eq!(drain(), vec!["de440.bsp", "bias.dat"]);
     }
 
-    /// Reading the list twice returns it twice — draining it is the
-    /// caller's copy, not a move — but any later error clears it.
+    /// Reading the list twice returns it twice; draining it is the
+    /// caller's copy, not a move, but any later error clears it.
     #[test]
     fn any_other_error_clears_the_list() {
         set_last_error_from(
@@ -1730,7 +1995,7 @@ mod error_location_tests {
             drain(),
             (Some(2317), Some("2024 YR4".to_string()), Some(60800.5))
         );
-        // Reading it does not consume it — the caller gets its own copy.
+        // Reading it does not consume it; the caller gets its own copy.
         assert_eq!(
             drain(),
             (Some(2317), Some("2024 YR4".to_string()), Some(60800.5))
@@ -1801,7 +2066,7 @@ mod error_location_tests {
 
     /// Resolution refuses to guess. An id that matches nothing, and an
     /// id that matches more than one row (which a caller supplying
-    /// duplicate ids produces), both come back as the id alone — naming
+    /// duplicate ids produces), both come back as the id alone, naming
     /// a wrong row would be worse than naming none.
     #[test]
     fn an_ambiguous_or_unknown_id_resolves_to_the_id_alone() {

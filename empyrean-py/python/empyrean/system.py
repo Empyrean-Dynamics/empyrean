@@ -1,8 +1,8 @@
 """Reusable pre-built force-model handle.
 
-A :class:`BuiltSystem` assembles the force model — the perturber set,
+A :class:`BuiltSystem` assembles the force model (the perturber set,
 spherical-harmonic gravity, the post-Newtonian relativistic correction,
-and the integration frame — **once** for a frozen
+and the integration frame) **once** for a frozen
 ``{force_model, frame}`` key, then reuses it
 across every :meth:`~BuiltSystem.propagate` /
 :meth:`~BuiltSystem.generate_ephemeris` call. For workloads dominated by
@@ -10,15 +10,15 @@ many short forward models (fit / predict / screen loops) the per-call
 force-model assembly is the dominant cost; the handle amortizes it away.
 
 Results are bit-identical to the one-shot :func:`empyrean.propagate` /
-:func:`empyrean.generate_ephemeris` on the matching key — the handle only
+:func:`empyrean.generate_ephemeris` on the matching key; the handle only
 changes *when* the force model is assembled, never the numerics.
 
 Identity guard
 --------------
 Every forward-model call validates, before it runs, that the handle's
 frozen key matches the call's configuration and that the source data has
-not changed since the handle was built. Any mismatch — frame, force
-model, encounter-floor angle, source-data identity, or staleness — raises a loud,
+not changed since the handle was built. Any mismatch, frame, force
+model, encounter-floor angle, source-data identity, or staleness, raises a loud,
 distinct exception. The handle **never** silently rebuilds and never
 serves wrong physics. **Rebuild the handle after any**
 :func:`empyrean.initialize` / data (re)load.
@@ -88,6 +88,9 @@ class KernelKind(str, enum.Enum):
     """Gravity-field coefficient model (file or built-in field)."""
     OBSCODES = "obscodes"
     """Observatory-code registry."""
+    EOP_SIGMA = "eop_sigma"
+    """Earth-orientation uncertainty table: the UT1 and polar-motion sigmas
+    the orbit-determination weight reads."""
 
 
 class KernelProvenance(str, enum.Enum):
@@ -104,7 +107,7 @@ class KernelProvenance(str, enum.Enum):
 @dataclass(frozen=True)
 class KernelRecord:
     """One entry of the kernel-identity manifest a handle captured at
-    construction. Names the provenance of each loaded data file — never
+    construction. Names the provenance of each loaded data file, never
     any tuning rationale.
 
     Only the fields the provenance variant supplies are populated; the
@@ -129,7 +132,7 @@ class SystemDescription:
     """A reproducibility summary of a :class:`BuiltSystem`'s frozen force
     model plus the kernel-identity manifest it captured.
 
-    Every field is populated — nothing is defaulted. Names the citable
+    Every field is populated: nothing is defaulted. Names the citable
     menu (tier, frame, GR, perturbers, BPC, kernel hashes) so a run can
     be reproduced and audited.
     """
@@ -291,7 +294,7 @@ class BuiltSystem:
         this handle's frozen ``force_model`` / ``frame`` so the call
         always matches the key. If you pass an explicit ``config`` whose
         force model or frame diverges from the frozen key, the identity
-        guard raises — it never silently rebuilds. The result is
+        guard raises; it never silently rebuilds. The result is
         bit-identical to the one-shot on the matching key.
 
         Parameters
@@ -362,7 +365,7 @@ class BuiltSystem:
     #
     # The three verbs mirror the module-level :func:`empyrean.determine` /
     # :func:`empyrean.evaluate` / :func:`empyrean.refine` argument for
-    # argument. Build the handle with :func:`od_system` — a fit picks its
+    # argument. Build the handle with :func:`od_system`; a fit picks its
     # own integration frame (EclipticJ2000) and encounter-floor angle,
     # and a handle frozen at, say, ``frame="icrf"`` is refused here
     # rather than served under dynamics the fit did not ask for.
@@ -387,6 +390,7 @@ class BuiltSystem:
         *,
         radar: Any = None,
         config: Any = None,
+        thrust_arcs: Any = None,
     ) -> Any:
         """Run the full OD pipeline over every object, through the frozen
         force model.
@@ -402,6 +406,7 @@ class BuiltSystem:
             initial_orbits,
             radar=radar,
             config=config,
+            thrust_arcs=thrust_arcs,
             _builtsystem=self._rs,
         )
 
@@ -410,7 +415,9 @@ class BuiltSystem:
         orbit: Any,
         observations: Any,
         *,
+        radar: Any = None,
         config: Any = None,
+        thrust_arcs: Any = None,
     ) -> Any:
         """Evaluate residuals for an orbit against observations, through
         the frozen force model.
@@ -419,14 +426,23 @@ class BuiltSystem:
         """
         from empyrean.od.determine import evaluate as _evaluate_fn
 
-        return _evaluate_fn(orbit, observations, config=config, _builtsystem=self._rs)
+        return _evaluate_fn(
+            orbit,
+            observations,
+            radar=radar,
+            config=config,
+            thrust_arcs=thrust_arcs,
+            _builtsystem=self._rs,
+        )
 
     def refine(
         self,
         orbit: Any,
         observations: Any,
         *,
+        radar: Any = None,
         config: Any = None,
+        thrust_arcs: Any = None,
     ) -> Any:
         """Refine an orbit with new observations using a Bayesian prior,
         through the frozen force model.
@@ -437,7 +453,14 @@ class BuiltSystem:
         """
         from empyrean.od.determine import refine as _refine_fn
 
-        return _refine_fn(orbit, observations, config=config, _builtsystem=self._rs)
+        return _refine_fn(
+            orbit,
+            observations,
+            radar=radar,
+            config=config,
+            thrust_arcs=thrust_arcs,
+            _builtsystem=self._rs,
+        )
 
     # ── Provenance ────────────────────────────────────────────
 
@@ -446,7 +469,7 @@ class BuiltSystem:
         plus the kernel manifest captured at construction.
 
         Every field of the returned :class:`SystemDescription` is
-        populated — nothing is defaulted.
+        populated, nothing is defaulted.
         """
         return SystemDescription._from_raw(self._rs.describe())
 
@@ -467,7 +490,7 @@ def build_system(
     Builds the force model once for ``(force_model, frame)``, then reuse
     the returned handle across many :meth:`~BuiltSystem.propagate` /
     :meth:`~BuiltSystem.generate_ephemeris` calls. **Rebuild the handle
-    after any** :func:`empyrean.initialize` / data (re)load — a stale
+    after any** :func:`empyrean.initialize` / data (re)load, a stale
     handle is rejected loudly by every forward-model call, never silently
     reused. The encounter-floor angle is resolved by the engine and read
     back onto :attr:`~BuiltSystem.encounter_floor_angle`.
@@ -499,8 +522,8 @@ def od_system(force_model: ForceModelTier | str | int = ForceModelTier.STANDARD)
     """Assemble a :class:`BuiltSystem` keyed for the orbit-determination
     entry points.
 
-    :func:`build_system` asks for a frame. An OD fit picks it itself —
-    :class:`~empyrean.ODConfig` exposes no knob for it — so naming it at
+    :func:`build_system` asks for a frame. An OD fit picks it itself,
+    :class:`~empyrean.ODConfig` exposes no knob for it, so naming it at
     the call site is an
     invitation to name it wrong, and the wrong frame is the likely
     mistake: OD integrates in :attr:`Frame.ECLIPTICJ2000`, while

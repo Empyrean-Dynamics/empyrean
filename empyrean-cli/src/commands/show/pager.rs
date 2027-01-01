@@ -1,8 +1,8 @@
 //! The interactive pager.
 //!
-//! Split in two on purpose. [`Viewport`] and [`classify_key`] are pure —
+//! Split in two on purpose. [`Viewport`] and [`classify_key`] are pure:
 //! they take a key event and a scroll position and produce the next
-//! scroll position, with no terminal anywhere — so the whole paging state
+//! scroll position, with no terminal anywhere, so the whole paging state
 //! machine is unit-tested by feeding synthetic key events. Only
 //! [`run`] touches crossterm.
 //!
@@ -11,13 +11,13 @@
 //! Rows arrive from a stream that cannot seek to an arbitrary row: a
 //! Parquet reader is positioned by row group and page, a CSV reader by
 //! quote state. The honest ways to make `b` cheap are to buffer every row
-//! seen so far (unbounded memory — the thing this pager exists to avoid)
+//! seen so far (unbounded memory, the thing this pager exists to avoid)
 //! or to index the file up front (reading all of it before the first page
 //! draws). So `b` restarts the stream and skips forward to the target
 //! row: **O(rows above the target)** per press, with no rows retained.
 //! On a local Parquet file that is milliseconds for the first thousands
 //! of rows and seconds once you are deep into millions. Forward paging
-//! does not pay this — the open stream is kept and pulled from — so
+//! does not pay this, the open stream is kept and pulled from, so
 //! walking forward through a huge file stays flat.
 
 use std::io::{IsTerminal, Write};
@@ -43,7 +43,7 @@ pub enum Action {
     /// Drop the active filter.
     ClearFilter,
     Quit,
-    /// A key with no binding — redraw nothing, wait for the next one.
+    /// A key with no binding: redraw nothing, wait for the next one.
     Ignore,
 }
 
@@ -55,11 +55,11 @@ pub enum Action {
 ///
 /// Ctrl-D is deliberately **not** a quit. In `more` and `less` it scrolls,
 /// so a reader who presses it expects to move down the file, not to be
-/// dropped out of it — and some terminal harnesses emit one unbidden.
+/// dropped out of it, and some terminal harnesses emit one unbidden.
 /// Whether a key means "Enter".
 ///
 /// A terminal may deliver Enter as CR (0x0D), which crossterm reports as
-/// [`KeyCode::Enter`], or as LF (0x0A), which it reports as Ctrl-J — the
+/// [`KeyCode::Enter`], or as LF (0x0A), which it reports as Ctrl-J: the
 /// two are the same key historically, and which one arrives depends on
 /// the line discipline of whatever pty is in the way (`script`, `tmux`,
 /// an ssh session). Accepting only the first leaves the filter prompt
@@ -136,7 +136,7 @@ impl Viewport {
             Action::NextPage => {
                 let next = self.top + self.page_rows;
                 // Never scroll past the last row. When the total is not
-                // yet known, advancing is always allowed — the draw that
+                // yet known, advancing is always allowed: the draw that
                 // follows discovers the end and clamps.
                 match self.total_rows {
                     Some(total) if next >= total => false,
@@ -219,7 +219,7 @@ impl Viewport {
 
 /// Lines the pager spends on chrome rather than data: the status bar
 /// always, plus the header and the rule under it unless `--no-header`
-/// suppressed them — in which case those two lines go back to the table.
+/// suppressed them, in which case those two lines go back to the table.
 fn chrome_lines(show_header: bool) -> u16 {
     if show_header { 3 } else { 1 }
 }
@@ -394,8 +394,8 @@ fn read_action(
                     if viewport.apply(action, max_col_start) {
                         return Ok(Step::Redraw);
                     }
-                    // A no-op key — already at the top, already showing
-                    // the last column — must not repaint the screen, or
+                    // A no-op key (already at the top, already showing
+                    // the last column) must not repaint the screen, or
                     // holding an arrow down flickers forever.
                     continue;
                 }
@@ -532,7 +532,7 @@ fn status_line(
     } else {
         "space/b page  / filter  q quit"
     };
-    format!("{}  —  {keys}", parts.join("  ·  "))
+    format!("{}  -  {keys}", parts.join("  ·  "))
 }
 
 /// Whether an interactive pager is possible at all.
@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(v.top, 20);
     }
 
-    /// A full page says nothing about the total — there may be exactly
+    /// A full page says nothing about the total: there may be exactly
     /// zero more rows, and guessing would print a wrong "of N".
     #[test]
     fn a_full_page_leaves_the_total_unknown() {
@@ -724,7 +724,7 @@ mod tests {
     }
 
     /// A filter that matches nothing reads differently from an empty
-    /// file — the file has rows, this view does not.
+    /// file: the file has rows, this view does not.
     #[test]
     fn a_filter_with_no_matches_says_so() {
         let mut v = Viewport::new(10);

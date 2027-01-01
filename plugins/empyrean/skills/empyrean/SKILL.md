@@ -54,29 +54,30 @@ for a critical number.
 1. **The data ships with the wheel.** The planetary ephemeris, the
    sixteen asteroid perturbers, Earth orientation and the observatory
    catalogue install as PyPI dependencies. The first
-   `empyrean.initialize()` in a fresh environment downloads two files,
-   23 MB in all (a Moon-orientation kernel and a star-catalog debiasing
-   table), and checks the rest for staleness; after that,
-   `empyrean.initialize(refresh=False)` or `EMPYREAN_OFFLINE=1` runs
-   with no network at all and fails loudly, naming every missing file,
-   rather than degrading. There is no account, no key and no telemetry:
+   `empyrean.initialize()` in a fresh environment downloads four files,
+   32 MB in all (a Moon-orientation kernel, a star-catalog debiasing table
+   and two tables of Earth-orientation errors), and checks the rest for
+   staleness; after that, `empyrean.initialize(refresh=False)` or
+   `EMPYREAN_OFFLINE=1` runs with no network at all and fails loudly, naming
+   every missing file, rather than degrading. There is no account, no key and no telemetry:
    the only hosts it ever contacts are the data sources you ask for
-   (JPL, the MPC, NAIF).
+   (JPL, the MPC, NAIF, and the IERS and the US Naval Observatory for
+   Earth orientation).
 2. **One call per task.** `empyrean.propagate`, `empyrean.generate_ephemeris`,
    `empyrean.determine` and `empyrean.compute_impact_probabilities` each
    run a whole pipeline and return columnar tables (quivr / PyArrow,
    parquet-friendly) keyed by `orbit_id`.
 3. **Validated, at a URL.** Every release is compared across its four
-   channels, which must agree bit for bit, and against JPL Horizons and
+   channels, row by row at 1e-10, and against JPL Horizons and
    ASSIST on a catalogue of near-Earth asteroids, main-belt objects,
    comets and impactors, with the residual of each comparison published:
    <https://validation.empyrean-dynamics.com/latest/validation_report.html>.
    The report shows what was compared and how closely; it does not cover
    every object or regime, and a deep planetary close approach amplifies
    seed-state differences for every tool.
-   Nine runnable scenarios (Apophis, 2024 YR4, Bennu, 2008 TC3, 2020 CD3,
-   2009 BD, 67P, 2025-010D, 2026 PDC27) with published reference values
-   and expected output live at
+   Runnable scenarios (Apophis, 2024 YR4, Bennu, 2008 TC3, 2020 CD3,
+   2009 BD, 67P, 2025-010D, 2026 PDC27, 2026 QQ8, 2026 ED138) with
+   published reference values and expected output live at
    <https://github.com/Empyrean-Dynamics/empyrean-scenarios>; each
    scenario's README carries a reference-value table to compare against.
 
@@ -97,14 +98,22 @@ for a critical number.
 - `empyrean.generate_ephemeris` applies light-time correction and the
   observatory's topocentric position for any MPC observatory code. Do
   not add them again.
-- Uncertainty: leave `uncertainty_method` unset for the automatic choice.
-  Name one (`"first_order"`, `"second_order"`, `"sigma_point"`,
-  `"monte_carlo"`, `"gaussian_mixture"`) only when the user wants exactly
-  that method; a named method is used exactly, never silently replaced.
+- Uncertainty: covariances are propagated to first order unless
+  `uncertainty_method` is set. A named method (`"second_order"`,
+  `"sigma_point"`, `"monte_carlo"`, `"gaussian_mixture"`) is used exactly,
+  never silently replaced. `"auto"` picks a method per row and says which:
+  use it when a close approach may make a linear covariance wrong. It can
+  climb to Monte Carlo, which can take thousands of times longer than first
+  order.
+- An optical observation must state how it was made (the ADES `mode`
+  column, such as `CCD`). A row without one is refused by name; do not
+  invent a mode to get past the refusal.
 - Force model: the default `"standard"` tier is the production path;
-  `"basic"` drops the sixteen asteroid perturbers and `"approximate"` is
-  point masses. Lower the tier only when the user asks for speed over
-  fidelity, and say so in the result.
+  `"basic"` drops the sixteen asteroid perturbers and Earth's J2-J4, and
+  `"approximate"` is point-mass planets, Moon and Pluto with the Sun's
+  relativistic term. Every tier applies non-gravitational forces, radiation
+  pressure and thrust when the orbit carries them. Lower the tier only when
+  the user asks for speed over fidelity, and say so in the result.
 - Batch first: `empyrean.determine` fits every designation in the
   observations; `.single()` unwraps a one-object fit. `empyrean.evaluate`
   gives residuals without fitting; `empyrean.refine` refits with the
@@ -112,9 +121,10 @@ for a critical number.
 - Read the error. An `empyrean.PushError` names its cause in `variant`
   and carries the engine's message; fix the input it names instead of
   catching it.
-- Before reporting an impact probability or a close-approach distance,
-  compare against JPL Horizons (`empyrean.query_horizons`) or the matching
-  scenario's reference table, and say which you used.
+- Before reporting a close-approach distance, compare the state with JPL
+  Horizons (`empyrean.query_horizons_vectors`) or the matching scenario's
+  reference table. Compare an impact probability with the scenario's table;
+  Horizons does not give one. Say which you used.
 
 ## Report with uncertainty
 
@@ -154,9 +164,9 @@ This skill documents empyrean 0.12.0rc0. Check the installed version with `pytho
 ## Pipeline entry points
 `propagate(orbits, epochs, config=…, *, force_model=…, uncertainty_method=…, num_threads=…, events=…, tagged_covariance=…, thrust_arcs=…)`
 `generate_ephemeris(orbits, observers, config=…, *, force_model=…, uncertainty_method=…)`
-`determine(observations, initial_orbits=…, *, radar=…, config=…)`
-`evaluate(orbit, observations, *, config=…)`
-`refine(orbit, observations, *, config=…)`
+`determine(observations, initial_orbits=…, *, radar=…, config=…, thrust_arcs=…)`
+`evaluate(orbit, observations, *, radar=…, config=…, thrust_arcs=…)`
+`refine(orbit, observations, *, radar=…, config=…, thrust_arcs=…)`
 `transform_coordinates(coordinates, target, frame=…, origin=…)`
 `transform_orbits(orbits, target, frame=…, origin=…)`
 `get_states(target, center, epochs, frame=…)`
@@ -171,7 +181,7 @@ This skill documents empyrean 0.12.0rc0. Check the installed version with `pytho
 `query_observations(designations, cache_dir=…)`
 `query_radar(designations, cache_dir=…)`
 `read_ades(path_or_string)`
-`initialize(*, data_dir=…, de440_path=…, gm_path=…, refresh=…)`
+`initialize(*, data_dir=…, de440_path=…, gm_path=…, refresh=…, spk=…)`
 `download_data(*, data_dir=…)`
 `default_data_dir()`
 `versions()`
@@ -189,6 +199,7 @@ The rest of the public API is in `references/api.md`.
 - `references/sensitivity.md`: The `empyrean.StateSensitivities` and `empyrean.ObservationSensitivities` tables hold per-epoch state transition matrices (and their…
 - `references/observability.md`: Before an object can be measured it has to be observable: above the horizon, in the dark, far enough from the Sun, and bright enough to…
 - `references/data-setup.md`: empyrean propagation needs SPICE kernels (planetary ephemerides, Earth orientation, asteroid perturbers, observatory codes).
+- `references/command-line.md`: The `empyrean` command runs the same engine as the Python and Rust calls, and a command and the same call give the same rows, the same…
 - `references/frames-units.md`: A single-page reference for what shape inputs and outputs take across the empyrean public API.
 - `references/glossary.md`: Acronyms and conventions that appear across the empyrean docs.
 - `references/validation.md`: empyrean is validated continuously: every delivery channel (Rust / C / Python / CLI) is checked against the others, and the underlying…

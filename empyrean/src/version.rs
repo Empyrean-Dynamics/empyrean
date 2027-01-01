@@ -24,7 +24,7 @@ pub struct Versions {
     pub nolan: String,
 }
 
-/// Multi-line version report — `empyrean-core <ver>\nvilleneuve <ver>\n…`.
+/// Multi-line version report: `empyrean-core <ver>\nvilleneuve <ver>\n…`.
 ///
 /// Use for `--version`-style output and for verifying the build
 /// provenance of a deployed cdylib.
@@ -55,7 +55,7 @@ pub fn versions() -> Result<Versions> {
     if code != 0 {
         return Err(Error::capture(code));
     }
-    // Owned struct — copy the strings out and let
+    // Owned struct: copy the strings out and let
     // `empyrean_versions_free` reclaim the heap allocations.
     let take = |p: *mut std::ffi::c_char| -> Result<String> {
         if p.is_null() {

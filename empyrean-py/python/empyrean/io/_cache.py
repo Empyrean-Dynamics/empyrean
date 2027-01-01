@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 from typing import cast
 
-# Sentinel for "I want the default cache" — using None makes that the
+# Sentinel for "I want the default cache"; using None makes that the
 # natural default in function signatures.
 _USE_DEFAULT = object()
 

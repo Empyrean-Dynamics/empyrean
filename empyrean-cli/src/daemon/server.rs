@@ -8,17 +8,17 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use empyrean::PropagationConfig;
 
+use crate::commands::engine_args::{self, DenseArgs, FlightArgs};
 use crate::commands::propagate::{parse_format, parse_uncertainty_method, propagated_to_batch};
 use crate::daemon::protocol::{self, Request, Response};
-use crate::io::orbit_input;
 use crate::io::output::{self, OutputFormat};
+use crate::io::{orbit_input, status, warnings};
 
 /// Start the daemon server. Blocks forever (until Shutdown or signal).
 ///
 /// The context is built once, here, under the [`DataOptions`] the daemon
-/// was started with — so `--no-refresh` on `serve` makes the daemon's
+/// was started with, so `--no-refresh` on `serve` makes the daemon's
 /// one construction strict-offline. A *client* command's own
 /// `--no-refresh` cannot retroactively apply to an already-running
 /// daemon, which is why those commands skip the daemon fast path
@@ -91,6 +91,8 @@ pub fn serve(
                 epoch,
                 force_model,
                 uncertainty_method,
+                flight,
+                dense,
                 out_dir,
                 format,
             } => {
@@ -101,6 +103,8 @@ pub fn serve(
                     epoch,
                     &force_model,
                     &uncertainty_method,
+                    &flight,
+                    &dense,
                     &out_dir,
                     parse_format(&format),
                 );
@@ -112,6 +116,8 @@ pub fn serve(
                 observers,
                 epoch,
                 force_model,
+                uncertainty_method,
+                flight,
                 out_dir,
                 format,
             } => {
@@ -122,6 +128,8 @@ pub fn serve(
                     &observers,
                     epoch,
                     &force_model,
+                    &uncertainty_method,
+                    &flight,
                     &out_dir,
                     parse_format(&format),
                 );
@@ -178,14 +186,17 @@ fn handle_propagate(
     epoch: f64,
     force_model: &str,
     uncertainty_method: &str,
+    flight: &FlightArgs,
+    dense: &DenseArgs,
     out_dir: &str,
     format: OutputFormat,
 ) -> Response {
     let input_pb = input_path.as_ref().map(PathBuf::from);
-    let batch = match orbit_input::load_orbits(object_ids, &input_pb) {
+    let mut batch = match orbit_input::load_orbits(object_ids, &input_pb) {
         Ok(b) => b,
         Err(e) => return Response::err("failed to load orbits", e.to_string()),
     };
+    orbit_input::attach_ids(&mut batch);
 
     let force_model_tier = match parse_force_model(force_model) {
         Ok(f) => f,
@@ -195,10 +206,12 @@ fn handle_propagate(
         Ok(u) => u,
         Err(e) => return Response::err("invalid uncertainty_method", e),
     };
-    let config = PropagationConfig {
-        force_model: force_model_tier,
-        uncertainty_method: uncertainty,
-        ..PropagationConfig::default()
+    // The same builder the in-process command uses, so a served run and a
+    // direct run carry the same settings and refuse the same options.
+    let config = match engine_args::propagation_config(force_model_tier, uncertainty, flight, dense)
+    {
+        Ok(c) => c,
+        Err(e) => return Response::err("invalid option", e.to_string()),
     };
 
     let result = match ctx.propagate(
@@ -218,13 +231,55 @@ fn handle_propagate(
     if let Err(e) = output::write_events(dir, "events", &result.events, format) {
         return Response::err("failed to write events", e.to_string());
     }
+    if let Err(e) = warnings::write_warnings(dir, "warnings", &result.warnings) {
+        return Response::err("failed to write warnings", e.to_string());
+    }
+    if dense.dense_output
+        && let Err(e) = output::write_encounters(dir, "encounters", &result.encounters, format)
+    {
+        return Response::err("failed to write encounters", e.to_string());
+    }
+    if let Err(e) = crate::io::auto::write_auto(dir, "auto", &result, &batch.orbit_ids) {
+        return Response::err("failed to write the Auto decision", e.to_string());
+    }
+    if let Err(e) =
+        crate::io::row_refusals::write_row_refusals(dir, "row_refusals", &result, &batch.orbit_ids)
+    {
+        return Response::err("failed to write the row refusals", e.to_string());
+    }
+    // The per-orbit delivery accounting the in-process command writes and
+    // prints: which orbits delivered, the failures in full, the batch's exit.
+    let status_rows = status::status_rows(&result.outcomes, &batch.orbit_ids);
+    if let Err(e) = status::write_status(dir, "status", &status_rows, format) {
+        return Response::err("failed to write status", e.to_string());
+    }
+    let code = crate::commands::determine::batch_exit_code(
+        status::delivered_count(&status_rows),
+        status_rows.len(),
+    );
 
-    Response::ok(format!(
-        "Propagated {} orbit(s), {} events, {} states",
-        batch.len(),
-        result.events.len(),
-        result.states.len()
-    ))
+    Response::batch(
+        format!(
+            "Propagated {} orbit(s), {} events, {} states, {} warning(s){}\n{}{}",
+            batch.len(),
+            result.events.len(),
+            result.states.len(),
+            result.warnings.len(),
+            warning_lines(&result.warnings),
+            status::status_report(&status_rows),
+            warnings::warnings_report(&result.warnings),
+        ),
+        code,
+    )
+}
+
+/// One indented line per warning for the daemon's reply, so the client
+/// prints what an in-process run prints.
+fn warning_lines(warnings: &[empyrean::PropagationWarning]) -> String {
+    warnings
+        .iter()
+        .map(|w| format!("\n    [{}] {}", w.kind.name(), w.message))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -235,14 +290,17 @@ fn handle_ephemeris(
     observers: &[String],
     epoch: f64,
     force_model: &str,
+    uncertainty_method: &str,
+    flight: &FlightArgs,
     out_dir: &str,
     format: OutputFormat,
 ) -> Response {
     let input_pb = input_path.as_ref().map(PathBuf::from);
-    let batch = match orbit_input::load_orbits(object_ids, &input_pb) {
+    let mut batch = match orbit_input::load_orbits(object_ids, &input_pb) {
         Ok(b) => b,
         Err(e) => return Response::err("failed to load orbits", e.to_string()),
     };
+    orbit_input::attach_ids(&mut batch);
 
     let obs_refs: Vec<&str> = observers.iter().map(|s| s.as_str()).collect();
     let obs_states = match ctx.get_observers(
@@ -261,24 +319,53 @@ fn handle_ephemeris(
         Ok(f) => f,
         Err(e) => return Response::err("invalid force_model", e),
     };
-    let cfg = empyrean::EphemerisConfig::with_force_model(force_model_tier);
-    let entries = match ctx.generate_ephemeris(&batch.orbits, &obs_states, &cfg) {
-        Ok(e) => e.entries,
+    let method = match parse_uncertainty_method(uncertainty_method) {
+        Ok(u) => u,
+        Err(e) => return Response::err("invalid uncertainty_method", e),
+    };
+    let cfg =
+        match crate::commands::ephemeris::ephemeris_config(force_model_tier, method, flight, false)
+        {
+            Ok(c) => c,
+            Err(e) => return Response::err("invalid option", e.to_string()),
+        };
+    let result = match ctx.generate_ephemeris(&batch.orbits, &obs_states, &cfg) {
+        Ok(e) => e,
         Err(e) => return Response::err("ephemeris generation failed", e.to_string()),
     };
+    let entries = result.entries;
 
     let n = entries.len();
     let dir = Path::new(out_dir);
     if let Err(e) = output::write_ephemeris(dir, "ephemeris", &entries, format) {
         return Response::err("failed to write ephemeris", e.to_string());
     }
+    if let Err(e) = warnings::write_warnings(dir, "warnings", &result.warnings) {
+        return Response::err("failed to write warnings", e.to_string());
+    }
 
-    Response::ok(format!(
-        "Generated ephemeris: {} row(s) for {} orbit(s), {} observer(s)",
-        n,
-        batch.len(),
-        observers.len()
-    ))
+    let status_rows = status::status_rows(&result.outcomes, &batch.orbit_ids);
+    if let Err(e) = status::write_status(dir, "status", &status_rows, format) {
+        return Response::err("failed to write status", e.to_string());
+    }
+    let code = crate::commands::determine::batch_exit_code(
+        status::delivered_count(&status_rows),
+        status_rows.len(),
+    );
+
+    Response::batch(
+        format!(
+            "Generated ephemeris: {} row(s) for {} orbit(s), {} observer(s), {} warning(s){}\n{}{}",
+            n,
+            batch.len(),
+            observers.len(),
+            result.warnings.len(),
+            warning_lines(&result.warnings),
+            status::status_report(&status_rows),
+            warnings::warnings_report(&result.warnings),
+        ),
+        code,
+    )
 }
 
 fn handle_determine(
@@ -291,7 +378,12 @@ fn handle_determine(
 ) -> Response {
     let observations = match ctx.read_ades(ades_path) {
         Ok(o) => o,
-        Err(e) => return Response::err("failed to read ADES", e.to_string()),
+        Err(e) => {
+            return Response::err(
+                "failed to read ADES",
+                crate::commands::ades_refusal_text(ades_path, &e),
+            );
+        }
     };
 
     let force_model_tier = match parse_force_model(force_model) {
@@ -315,29 +407,22 @@ fn handle_determine(
         return Response::err("failed to write determine outputs", e.to_string());
     }
 
-    // A partially or wholly failed batch is a failed request: the caller
-    // gets the per-object reasons rather than a success message that
-    // silently describes fewer objects than it was given.
+    // A partially or wholly failed batch exits 3 or 4 with the per-object
+    // reasons in the reply, as the in-process command does; the outputs are
+    // written either way.
     let delivered = result.delivered_count();
     let total = result.len();
-    if delivered < total {
-        let reasons: Vec<String> = result
-            .failures()
-            .map(|f| format!("{}: {}", f.object_id, f.message))
-            .collect();
-        return Response::err(
-            format!("orbit determination delivered {delivered} of {total} object(s)"),
-            reasons.join("; "),
-        );
+    let mut message = format!(
+        "OD complete: {delivered} of {total} object(s) delivered; see fit_summary for per-object detail"
+    );
+    for f in result.failures() {
+        message.push_str(&format!("\n    {}: {}", f.object_id, f.message));
     }
-
-    Response::ok(format!(
-        "OD complete: {delivered} of {total} object(s) delivered — see fit_summary for per-object detail"
-    ))
+    Response::batch(message, crate::commands::determine::exit_code_for(&result))
 }
 
 // `propagated_to_batch` lives in `commands::propagate` and is shared by both
-// the in-process command and this daemon path — one row-attribution helper
+// the in-process command and this daemon path: one row-attribution helper
 // (through `rows_for`), so the two channels cannot drift apart. The former
 // daemon twin used a uniform `i / n_times` grid and mis-mapped rows once an
 // orbit failed; it is gone.

@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 /// Open the engine library, or report every location the lookup tried.
 ///
 /// Called by every entry point that can be reached before a `Context`
-/// exists — the constructors, and every free function or constructor that
+/// exists (the constructors) and every free function or constructor that
 /// touches the engine without one. That is what turns a misplaced
 /// `libempyrean` into an ordinary `Err` at start-up instead of a panic out
 /// of whichever `empyrean_*` call happened to run first: a broken install
@@ -21,8 +21,8 @@ use std::ptr::NonNull;
 /// keep: the lookup order (`empyrean_sys` crate docs) ends at a path
 /// recorded on the build host, which is the last candidate precisely
 /// because it describes that host rather than this one. The error names
-/// each rule in turn with the reason it did not serve, so the fix — stage
-/// the library beside the executable, or set `EMPYREAN_LIB` — is readable
+/// each rule in turn with the reason it did not serve, so the fix, stage
+/// the library beside the executable, or set `EMPYREAN_LIB`, is readable
 /// off the message.
 pub(crate) fn ensure_engine_loaded() -> Result<()> {
     empyrean_sys::try_lib()
@@ -36,14 +36,14 @@ pub(crate) fn ensure_engine_loaded() -> Result<()> {
 /// Construct with [`Context::from_data_dir`] for the production path
 /// (loads the full Standard-tier kernel set), or
 /// [`Context::from_data_dir_with`] when you need explicit
-/// [`DataDirOptions`] — strict offline above all. The underlying
+/// [`DataDirOptions`], strict offline above all. The underlying
 /// libempyrean resources are released when the `Context` is dropped.
 ///
 /// # Build once, share many
 ///
 /// `Context` is `Send + Sync` and read-only after construction, so one
 /// instance serves any number of concurrent calls. Construction is the
-/// expensive part — it loads the whole kernel set — so build it once and
+/// expensive part: it loads the whole kernel set, so build it once and
 /// share it behind an [`Arc`](std::sync::Arc) rather than constructing
 /// per task or per thread:
 ///
@@ -78,13 +78,13 @@ pub(crate) fn ensure_engine_loaded() -> Result<()> {
 /// # }
 /// ```
 ///
-/// Contexts may also be *constructed* concurrently — libempyrean
-/// serializes native construction at the C ABI — but that serialization
+/// Contexts may also be *constructed* concurrently; libempyrean
+/// serializes native construction at the C ABI, but that serialization
 /// means concurrent construction buys nothing over the pattern above.
 ///
 /// Two `Context`s in one process share **nothing**: each owns its own
 /// copy of the loaded kernels, so a second one costs the full kernel
-/// footprint again in memory as well as the load time — which is the
+/// footprint again in memory as well as the load time, which is the
 /// other half of why the `Arc` above is the pattern, not a nicety.
 pub struct Context {
     raw: NonNull<empyrean_sys::EmpyreanContext>,
@@ -100,20 +100,21 @@ pub struct Context {
 /// the engine's `Full` tier is not exposed at either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DataTier {
-    /// Point-mass planets + Moon + Pluto.
+    /// Point-mass planets, Moon and Pluto, and the Sun's relativistic term.
     Approximate,
     /// Approximate + EIH general relativity + Sun J2.
     Basic,
-    /// Production tier — Basic + the 16 SB441-N16 asteroid perturbers +
-    /// Earth J2–J4 + non-gravitational forces. Default.
+    /// Production tier: Basic + the 16 SB441-N16 asteroid perturbers +
+    /// Earth J2-J4. Default. (Every tier applies non-gravitational forces,
+    /// radiation pressure and thrust when the orbit carries them.)
     #[default]
     Standard,
 }
 
 /// Options for [`Context::from_data_dir_with`].
 ///
-/// The defaults are what [`Context::from_data_dir`] has always done —
-/// `refresh: true`, `tier: DataTier::Standard` — so
+/// The defaults are what [`Context::from_data_dir`] has always done:
+/// `refresh: true`, `tier: DataTier::Standard`, so
 /// `Context::from_data_dir_with(dir, DataDirOptions::default())` is
 /// exactly `Context::from_data_dir(dir)`.
 ///
@@ -128,9 +129,9 @@ pub enum DataTier {
 pub struct DataDirOptions {
     /// Whether the constructor may reach the network.
     ///
-    /// * `true` *(default)* — download any kernel the tier requires and
+    /// * `true` *(default)*: download any kernel the tier requires and
     ///   is missing, and re-download any whose upstream copy moved.
-    /// * `false` — **strict offline**. Resolve the tier's kernels from
+    /// * `false`: **strict offline**. Resolve the tier's kernels from
     ///   the data directory alone and fail, naming every absent file,
     ///   if any is not there. There is no try-the-network-and-tolerate
     ///   path and no degrade-to-a-lower-tier path: an offline context
@@ -163,8 +164,8 @@ const OFFLINE_ENV: &str = "EMPYREAN_OFFLINE";
 
 /// Whether `EMPYREAN_OFFLINE` is asserted.
 ///
-/// Only the exact value `1` counts. Anything else — including `0`,
-/// `true`, `yes`, or the empty string — leaves the floor unset, so a
+/// Only the exact value `1` counts. Anything else, including `0`,
+/// `true`, `yes`, or the empty string, leaves the floor unset, so a
 /// caller cannot half-set it and get a surprise.
 fn offline_env_is_set() -> bool {
     std::env::var(OFFLINE_ENV)
@@ -181,11 +182,11 @@ impl Context {
     /// Load a **minimal** `Context` from a DE440 SPK file and a GM TPC file.
     ///
     /// Loads ONLY the planetary ephemeris and gravitational
-    /// parameters — no Earth/Moon BPC kernels, no asteroid perturbers,
+    /// parameters: no Earth/Moon BPC kernels, no asteroid perturbers,
     /// no MPC observatory codes, no Earth gravity field. Sufficient
     /// for coordinate transforms and basic propagation under the
     /// `Approximate` force model only. **Not enough** for production
-    /// orbit propagation, OD, or topocentric ephemeris generation —
+    /// orbit propagation, OD, or topocentric ephemeris generation;
     /// most callers should use [`Context::from_data_dir`], which loads
     /// the full Standard-tier kernel set (downloading any missing
     /// files on first use).
@@ -205,7 +206,7 @@ impl Context {
     /// Load a `Context` from a directory containing the kernel files.
     ///
     /// Loads the full Standard-tier kernel set (DE440, SB441-N16,
-    /// Earth/Moon BPCs, GM, MPC observatory codes) — downloading any
+    /// Earth/Moon BPCs, GM, MPC observatory codes), downloading any
     /// missing files. Pass `None` to use the platform XDG data directory
     /// (`~/.empyrean/data` on Linux/macOS).
     ///
@@ -215,7 +216,7 @@ impl Context {
     /// past by the older, options-less entry point. When the floor is in
     /// force this call behaves exactly like
     /// [`from_data_dir_with`](Self::from_data_dir_with) with
-    /// `refresh: false` — it resolves the Standard tier from `data_dir`
+    /// `refresh: false`: it resolves the Standard tier from `data_dir`
     /// alone and fails naming every file the tier needs and the directory
     /// does not have. The downgrade is announced on stderr naming the
     /// variable, so a run that stopped downloading is never a mystery.
@@ -225,8 +226,8 @@ impl Context {
         // The floor, applied where the network request is actually made.
         // `DataDirOptions::default()` is documented as exactly this
         // constructor's behaviour, so routing the floored case through the
-        // options constructor is the same call with `refresh` at the floor
-        // — no second announcement (it only speaks when it downgrades a
+        // options constructor is the same call with `refresh` at the floor,
+        // no second announcement (it only speaks when it downgrades a
         // `true`), no tier change, no other divergence.
         if !apply_offline_floor(true) {
             return Self::from_data_dir_with(
@@ -252,14 +253,14 @@ impl Context {
     }
 
     /// Load a `Context` from a data directory under explicit
-    /// [`DataDirOptions`] — the superset of [`Context::from_data_dir`],
+    /// [`DataDirOptions`], the superset of [`Context::from_data_dir`],
     /// which is exactly this call with `DataDirOptions::default()`.
     ///
     /// # Strict offline
     ///
     /// `options.refresh == false` is the reason this constructor exists.
-    /// It resolves the tier's kernels from `data_dir` alone — no HTTP
-    /// HEAD, no download, no staleness check — and fails naming **every**
+    /// It resolves the tier's kernels from `data_dir` alone, no HTTP
+    /// HEAD, no download, no staleness check, and fails naming **every**
     /// file the tier needs and the directory does not have, retrievable
     /// as a list from [`Error::missing_data_files`]. Nothing is degraded
     /// to make an incomplete directory work: no lower-tier fallback, no
@@ -268,26 +269,26 @@ impl Context {
     /// # `EMPYREAN_OFFLINE` is a floor, not an override
     ///
     /// When the environment variable `EMPYREAN_OFFLINE` is set to `1`,
-    /// this constructor may only turn `refresh` **off** — it can never
+    /// this constructor may only turn `refresh` **off**; it can never
     /// turn it on. Precedence, in full:
     ///
     /// | `options.refresh` | `EMPYREAN_OFFLINE=1` | effective |
     /// |---|---|---|
     /// | `true`  | unset | `true`  |
-    /// | `true`  | set   | `false` — floored, announced on stderr |
+    /// | `true`  | set   | `false` (floored, announced on stderr) |
     /// | `false` | unset | `false` |
     /// | `false` | set   | `false` |
     ///
     /// The asymmetry is the whole point: an operator exporting
     /// `EMPYREAN_OFFLINE=1` is asserting "this machine must not reach the
     /// network", and that assertion outranks a library caller's
-    /// `refresh: true` — but it can never *grant* network access that
+    /// `refresh: true`, but it can never *grant* network access that
     /// `refresh: false` withheld.
     ///
     /// The floor is loud, not silent. `refresh` is a plain `bool`
     /// (matching the engine's own options bag), so a `true` that came
     /// from [`DataDirOptions::default`] is indistinguishable from one a
-    /// caller wrote by hand — there is no "defaulted versus explicit"
+    /// caller wrote by hand; there is no "defaulted versus explicit"
     /// state to branch on, and inventing a third state here would put
     /// this layer's options bag out of step with the engine's. So the
     /// floor treats every `true` alike and, whenever it actually
@@ -301,7 +302,7 @@ impl Context {
     /// this constructor, [`Context::from_data_dir`] (which is this call
     /// with [`DataDirOptions::default`]), and
     /// [`download_data`](crate::download_data), which refuses outright
-    /// under the floor rather than downloading — reaching the network is
+    /// under the floor rather than downloading; reaching the network is
     /// its entire purpose, so there is nothing left to downgrade.
     ///
     /// It does **not** cover the catalog query helpers
@@ -346,7 +347,7 @@ impl Context {
             // Drain the structured file list before anything else can
             // record an error and clear it. A non-empty list is also the
             // authoritative signal that this was a missing-data failure,
-            // so it sets the category too — a null-returning constructor
+            // so it sets the category too; a null-returning constructor
             // has no return code to carry one.
             err.missing_data_files = drain_missing_data_files();
             if !err.missing_data_files.is_empty() {
@@ -385,7 +386,7 @@ impl Context {
 }
 
 /// Stable-named core kernels every Standard-tier load needs. Used only to turn
-/// an opaque construction failure into an actionable one — NOT an authoritative
+/// an opaque construction failure into an actionable one, NOT an authoritative
 /// manifest (the engine owns that, and the dated Earth/Moon orientation kernels
 /// are intentionally omitted because their filenames change each release). This
 /// is a best-effort "is this directory provisioned at all?" probe.
@@ -407,7 +408,7 @@ fn first_missing_core_kernel(dir: &Path) -> Option<&'static str> {
 ///
 /// Distinct from "a kernel is absent", and it has to be: the engine's
 /// provisioning pass `mkdir`s the data directory, and `mkdir` never follows
-/// a trailing symbolic link — so a data dir that is a link to nowhere (or
+/// a trailing symbolic link, so a data dir that is a link to nowhere (or
 /// to a file, or to itself) fails with a bare `File exists (os error 17)`.
 /// Probing *that* path for kernels finds none of them, so the first entry
 /// of [`CORE_KERNELS`] would be blamed for a failure it had no part in, and
@@ -430,7 +431,7 @@ fn inspect_data_dir(dir: &Path) -> std::result::Result<(), UnusableDataDir> {
     // lstat: does not follow the link, so a dangling one is still "there".
     let link_meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
-        // Nothing at this path — not an obstruction, just unprovisioned.
+        // Nothing at this path, not an obstruction, just unprovisioned.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(source) => {
             return Err(UnusableDataDir {
@@ -461,7 +462,7 @@ fn inspect_data_dir(dir: &Path) -> std::result::Result<(), UnusableDataDir> {
 
 /// Append the directory-level diagnosis to a construction error's message.
 ///
-/// Names the path, the link target when there is one, and the real reason —
+/// Names the path, the link target when there is one, and the real reason,
 /// and deliberately names **no** kernel, because none of them is why this
 /// failed.
 fn augment_with_unusable_data_dir(base: &str, dir: &Path, bad: &UnusableDataDir) -> String {
@@ -479,7 +480,7 @@ fn augment_with_unusable_data_dir(base: &str, dir: &Path, bad: &UnusableDataDir)
         ),
     };
     format!(
-        "{base} — {what}. Repoint or remove that path, or set EMPYREAN_DATA_DIR to a \
+        "{base}, {what}. Repoint or remove that path, or set EMPYREAN_DATA_DIR to a \
          directory that already contains the kernels."
     )
 }
@@ -488,13 +489,13 @@ fn augment_with_unusable_data_dir(base: &str, dir: &Path, bad: &UnusableDataDir)
 /// actionable remedy) to a construction error's (already de-duplicated) message.
 ///
 /// The native cause is kept up front, so the real failure reason is never hidden
-/// behind the remedy. Phrased non-committally — an absent core kernel is one
+/// behind the remedy. Phrased non-committally: an absent core kernel is one
 /// likely cause, not asserted as *the* cause.
 ///
 /// A failed acquisition is the one case that gets no kernel remedy. Its
 /// message already names the kernel it could not fetch, by URL; every core
 /// kernel is absent *because* the fetch failed, so naming one of them would
-/// blame a symptom, and `download_data` — the remedy this otherwise offers —
+/// blame a symptom, and `download_data`, the remedy this otherwise offers,
 /// is the call that just failed. Name the directory and stop, exactly as
 /// [`augment_with_unusable_data_dir`] deliberately names no kernel.
 fn augment_with_data_dir(base: &str, dir: &Path, missing: Option<&str>) -> String {
@@ -503,7 +504,7 @@ fn augment_with_data_dir(base: &str, dir: &Path, missing: Option<&str>) -> Strin
     }
     match missing {
         Some(file) => format!(
-            "{base} — empyrean data directory '{}' may be incompletely provisioned \
+            "{base}, empyrean data directory '{}' may be incompletely provisioned \
              (required kernel '{file}' is absent). Run `empyrean::download_data(None)` to \
              provision it, or set EMPYREAN_DATA_DIR to a directory that already contains \
              the kernels.",
@@ -522,7 +523,7 @@ fn augment_with_data_dir(base: &str, dir: &Path, missing: Option<&str>) -> Strin
 /// [`Context::from_data_dir_with`] drains it. The C ABI records that
 /// payload for **both** constructors, so which one a caller reached the
 /// failure through must not decide whether
-/// [`Error::missing_data_files`] is populated — an error contract that
+/// [`Error::missing_data_files`] is populated: an error contract that
 /// changes shape with an environment variable is not a contract.
 fn construction_error(data_dir: Option<&Path>) -> Error {
     let mut err = Error::from_null_ptr();
@@ -560,7 +561,7 @@ fn augment_construction_error(mut err: Error, data_dir: Option<&Path>) -> Error 
     if let Some(dir) = resolved {
         // The directory itself comes first. A path that does not resolve to
         // a directory makes every kernel look absent, so a kernel-level
-        // guess made here would be manufactured, not observed — and its
+        // guess made here would be manufactured, not observed, and its
         // remedy (`download_data`) cannot repair a broken link. Only a
         // resolving directory may reach `first_missing_core_kernel`.
         if let Err(bad) = inspect_data_dir(&dir) {
@@ -583,7 +584,7 @@ fn augment_construction_error(mut err: Error, data_dir: Option<&Path>) -> Error 
 /// Whether the `EMPYREAN_OFFLINE` floor is in force for this process.
 ///
 /// The floor itself is applied inside [`Context::from_data_dir_with`],
-/// which is where it belongs — but a caller that does network work of its
+/// which is where it belongs, but a caller that does network work of its
 /// own *before* building a context (fetching a kernel set, say) has to be
 /// able to ask, or the floor covers only half of what the process does.
 /// This is that question, and it is the only way to ask it: the variable's
@@ -599,8 +600,8 @@ pub fn offline_floor_is_active() -> bool {
 ///
 /// A floor, never an override: it can only turn network access **off**.
 /// `refresh: false` is already at the floor and passes through
-/// untouched; `refresh: true` — whether written by hand or inherited
-/// from [`DataDirOptions::default`], which a `bool` cannot tell apart —
+/// untouched; `refresh: true`, whether written by hand or inherited
+/// from [`DataDirOptions::default`], which a `bool` cannot tell apart,
 /// is downgraded.
 ///
 /// Announces on stderr whenever it actually downgrades, so a run that
@@ -609,7 +610,7 @@ pub fn offline_floor_is_active() -> bool {
 fn apply_offline_floor(requested_refresh: bool) -> bool {
     if requested_refresh && offline_env_is_set() {
         eprintln!(
-            "empyrean: {OFFLINE_ENV}=1 — building the context in strict-offline mode \
+            "empyrean: {OFFLINE_ENV}=1, building the context in strict-offline mode \
              (no downloads). Kernels must already be present in the data directory; \
              the constructor will fail naming any that are not."
         );
@@ -623,13 +624,13 @@ fn apply_offline_floor(requested_refresh: bool) -> bool {
 ///
 /// [`apply_offline_floor`] downgrades a *construction* from "refresh" to
 /// "resolve what is already here". A provisioning call has no such second
-/// mode — the network access is the whole call — so the floor cannot
+/// mode, the network access is the whole call, so the floor cannot
 /// downgrade it and must not be ignored either. Factored out so the tests
 /// can exercise the decision without a network or a data directory.
 fn refuse_download_under_offline_floor() -> Result<()> {
     if offline_env_is_set() {
         return Err(Error::invalid_input(format!(
-            "{OFFLINE_ENV}=1 is set — refusing to provision kernels, because downloading \
+            "{OFFLINE_ENV}=1 is set, refusing to provision kernels, because downloading \
              them is the entire operation and there is no offline form of it. Build the \
              context against an already-provisioned directory with `refresh: false` \
              (Python `refresh=False`, CLI `--no-refresh`), or unset {OFFLINE_ENV} for the \
@@ -642,7 +643,7 @@ fn refuse_download_under_offline_floor() -> Result<()> {
 /// Take the structured missing-file list recorded by the most recent
 /// failing native call on this thread.
 ///
-/// Empty for every failure that was not a missing-data-files one — the C
+/// Empty for every failure that was not a missing-data-files one; the C
 /// ABI clears the list on each error, so a non-empty result always
 /// belongs to the call that just failed.
 fn drain_missing_data_files() -> Vec<String> {
@@ -673,7 +674,7 @@ fn drain_missing_data_files() -> Vec<String> {
 /// Return the platform XDG-compliant default data directory.
 ///
 /// Honors `EMPYREAN_DATA_DIR` first, then falls back to the platform
-/// XDG data dir — `~/.local/share/empyrean/data/` on Linux,
+/// XDG data dir: `~/.local/share/empyrean/data/` on Linux,
 /// `~/Library/Application Support/empyrean/data/` on macOS,
 /// `%APPDATA%\empyrean\data\` on Windows. Cheap (no filesystem I/O).
 ///
@@ -698,7 +699,7 @@ pub fn default_data_dir() -> Result<std::path::PathBuf> {
 ///
 /// **Idempotent:** files already present are kept; only missing files are
 /// downloaded. After this returns, a [`Context::from_data_dir`] over the same
-/// directory loads with no further downloads. Safe to call concurrently —
+/// directory loads with no further downloads. Safe to call concurrently;
 /// construction is serialized internally.
 ///
 /// Provisions through the engine's download-only path
@@ -710,8 +711,8 @@ pub fn default_data_dir() -> Result<std::path::PathBuf> {
 ///
 /// The [`EMPYREAN_OFFLINE`](offline_floor_is_active) floor downgrades a
 /// context construction from "refresh" to "resolve what is already here".
-/// This function has no such second mode — reaching the network *is* the
-/// call — so under the floor it fails with an error naming the variable
+/// This function has no such second mode: reaching the network *is* the
+/// call, so under the floor it fails with an error naming the variable
 /// rather than provisioning anyway. Build against an already-provisioned
 /// directory with `refresh: false` (Python `refresh=False`, CLI
 /// `--no-refresh`), or unset the variable for the process that must
@@ -722,19 +723,19 @@ pub fn default_data_dir() -> Result<std::path::PathBuf> {
 /// Success returns the resolved directory. A failure carries the engine's
 /// own code in [`Error::code`]:
 ///
-/// * `-2` — the missing-data axis, in either of its two shapes.
+/// * `-2`: the missing-data axis, in either of its two shapes.
 ///   [`Error::missing_data_files`] is **non-empty** when a named set of
 ///   files is absent and no fetch was attempted (the `EMPYREAN_OFFLINE`
 ///   refusal above resolves this way), and **empty** when a fetch was
-///   attempted and failed — a 404 from an upstream that rotated or
+///   attempted and failed: a 404 from an upstream that rotated or
 ///   withdrew a pinned kernel, a refused connection, a mid-transfer
 ///   failure. In that second shape the message leads with `"Data download
 ///   failed: "` and names the failing kernel by its URL, and the remedy is
-///   connectivity or a pin that is still served — never local file repair,
+///   connectivity or a pin that is still served, never local file repair,
 ///   and never a retry of this same call.
-/// * `-1` — an invalid argument: a `data_dir` that is not valid UTF-8 or
+/// * `-1`: an invalid argument, namely a `data_dir` that is not valid UTF-8 or
 ///   contains a NUL byte.
-/// * `-99` — a panic caught at the C boundary.
+/// * `-99`: a panic caught at the C boundary.
 ///
 /// ```no_run
 /// # fn main() -> Result<(), empyrean::Error> {
@@ -748,7 +749,7 @@ pub fn download_data(data_dir: Option<&Path>) -> Result<PathBuf> {
     refuse_download_under_offline_floor()?;
     // Provision without building a context: the C ABI's
     // `empyrean_download_data` runs the engine's download-and-cache pass and
-    // stops at the resolved kernel paths — no ephemeris load, no context to
+    // stops at the resolved kernel paths, no ephemeris load, no context to
     // discard.
     let c_path = match data_dir {
         Some(d) => Some(path_to_cstring(d)?),
@@ -827,8 +828,8 @@ pub struct EarthOrientationCoverage {
 /// kernel role's mandate, without building a context.
 ///
 /// Reuses the engine's own BPC reader and its per-kernel Earth-orientation
-/// mandate — the same reader and requirement the three-Earth-kernel mandate
-/// applies when a context loads — so a kernel file verified here and a
+/// mandate, the same reader and requirement the three-Earth-kernel mandate
+/// applies when a context loads, so a kernel file verified here and a
 /// context built from it later agree by construction. A provisioner that
 /// links a file into an Earth-orientation slot can verify the linked file
 /// against the slot's role before declaring the slot provisioned, naming
@@ -837,7 +838,7 @@ pub struct EarthOrientationCoverage {
 /// `Ok` carries the coverage whether or not it [`satisfied`] the role: a
 /// short file is a valid, successful read. An `Err` means the file could not
 /// be read as a BPC, carried no Earth ITRF93 segments, or an argument was
-/// invalid — see [`Error::code`].
+/// invalid; see [`Error::code`].
 ///
 /// [`satisfied`]: EarthOrientationCoverage::satisfied
 pub fn earth_orientation_kernel_coverage(
@@ -917,7 +918,7 @@ mod tests {
     #[test]
     fn a_failed_download_gets_no_kernel_remedy() {
         // Every core kernel is absent because the fetch failed, so the
-        // probe finds one — and naming it, or pointing back at
+        // probe finds one, and naming it, or pointing back at
         // `download_data`, would blame a symptom and recommend the call
         // that just failed. The URL the engine named survives up front.
         let base = "Data download failed: GET https://naif.jpl.nasa.gov/x.bpc: http status: 404";
@@ -936,7 +937,7 @@ mod tests {
         // The flagship case: a withdrawn dated Earth BPC 404s while every
         // CORE kernel sits on disk, so the kernel probe sees nothing
         // missing. The message prefix alone must carry the failure onto
-        // the missing-data code — otherwise the null-returning
+        // the missing-data code; otherwise the null-returning
         // constructor ships it under `from_null_ptr`'s generic -1.
         let err = Error {
             code: -1,
@@ -947,6 +948,8 @@ mod tests {
             orbit_index: None,
             orbit_id: None,
             epoch_mjd_tdb: None,
+            split: None,
+            ades: None,
         };
         let out = augment_construction_error(err, Some(Path::new("/nonexistent-dir")));
         assert_eq!(
@@ -984,7 +987,7 @@ mod tests {
 /// The precedence rule is the whole point: the variable may only ever
 /// turn network access **off**, never on, and only the exact value `1`
 /// asserts it. Most of these exercise [`apply_offline_floor`] directly,
-/// so they need no kernels and no network — but the two that matter most
+/// so they need no kernels and no network, but the two that matter most
 /// go through the real public entry points, because a decision function
 /// nobody calls is not a floor.
 #[cfg(test)]
@@ -1030,7 +1033,7 @@ mod offline_floor_tests {
         assert_eq!(DataTier::default(), DataTier::Standard);
     }
 
-    /// The floor only ever turns refresh off — all four cells of the
+    /// The floor only ever turns refresh off; all four cells of the
     /// documented precedence table, including the one that matters:
     /// `refresh: false` with the variable unset must stay `false`, or
     /// the "floor" would be granting network access nobody asked for.
@@ -1088,7 +1091,7 @@ mod offline_floor_tests {
     }
 
     /// Provisioning has no offline form, so the floor refuses it outright
-    /// instead of downgrading it — and the refusal names the variable and
+    /// instead of downgrading it, and the refusal names the variable and
     /// the way out, because an error a caller cannot act on is its own
     /// failure.
     #[test]
@@ -1145,7 +1148,7 @@ mod offline_floor_tests {
     /// delete the branch in [`Context::from_data_dir`] that consults it
     /// and every predicate test above still passes. This calls the
     /// shipped constructor over an empty directory and asserts the three
-    /// things a floored construction must be — it fails, it fails as a
+    /// things a floored construction must be: it fails, it fails as a
     /// named data shortfall (`code == -2` with the file list, the same
     /// contract `from_data_dir_with` carries), and it downloads
     /// **nothing**: the directory is still empty afterwards, and the
@@ -1178,13 +1181,13 @@ mod offline_floor_tests {
         );
         assert!(
             elapsed < std::time::Duration::from_secs(20),
-            "the floored constructor resolved in {elapsed:?} — that is long enough to \
+            "the floored constructor resolved in {elapsed:?}, that is long enough to \
              have gone to the network"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The same, for the provisioning call — which has no offline form, so
+    /// The same, for the provisioning call, which has no offline form, so
     /// the floor refuses it outright. Through the public function, for the
     /// same reason: the private helper being right proves nothing about
     /// whether anything calls it.
@@ -1212,8 +1215,8 @@ mod offline_floor_tests {
 /// named.
 ///
 /// A data dir that is a symlink to nowhere makes every kernel look absent,
-/// so the old probe always blamed `de440.bsp` — the first entry of
-/// `CORE_KERNELS` — and sent the caller to `download_data`, which cannot
+/// so the old probe always blamed `de440.bsp`, the first entry of
+/// `CORE_KERNELS`, and sent the caller to `download_data`, which cannot
 /// repair a link. These pin the message assembly directly, so they need no
 /// engine, no kernels and no network.
 #[cfg(test)]
@@ -1235,7 +1238,7 @@ mod data_dir_shape_tests {
     }
 
     /// A real directory, and an absent path, both leave the kernel-level
-    /// diagnosis in charge — the first because it resolves, the second
+    /// diagnosis in charge: the first because it resolves, the second
     /// because "nothing is provisioned yet" really is a `download_data`
     /// case.
     #[test]
@@ -1249,7 +1252,7 @@ mod data_dir_shape_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A symlink that DOES resolve to a directory is fine — the guard must
+    /// A symlink that DOES resolve to a directory is fine; the guard must
     /// not reject the ordinary "data dir lives behind a link" layout.
     #[cfg(unix)]
     #[test]
@@ -1315,7 +1318,7 @@ mod data_dir_shape_tests {
     }
 
     /// A data dir that is a regular file (or a link to one) is named as
-    /// such — the same class of fault, a different filesystem shape.
+    /// such, the same class of fault, a different filesystem shape.
     #[test]
     fn a_regular_file_at_the_data_dir_path_is_named() {
         let root = scratch("file");
@@ -1342,7 +1345,7 @@ mod data_dir_shape_tests {
     /// Drives the engine to a real missing-files failure with no network
     /// (`refresh` off over an empty directory), which leaves the payload
     /// on this thread, then asks [`construction_error`] what it makes of
-    /// it — the same function `Context::from_data_dir` builds its error
+    /// it, the same function `Context::from_data_dir` builds its error
     /// with.
     #[test]
     fn the_older_constructors_error_builder_carries_the_file_list() {

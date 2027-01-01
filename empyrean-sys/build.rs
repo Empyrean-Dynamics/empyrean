@@ -2,18 +2,18 @@
 //!
 //! Resolves the absolute path of the prebuilt `libempyrean` shared library and
 //! writes it to `$OUT_DIR/lib_path.rs` for the runtime loader. The library is
-//! opened with `libloading` at run time — there is **no** link-time native
+//! opened with `libloading` at run time; there is **no** link-time native
 //! dependency, so no `install_name_tool` / `patchelf` / rpath / loader-path
 //! environment is involved. Resolution order:
 //!
-//!   1. `EMPYREAN_LIB_DIR` — explicit override (offline / air-gapped / a
+//!   1. `EMPYREAN_LIB_DIR`: explicit override (offline / air-gapped / a
 //!      locally built library).
 //!   2. A sibling workspace build at `../target/release` (in-tree development),
 //!      unless `EMPYREAN_FORCE_DOWNLOAD=1`.
 //!   3. Download the prebuilt `libempyrean-<target>.tar.gz` for this crate's
-//!      version from the GitHub release, verified against a pinned SHA-256 —
+//!      version from the GitHub release, verified against a pinned SHA-256,
 //!      and, in a repository checkout, against the pinned SHA-256 of the
-//!      `include/empyrean.h` those binaries were built from — into a
+//!      `include/empyrean.h` those binaries were built from, into a
 //!      persistent per-version cache.
 //!
 //! # What the recorded path is worth at run time
@@ -22,7 +22,7 @@
 //! the whole point for `cargo add empyrean`: the build script downloads a
 //! checksum-pinned engine into the cache, and this is what finds it again. It
 //! is equally why it is the resolver's **last** candidate rather than an early
-//! one — a binary carried to another host, or into a container, has to be able
+//! one: a binary carried to another host, or into a container, has to be able
 //! to find an engine that travelled with it first. See the crate docs for the
 //! full run-time lookup order.
 //!
@@ -90,8 +90,8 @@ fn lib_filename() -> &'static str {
 /// outside the package root, so it is not published; the bindings ship
 /// pre-generated instead).
 ///
-/// The header's presence alone is not proof of a checkout — a registry
-/// cache is also a parent directory full of other crates — so the
+/// The header's presence alone is not proof of a checkout: a registry
+/// cache is also a parent directory full of other crates, so the
 /// sibling `empyrean-c` package, which is what generates the header, has
 /// to be there too.
 fn checkout_header() -> Option<PathBuf> {
@@ -106,7 +106,7 @@ fn checkout_header() -> Option<PathBuf> {
 /// The tarball checksums prove the downloaded bytes are the bytes the
 /// release served; they say nothing about struct layouts. Neither does
 /// the load-time `empyrean_abi_version` handshake, which compares a
-/// constant encoding only the base version — so a struct that grows
+/// constant encoding only the base version, so a struct that grows
 /// inside one release cycle passes it. The gap is real and silent: a
 /// checkout whose `EmpyreanOrbit` is 912 bytes, linked against a pinned
 /// prebuilt whose `EmpyreanOrbit` is 832, strides every orbit array
@@ -121,8 +121,8 @@ fn checkout_header() -> Option<PathBuf> {
 /// the library and the header from one tree and needs no pin, and
 /// `EMPYREAN_LIB_DIR` is an explicit override the caller owns.
 ///
-/// In the packaged crate there is no `include/empyrean.h` to hash — the
-/// header lives outside the package root — and none is needed: a
+/// In the packaged crate there is no `include/empyrean.h` to hash (the
+/// header lives outside the package root), and none is needed: a
 /// published `empyrean-sys x.y.z` and the `v x.y.z` release assets it
 /// downloads are cut from the same commit, which is what the version
 /// pins. The guard therefore applies exactly where the two can drift.
@@ -192,7 +192,7 @@ fn main() {
     );
 
     // The library is opened by absolute path at run time (libloading), so there
-    // is no link-time dependency to emit — just record where it lives.
+    // is no link-time dependency to emit; just record where it lives.
     let abs = lib_path.canonicalize().unwrap_or(lib_path);
     fs::write(
         &out,
@@ -251,7 +251,7 @@ fn download_prebuilt(lib_file: &str) -> PathBuf {
     eprintln!("empyrean-sys: fetching prebuilt {stem} from {url}");
 
     // Download into memory with a pure-Rust HTTPS client (rustls), following
-    // GitHub's redirect to the asset CDN — no system curl / wget / tar needed,
+    // GitHub's redirect to the asset CDN, no system curl / wget / tar needed,
     // so the crate builds in minimal containers too.
     let resp = ureq::get(&url).call().unwrap_or_else(|e| {
         panic!(
@@ -264,7 +264,7 @@ fn download_prebuilt(lib_file: &str) -> PathBuf {
              \n\
                1. Build the engine in this workspace first:\n\
                     cargo build -p empyrean-c --release\n\
-                  (the release profile specifically — a debug build is not \
+                  (the release profile specifically, a debug build is not \
                   picked up), then re-run your build.\n\
                2. Point at an engine you already have:\n\
                     EMPYREAN_LIB_DIR=/path/to/dir/containing/libempyrean\n\

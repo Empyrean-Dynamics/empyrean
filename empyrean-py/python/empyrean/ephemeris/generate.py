@@ -11,9 +11,9 @@ from empyrean._convert import (
     AnyOrbits,
     coordinates_to_arrays,
     extract_joint_wire,
+    extract_non_grav,
     extract_photometry,
     extract_srp,
-    validate_non_grav_marsden_only,
 )
 
 if TYPE_CHECKING:
@@ -48,7 +48,7 @@ def generate_ephemeris(
     # Sugar for quick inline overrides on the embedded
     # PropagationConfig. Ignored when `config` is passed.
     #
-    # Sugar mirrors top-level config knobs only — integrator-tuning
+    # Sugar mirrors top-level config knobs only: integrator-tuning
     # parameters nested under `config.propagation.advanced` (epsilon,
     # step bounds, loop guards) are deliberately not surfaced here.
     # Reach for the structured config when you need them.
@@ -103,11 +103,9 @@ def generate_ephemeris(
         the generation pipeline (light time and all) and deliver the
         ensemble's sky moments as the row covariance:
 
-        * ``SIGMA_POINT`` — the canonical 2N+1 unscented set, which is
-          parameter-free; pass ``SigmaPoint()`` and leave ``n_sigma`` /
-          ``samples_per_plane`` at their defaults (``1.0`` / ``8``). Any
-          other value is refused by the engine.
-        * ``MONTE_CARLO`` — ``n_samples`` draws with the run's ``seed``
+        * ``SIGMA_POINT``: the canonical 2N+1 unscented set, which is
+          parameter-free; pass ``SigmaPoint()``.
+        * ``MONTE_CARLO``: ``n_samples`` draws with the run's ``seed``
           (same seed, same rows bit for bit); fewer than 8 draws is
           refused by the engine, because the sky moment of a smaller
           ensemble is rank-deficient.
@@ -117,8 +115,8 @@ def generate_ephemeris(
         first-order sky covariance wearing the requested method's name.
         A prior wide enough that the sampled members disperse beyond the
         engine's sky chart is refused the same way. A non-Cartesian
-        primary — a Cometary, Keplerian or Spherical record, such as one
-        queried from SBDB — is NOT refused: the engine samples it in its
+        primary, a Cometary, Keplerian or Spherical record, such as one
+        queried from SBDB, is NOT refused: the engine samples it in its
         own representation and delivers the ensemble's sky moments. When
         that cloud disperses so far that the sampled sky covariance is not
         positive-definite, the covariance is withheld for the affected
@@ -126,13 +124,13 @@ def generate_ephemeris(
         ephemeris rows themselves are still delivered. The sampled members
         fly the state (and the Marsden non-grav) space, so a solved
         non-grav ΔT or SRP-AMRAT prior variance on the joint is the one
-        sampled prior still refused by name — no sampled member carries
+        sampled prior still refused by name: no sampled member carries
         that axis. ``GAUSSIAN_MIXTURE`` is DELIVERED on this path: the
         mixture generation seams fly the mixture through the generation
         pipeline and deliver its per-observation sky moment as the row
         covariance (away from a close approach it reduces to the linear
         ``Φ·Σ·Φᵀ`` mapping). The per-component breakdown stays a
-        :func:`~empyrean.propagate` surface — the ephemeris row carries
+        :func:`~empyrean.propagate` surface; the ephemeris row carries
         the moment-matched sky covariance alone.
 
         Ignored if ``config`` is given.
@@ -144,8 +142,8 @@ def generate_ephemeris(
         propagation traced the state-transition matrix, the
         observation-partials
         :class:`~empyrean.types.ObservationSensitivity` container. The
-        STM is traced when the input orbit carries a covariance, and —
-        covariance or not — whenever
+        STM is traced when the input orbit carries a covariance, and,
+        covariance or not, whenever
         ``config.propagation.compute_stm=True``: that flag reaches the
         engine on this path, so partials can be requested for an orbit
         with no covariance at all. Rows are orbit-major and, within each
@@ -231,30 +229,10 @@ def generate_ephemeris(
     else:
         object_ids = [""] * len(orbits)
 
-    # Non-grav parameters
-    n = len(orbits)
-    # NonGravParams is Marsden-only; reject a stray model='srp' / cr before
-    # marshaling (SRP rides its own slot, extracted below).
-    validate_non_grav_marsden_only(orbits)
+    # The Marsden force slot (coefficients, g(r) law, time delay) and the
+    # radiation-pressure slot.
+    ng = extract_non_grav(orbits)
     has_srp, srp_amrat, srp_cr = extract_srp(orbits)
-    non_grav_dts: np.ndarray | None = None
-    if orbits.non_grav is not None:
-        ng = orbits.non_grav
-        a1s = np.asarray(ng.a1.to_numpy(zero_copy_only=False), dtype=np.float64)
-        a2s = np.asarray(ng.a2.to_numpy(zero_copy_only=False), dtype=np.float64)
-        a3s = np.asarray(ng.a3.to_numpy(zero_copy_only=False), dtype=np.float64)
-        a1s = np.nan_to_num(a1s, nan=0.0)
-        a2s = np.nan_to_num(a2s, nan=0.0)
-        a3s = np.nan_to_num(a3s, nan=0.0)
-        # SBDB DT (days). NaN per-row → no delay; whole array
-        # passed only when at least one row populated.
-        dt_col = np.asarray(ng.dt.to_numpy(zero_copy_only=False), dtype=np.float64)
-        if np.isfinite(dt_col).any():
-            non_grav_dts = dt_col
-    else:
-        a1s = np.zeros(n, dtype=np.float64)
-        a2s = np.zeros(n, dtype=np.float64)
-        a3s = np.zeros(n, dtype=np.float64)
 
     # Photometric parameters, including the optional 3x3 covariance
     # over (H, slope1, slope2). Gated like the non-grav covariance
@@ -270,7 +248,7 @@ def generate_ephemeris(
     has_phot_cov: np.ndarray | None = has_phot_cov_arr if has_phot_cov_arr.any() else None
     phot_cov: np.ndarray | None = phot_cov_arr if has_phot_cov_arr.any() else None
 
-    # The orbit's packed joint — the single covariance home. Passed through
+    # The orbit's packed joint, the single covariance home. Passed through
     # only when a row carries one, so a StateAndNonGrav-fitted orbit re-fed
     # into ephemeris generation keeps its full joint.
     joint_wire = extract_joint_wire(orbits)
@@ -279,11 +257,27 @@ def generate_ephemeris(
     obs_codes = observers.obs_code.to_pylist()
     oc = observers.coordinates
     obs_epochs = oc.epochs.mjd_tdb()
+    # A stamped observer (Observers.from_stamps) is rebuilt from the stamp it
+    # kept, never from its TDB instant alone: the Earth's rotation reads a UT
+    # stamp as UT1. Sent only when some row carries a stamp.
+    stamp_scale_names = observers.stamp_scale.to_pylist()
+    obs_stamp_scale = None
+    obs_stamp_mjd = None
+    if any(k is not None for k in stamp_scale_names):
+        if any(k is None for k in stamp_scale_names):
+            raise ValueError(
+                "observers mix stamped rows (from_stamps) and unstamped rows; build the "
+                "table from one source"
+            )
+        obs_stamp_scale = np.asarray(
+            [{"utc": 1, "ut": 2}[k] for k in stamp_scale_names], dtype=np.int32
+        )
+        obs_stamp_mjd = np.asarray(observers.stamp_mjd.to_pylist(), dtype=np.float64)
     # Ephemeris results come back in the observers' scale (the request
     # scale); the engine works in TDB.
     request_scale = oc.epochs.scale
     # Only the code and the epoch cross the boundary. The binding
-    # recomputes each observer's state from that pair — the table's own
+    # recomputes each observer's state from that pair; the table's own
     # position/velocity columns are not a second input, because two
     # sources for one number is how a lookup failure used to turn into
     # silently substituted geometry.
@@ -309,18 +303,11 @@ def generate_ephemeris(
     # slots carry their engine defaults. The tag dispatch below still owns
     # type validation.
     (
-        sigma_n_sigma,
-        sigma_samples_per_plane,
         mc_n_samples,
         mc_seed,
         gm_threshold,
         gm_max_depth,
         gm_components_per_split,
-        auto_threshold_first,
-        auto_threshold_mixture,
-        auto_threshold_ip_skip,
-        auto_gmm_max_depth,
-        auto_gmm_components_per_split,
     ) = _uncertainty_method_params(uncertainty_method)
 
     if isinstance(uncertainty_method, (SigmaPoint, MonteCarlo, GaussianMixture, Auto)):
@@ -352,9 +339,9 @@ def generate_ephemeris(
         representations_arr,
         frames_arr,
         origins_arr,
-        a1s,
-        a2s,
-        a3s,
+        ng.a1,
+        ng.a2,
+        ng.a3,
         phot_h,
         phot_slope1,
         phot_model,
@@ -363,7 +350,7 @@ def generate_ephemeris(
         fm_int,
         epsilon,
         uncertainty_method=um_int,
-        non_grav_dts=non_grav_dts,
+        **ng.optional_arguments(),
         has_srp=has_srp,
         srp_amrat=srp_amrat,
         srp_cr=srp_cr,
@@ -372,39 +359,31 @@ def generate_ephemeris(
         phot_cov=phot_cov,
         # The orbit's packed joint. An ephemeris of a fitted orbit is
         # computed against the covariance the fit produced, not against its
-        # state block alone — the sky-plane covariance reported per row
+        # state block alone, the sky-plane covariance reported per row
         # inherits whatever the joint was conditioned on. No key when no
         # orbit carries one.
         covariance=joint_wire,
         gm_threshold=gm_threshold,
         gm_max_depth=gm_max_depth,
         gm_components_per_split=gm_components_per_split,
-        sigma_n_sigma=sigma_n_sigma,
-        sigma_samples_per_plane=sigma_samples_per_plane,
         mc_n_samples=mc_n_samples,
         mc_seed=mc_seed,
-        # AUTO's caller-tunable κ band edges + AGM knobs, threaded like the
-        # other flat method params so a parameterized Auto(...) takes
-        # effect rather than silently collapsing to auto() defaults.
-        auto_threshold_first=auto_threshold_first,
-        auto_threshold_mixture=auto_threshold_mixture,
-        auto_threshold_ip_skip=auto_threshold_ip_skip,
-        auto_gmm_max_depth=auto_gmm_max_depth,
-        auto_gmm_components_per_split=auto_gmm_components_per_split,
         # Thread the full nested EphemerisConfig (which embeds a full
         # PropagationConfig) so light-time iteration limits, diagnostics
         # toggles, integrator advanced knobs, and event-detection
         # settings all reach the C ABI.
         ephemeris_config_dict=config._to_wire_dict(),
         builtsystem=_builtsystem,
+        obs_stamp_scale=obs_stamp_scale,
+        obs_stamp_mjd=obs_stamp_mjd,
     )
 
     # ── Build Ephemeris from result ──────────────────────────
     #
     # The C ABI's flat ephemeris dict carries: orbit_id, object_id,
     # epoch, ra, dec, rho, vrho, vra, vdec, light_time, phase_angle,
-    # elongation, heliocentric_distance, mag, mag_sigma, obs_code, and —
-    # as of the parity extension — the local-horizon / sky-motion angles
+    # elongation, heliocentric_distance, mag, mag_sigma, obs_code, and,
+    # as of the parity extension, the local-horizon / sky-motion angles
     # zenith_angle, azimuth, hour_angle, lunar_elongation, position_angle,
     # sky_rate (all degrees; sky_rate is deg/day), NaN where the observer
     # geometry made them unavailable. As of v0.9.0 it also
@@ -427,7 +406,7 @@ def generate_ephemeris(
     def _cov_from_matrix_masked(cls: Any, matrix: FloatArray, present: Any) -> Any:
         # Build a covariance sub-table whose rows are genuinely NULL where
         # the C ABI reported no covariance (present == False), rather than
-        # NaN-valued rows — mixed-presence batches stay honest per row.
+        # NaN-valued rows; mixed-presence batches stay honest per row.
         mask = ~np.asarray(present, dtype=bool)
         kwargs = {
             name: pa.array(matrix[:, i, j], mask=mask)
@@ -441,7 +420,7 @@ def generate_ephemeris(
     object_id_list = [s if s else None for s in result["object_id"]]
 
     # Sky-plane covariance over (rho, lon, lat, vrho, vlon, vlat) in
-    # (AU, deg) units. Rows without input covariance are NaN-filled by the
+    # (au, deg) units. Rows without input covariance are NaN-filled by the
     # C ABI; attach the column only when at least one row carries one
     # (mirrors `propagate`'s covariance handling).
     has_cov = np.asarray(result["has_covariance"], dtype=bool)
@@ -475,7 +454,7 @@ def generate_ephemeris(
         if mask.any():
             import pyarrow as pa
 
-            return pa.array(arr.tolist(), type=pa.float64(), mask=mask)
+            return pa.array(arr, type=pa.float64(), mask=mask)
         return arr
 
     def _nullable_int(key: str) -> pa.Array | Any:
@@ -502,7 +481,7 @@ def generate_ephemeris(
         else None
     )
     # The aberrated state is defined at the PHOTON-EMISSION epoch
-    # t_obs − τ, not the observation epoch — stamp it accordingly
+    # t_obs − τ, not the observation epoch; stamp it accordingly
     # (rows without a light time keep the observation epoch; their
     # aberrated state is NaN anyway).
     _obs_epoch = np.asarray(result["epoch"], dtype=np.float64)
@@ -525,7 +504,7 @@ def generate_ephemeris(
         aberrated_kwargs["covariance"] = aberrated_cov
     aberrated_state = CartesianCoordinates.from_kwargs(**aberrated_kwargs)
 
-    # The sky covariance's kind tag and the one packed joint per row — the
+    # The sky covariance's kind tag and the one packed joint per row, the
     # same covariance accessors the propagation result carries. ``cov_kind``
     # decodes the wire code to a CovarianceKind value ("linear" when the row
     # carried no covariance); ``joint`` is the per-row packed joint, null for
@@ -595,12 +574,13 @@ def generate_ephemeris(
     # Per-input-orbit delivery status (same channel as `propagate`): one row
     # per input orbit, whether or not it delivered.
     from empyrean.propagation.status import build_orbit_statuses
+    from empyrean.propagation.warnings import build_propagation_warnings
 
     status = build_orbit_statuses(result["outcomes"])
 
     return EphemerisResult(
         ephemeris=ephemeris,
         sensitivity=sensitivity,
-        warnings=list(result["warnings"]),
+        warnings=build_propagation_warnings(result["warnings"]),
         status=status,
     )

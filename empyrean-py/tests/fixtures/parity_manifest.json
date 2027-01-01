@@ -1,50 +1,162 @@
 {
-  "_comment": "Single source of truth for the cross-channel parity tests. Consumed by: empyrean-core/src/bin/parity-oracle.rs (generates core_parity_oracle.json from `scenarios`), empyrean-py/tests/test_core_parity.py, empyrean/tests/parity.rs (wrapper), and the cli parity test. Each channel runs `scenarios` through its own API, projects to the fingerprint vocabulary, and diffs against the committed oracle using `known_drops` + `tolerances`. Add a scenario / drop ONCE here and every channel picks it up.",
+  "_comment": "Single source of truth for the cross-channel parity tests. Consumed by: empyrean-core/src/bin/parity-oracle.rs (generates core_parity_oracle.json from `scenarios`), empyrean-py/tests/test_core_parity.py, empyrean/tests/parity.rs (wrapper), and the cli parity test. Every scenario starts from an object's own published solution, named by `input_cov_source` and held inline in `input_cov` with the joint's quality (`joint_quality`, which the oracle checks against the engine) and the published non-gravitational point values (`ic_*`); no covariance here is made up. Each channel runs `scenarios` through its own API, projects to the fingerprint vocabulary, and diffs against the committed oracle using `known_drops` + `tolerances`. Add a scenario / drop ONCE here and every channel picks it up.",
   "tolerances": {
-    "_comment": "rtol/atol are the default; a scenario may override rtol (see impactor). The oracle (empyrean-core) and the channels (libempyrean dylib) are SEPARATELY compiled, so a chaotic trajectory amplifies ULP-level codegen differences — fine for well-conditioned cases (apophis, 1e-6) but not the near-surface impactor, whose covariance-derived fields (sigma_distance) drift a few e-6. The impactor's job is drop detection (0.0-vs-real signals, caught at any tolerance), so it earns a loose rtol.",
-    "rtol": 1e-6,
-    "atol": 1e-9,
-    "epoch_tol_days": 1e-3
+    "_comment": "rtol/atol are the default; a scenario may override rtol (see impactor). The oracle (empyrean-core) and the channels (libempyrean dylib) are SEPARATELY compiled, so a chaotic trajectory amplifies ULP-level codegen differences; fine for well-conditioned cases (apophis, 1e-6) but not the near-surface impactor, whose covariance-derived fields (sigma_distance) drift a few e-6. The impactor's job is drop detection (0.0-vs-real signals, caught at any tolerance), so it earns a loose rtol.",
+    "rtol": 1e-06,
+    "atol": 1e-09,
+    "epoch_tol_days": 0.001
   },
   "scenarios": [
     {
       "name": "apophis",
-      "_comment": "Apophis at MJD 61000 TDB (SBDB). Fires close approaches / periapses / possible impacts.",
-      "epoch_mjd_tdb": 61000.0,
-      "state": [
-        -7.85264914906904643e-02,
-        -8.19748051902064567e-01,
-        4.18939515323390882e-02,
-        1.98751024968884596e-02,
-        1.32208844536140196e-03,
-        3.99496044422352188e-04
-      ],
-      "cov_diag": [1e-16, 1e-16, 1e-16, 1e-20, 1e-20, 1e-20],
-      "grid": { "start": 61000.0, "step": 60.0, "n": 40 },
+      "_comment": "Apophis from its published solution, flown through the 2029 Earth encounter. Fires close approaches / periapses / possible impacts.",
+      "_source": "JPL SBDB, 99942 Apophis, orbit solution 220 (soln_date 2024-06-25 10:48:08, producer Davide Farnocchia), covariance epoch JD 2459215.5 TDB (MJD 59215.0), as the empyrean-validation plan carries it (input_cov of every sbdb:220 row) and checked entry for entry against the SBDB record: elements are the covariance block's own [q au, e, i deg, node deg, peri deg, tp] with tp as MJD TDB (JD - 2400000.5); the joint is SBDB's matrix, axes [e, q, tp, node, peri, i, A1, A2] permuted to the engine's [q, e, i, node, peri, tp, A1, A2, A3], units au, deg, days and au/d^2, unscaled; A3 is not estimated in solution 220 and is a zero row and column, so the joint is positive semidefinite of rank 8 with the A3 axis null. Point values: A1, A2 and the g(r) constants ALN = 1, R0 = 1, NM = 2, NK = 0 from the record's model_pars; A3 = 0 (not estimated); NN = 5.093, the Marsden constant the plan takes where the record states none, inert here because NK = 0.",
+      "input_cov_source": "sbdb:220",
+      "input_cov": {
+        "orbit_id": "220",
+        "epoch_mjd_tdb": 59215.0,
+        "elements": [
+          0.7458270478466523,
+          0.1915216893501022,
+          3.336751320066756,
+          204.0389272089208,
+          126.6520518368553,
+          59100.539422462694
+        ],
+        "layout_present": 7,
+        "width": 9,
+        "tri": [
+          6.959042964156077e-18,
+          -3.913592780937238e-18,
+          2.466289995831874e-18,
+          -1.734628443049811e-16,
+          9.122036804836642e-17,
+          9.768362401766293e-15,
+          5.058392408666831e-16,
+          -3.22408300681425e-16,
+          -1.919794432857885e-13,
+          9.416898812886718e-12,
+          -6.93430608977809e-16,
+          7.187612585868869e-16,
+          2.080775379089856e-13,
+          -9.94827182775933e-12,
+          1.087848374441314e-11,
+          -1.046818639552038e-15,
+          7.757932505796077e-16,
+          4.691369756705971e-14,
+          -9.236553959690934e-13,
+          1.250494068862661e-12,
+          4.218893351520189e-13,
+          -1.194385611971495e-21,
+          5.764057863827892e-22,
+          3.195067777241173e-20,
+          -7.577152916592086e-20,
+          2.618521572100388e-21,
+          1.122889616701134e-19,
+          2.393450071872228e-25,
+          1.458005934304423e-25,
+          -1.141409461454187e-25,
+          -6.306883097504853e-24,
+          1.494798222650796e-22,
+          -2.051564374229492e-22,
+          -6.28701484368234e-23,
+          -1.185825818487353e-29,
+          3.456944569670061e-32,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "joint_quality": {
+        "kind": "positive_semidefinite",
+        "rank": 8,
+        "null_axes": 4
+      },
+      "ic_a1": 5e-13,
+      "ic_a2": -2.901766637153165e-14,
+      "ic_a3": 0.0,
+      "ic_g_alpha": 1.0,
+      "ic_g_r0": 1.0,
+      "ic_g_m": 2.0,
+      "ic_g_n": 5.093,
+      "ic_g_k": 0.0,
+      "grid": {
+        "start": 61000.0,
+        "step": 60.0,
+        "n": 40
+      },
       "ip_end_mjd": 63000.0,
       "ephemeris_obs_code": "500",
-      "ephemeris_epochs": [61000.5, 61010.5, 61020.5]
+      "ephemeris_epochs": [
+        61000.5,
+        61010.5,
+        61020.5
+      ]
     },
     {
       "name": "impactor",
-      "_comment": "2008 TC3 final approach (MJD 54746 TDB), cometary->cartesian of the SBDB elements (villeneuve test_jet2.rs). Fires impacts / atmospheric + shadow entries.",
-      "epoch_mjd_tdb": 54746.0,
-      "state": [
-        0.9703740077176525,
-        0.24140202303297825,
-        0.00010161047612020427,
-        -0.008415158408739472,
-        0.01715090747796052,
-        -0.0008295684050048718
-      ],
-      "cov_diag": [1e-12, 1e-12, 1e-12, 1e-16, 1e-16, 1e-16],
-      "grid": { "start": 54746.0, "step": 0.04, "n": 26 },
-      "ip_end_mjd": 54748.0,
-      "rtol": 1e-3,
+      "_comment": "2018 LA from its published solution, flown into its Earth impact on 2018-06-02. Fires impacts / atmospheric + shadow entries.",
+      "_source": "JPL SBDB, 2018 LA, orbit solution 8 (soln_date 2020-02-18 10:38:44, producer Davide Farnocchia), covariance epoch JD 2458271.5 TDB (MJD 58271.0), as the empyrean-validation plan carries it (input_cov of every sbdb:8 row) and checked entry for entry against the SBDB record: elements [q au, e, i deg, node deg, peri deg, tp] with tp as MJD TDB (JD - 2400000.5); the joint is SBDB's matrix, axes [e, q, tp, node, peri, i] permuted to the engine's [q, e, i, node, peri, tp], units au, deg, days, unscaled. The single-night arc leaves its smallest correlation-space eigenvalue at 2.4e-10, inside the engine's 1e-9 definiteness tolerance, so the engine classifies the joint positive semidefinite of numerical rank 5 with no null axis. The record publishes no non-gravitational model, so none is attached. This scenario flew 2008 TC3 before; no published covariance of 2008 TC3 is among the records this manifest draws on, and 2018 LA is the Earth impactor the plan carries.",
+      "input_cov_source": "sbdb:8",
+      "input_cov": {
+        "orbit_id": "8",
+        "epoch_mjd_tdb": 58271.0,
+        "elements": [
+          0.7819855196979832,
+          0.4318612059805853,
+          4.297409951890678,
+          71.86960533671854,
+          256.0486906916353,
+          58325.50896993978
+        ],
+        "layout_present": 0,
+        "width": 6,
+        "tri": [
+          4.136817888153789e-10,
+          -1.227629362951843e-09,
+          3.66141048457594e-09,
+          -8.716213091528738e-09,
+          2.590884958440292e-08,
+          1.844070507303744e-07,
+          1.579505840422695e-10,
+          -4.698663598617228e-10,
+          -3.52132041794053e-09,
+          1.431819628688729e-10,
+          9.152893240257638e-09,
+          -2.849415869130026e-08,
+          -1.959531245736954e-07,
+          3.575556734285625e-09,
+          2.993233530080303e-07,
+          5.164243756712809e-08,
+          -1.545657363634403e-07,
+          -1.091357527598804e-06,
+          1.988495209928942e-08,
+          1.238034508698004e-06,
+          6.540988382084985e-06
+        ]
+      },
+      "joint_quality": {
+        "kind": "positive_semidefinite",
+        "rank": 5,
+        "null_axes": 0
+      },
+      "grid": {
+        "start": 58271.0,
+        "step": 0.04,
+        "n": 26
+      },
+      "ip_end_mjd": 58273.0,
+      "rtol": 0.001,
       "ephemeris_obs_code": null,
       "ephemeris_epochs": []
     }
   ],
-  "_known_drops_comment": "All historical C-ABI event-field drops (periapsis relative state, possible-impact payload, shadow geometry) are now wired through to the wrapper + py channels — known_drops is empty. The CLI keeps its own channel-specific allow-list (CLI_EXTRA_DROPS in empyrean-cli/tests/parity.rs) for any CLI-specific file-writer drops.",
+  "_known_drops_comment": "All historical C-ABI event-field drops (periapsis relative state, possible-impact payload, shadow geometry) are now wired through to the wrapper + py channels; known_drops is empty. The CLI keeps its own channel-specific allow-list (CLI_EXTRA_DROPS in empyrean-cli/tests/parity.rs) for any CLI-specific file-writer drops.",
   "known_drops": []
 }

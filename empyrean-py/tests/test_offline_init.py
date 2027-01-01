@@ -2,8 +2,8 @@
 
 ``refresh`` mirrors the Rust wrapper's ``DataDirOptions.refresh`` and the
 C ABI's ``EmpyreanDataDirOptions.refresh``. ``False`` means: resolve the
-kernel set from the data directory alone, download nothing, and fail —
-naming every absent file — if anything is missing. There is no
+kernel set from the data directory alone, download nothing, and fail,
+naming every absent file, if anything is missing. There is no
 try-the-network-and-tolerate path and no degrade-to-a-lower-tier path.
 
 Every test here runs in a **subprocess**. The context is process-global
@@ -66,7 +66,7 @@ def test_initialize_exposes_refresh_defaulting_to_true():
 
 def test_offline_init_fails_loudly_and_names_the_missing_files(tmp_path):
     """An empty data directory under ``refresh=False`` must fail with the
-    full list of absent files, as a structured attribute — not as text a
+    full list of absent files, as a structured attribute, not as text a
     caller has to split on a separator a filename may itself contain."""
     result = _run(f"""
         import json
@@ -137,9 +137,9 @@ def test_offline_init_succeeds_against_a_complete_directory():
         try:
             data_dir = empyrean.default_data_dir()
         except Exception:  # noqa: BLE001 - no resolvable data dir at all
-            pytest.skip("no resolvable data directory")
+            pytest.fail("no resolvable data directory", pytrace=False)
     if not os.path.isdir(data_dir) or not os.path.exists(os.path.join(data_dir, "de440.bsp")):
-        pytest.skip(f"data directory {data_dir} is not populated")
+        pytest.fail(f"data directory {data_dir} is not populated", pytrace=False)
 
     result = _run(
         f"""
@@ -171,7 +171,7 @@ def test_offline_init_succeeds_against_a_complete_directory():
 def test_explicit_kernel_paths_are_already_offline(tmp_path):
     """The two-explicit-paths branch loads exactly what it is handed and
     never reaches the network, so ``refresh=False`` is honoured there
-    rather than being quietly inapplicable — it just has nothing to
+    rather than being quietly inapplicable: it just has nothing to
     forbid. Pinned so the branch cannot start downloading later."""
     result = _run(f"""
         import json

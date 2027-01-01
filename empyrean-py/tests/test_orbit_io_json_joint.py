@@ -3,8 +3,8 @@
 Parquet and JSON both round-trip the orbit's whole ``(6+P)x(6+P)`` covariance
 as one packed joint; CSV carries the state ``6x6`` only (the joint's leading
 block) and refuses a joint carrying solved-parameter axes by name
-(``ParameterCovarianceNotWritable``). A JSON file written before this change —
-carrying the removed flat ``6x6`` ``covariance`` field — is refused by name on
+(``ParameterCovarianceNotWritable``). A JSON file written before this change,
+carrying the removed flat ``6x6`` ``covariance`` field, is refused by name on
 read, with no migration shim.
 """
 
@@ -18,6 +18,7 @@ import pytest
 from empyrean import CartesianCoordinates, CartesianOrbits, NonGravParams, Origin
 from empyrean.coordinates.epoch import Epochs
 from empyrean.io.orbits import (
+    read_orbits_csv,
     read_orbits_json,
     read_orbits_parquet,
     write_orbits_csv,
@@ -42,10 +43,14 @@ LEGACY_FIXTURE = (
 
 
 def _width9_joint() -> PackedJoint:
-    """A width-9 Cartesian joint: the state 6x6 plus a diagonal Marsden
-    (A1, A2, A3) prior on bits 0/1/2, with a distinctive strictly increasing
-    triangle so a transposed or truncated round trip is visible."""
-    tri = np.asarray([1.0 + i * 0.25 for i in range(9 * 10 // 2)], dtype=np.float64)
+    """A width-9 Cartesian joint: the state 6x6 plus a Marsden (A1, A2, A3)
+    prior on bits 0/1/2, a diagonally dominant (so positive definite) matrix
+    with a distinctive entry in every cell, so a transposed or truncated round
+    trip is visible."""
+    tri = np.asarray(
+        [10.0 + i if i == j else 0.01 * (i * 9 + j + 1) for i in range(9) for j in range(i + 1)],
+        dtype=np.float64,
+    )
     return PackedJoint(
         layout_present=0b111,
         layout_considered=0,
@@ -120,7 +125,7 @@ def test_json_round_trips_a_width9_joint(tmp_path: Path) -> None:
 
 
 def test_json_round_trip_matches_parquet(tmp_path: Path) -> None:
-    """JSON and parquet carry the SAME joint for the same orbit — Cartesian,
+    """JSON and parquet carry the SAME joint for the same orbit, Cartesian,
     so bit-for-bit (no angular scaling at any boundary)."""
     orbits = _wide_orbit()
     jpath = str(tmp_path / "wide.json")
@@ -139,13 +144,19 @@ def test_json_round_trip_matches_parquet(tmp_path: Path) -> None:
     )
 
 
-def test_csv_refuses_a_width9_joint_by_name(tmp_path: Path) -> None:
+def test_csv_holds_a_width9_joint_whole(tmp_path: Path) -> None:
+    """A CSV orbit file carries the whole packed triangle in its `cov_tri`
+    column beside the 6x6 columns, so a joint with solved-parameter axes comes
+    back as the same bits instead of being refused."""
     orbits = _wide_orbit()
     path = str(tmp_path / "wide.csv")
-    with pytest.raises(Exception) as excinfo:
-        write_orbits_csv(path, orbits)
-    assert "ParameterCovarianceNotWritable" in str(excinfo.value), (
-        "CSV must refuse a joint carrying solved-parameter axes by name"
+    write_orbits_csv(path, orbits)
+    sent = orbits.covariance.joint(0)
+    got = read_orbits_csv(path).covariance.joint(0)
+    assert sent is not None and got is not None
+    assert (got.width, got.layout_present) == (sent.width, sent.layout_present)
+    np.testing.assert_array_equal(
+        np.asarray(got.tri, dtype=np.float64), np.asarray(sent.tri, dtype=np.float64)
     )
 
 
@@ -161,7 +172,7 @@ def test_read_refuses_the_legacy_flat_covariance_field(tmp_path: Path) -> None:
 
 def _resolve_cli() -> Path | None:
     """The `empyrean` CLI binary: `EMPYREAN_CLI` if set, else the worktree's
-    built binary. `None` => the determine-chain test skips."""
+    built binary. `None` => the determine-chain test fails, naming it."""
     env = os.environ.get("EMPYREAN_CLI")
     if env and Path(env).exists():
         return Path(env)
@@ -180,14 +191,19 @@ def test_cli_determine_json_joint_read_back_with_python_equals_parquet(
     reads it back with a joint equal to the parquet the same run wrote.
 
     Shells the CLI, so it needs the built binary (`EMPYREAN_CLI` or the
-    worktree target) and a populated data directory; skips otherwise.
+    worktree target) and a populated data directory; fails, naming what is
+    missing, otherwise.
     """
     cli = _resolve_cli()
     if cli is None:
-        pytest.skip("no empyrean CLI binary (set EMPYREAN_CLI)")
+        pytest.fail(
+            "no empyrean CLI binary: set EMPYREAN_CLI to a built `empyrean` "
+            "(cargo build --release --bin empyrean)",
+            pytrace=False,
+        )
     data_dir = os.environ.get("EMPYREAN_DATA_DIR")
     if not data_dir or not (Path(data_dir) / "de440.bsp").exists():
-        pytest.skip("no data directory with de440.bsp")
+        pytest.fail("no data directory with de440.bsp", pytrace=False)
     fixture = (
         Path(__file__).resolve().parents[1].parent
         / "empyrean-c"

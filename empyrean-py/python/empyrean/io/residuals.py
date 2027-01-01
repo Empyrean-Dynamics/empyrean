@@ -15,7 +15,7 @@ def _residuals_to_dict(residuals: ObservationResults) -> dict[str, Any]:
 
     Every column crosses. A projection here would write a residual file
     whose join keys, rejection attribution and influence diagnostics are
-    all blank — the file would have the columns and none of the content.
+    all blank; the file would have the columns and none of the content.
     """
 
     def _f(name: str) -> ResidualArray:
@@ -72,6 +72,26 @@ def _residuals_to_dict(residuals: ObservationResults) -> dict[str, Any]:
         "radar_probabilities": _f("radar_probability"),
         "radar_variances": _f("radar_variance"),
         "radar_dofs": _u32("radar_dof"),
+        "type_readings": _s("type_reading"),
+        "radar_minimal_detectable_biases": _f("radar_minimal_detectable_bias"),
+        "radar_set_statistics": _f("radar_set_statistic"),
+        "rms_time_s": _f("rms_time_s"),
+        "stamp_resolution_s": _f("stamp_resolution_s"),
+        "sigma_ra_pre_timing": _f("sigma_ra_pre_timing_arcsec"),
+        "sigma_dec_pre_timing": _f("sigma_dec_pre_timing_arcsec"),
+        "sigma_radar_pre_timing": _f("sigma_radar_pre_timing"),
+        "time_scales": _s("time_scale"),
+        "obs_time_mjds": _f("obs_time_mjd"),
+        "not_debiased": _s("not_debiased"),
+        "noise_models": _s("noise_model"),
+        "noise_model_nus": _f("noise_model_nu"),
+        "robust_weights": _f("robust_weight"),
+        "sigma_ra_used": _f("sigma_ra_used_arcsec"),
+        "sigma_dec_used": _f("sigma_dec_used_arcsec"),
+        "sigma_eff_ra": _f("sigma_eff_ra_arcsec"),
+        "sigma_eff_dec": _f("sigma_eff_dec_arcsec"),
+        "sigma_sources": _s("sigma_source"),
+        "sigma_scales": _f("sigma_scale_applied"),
     }
 
 

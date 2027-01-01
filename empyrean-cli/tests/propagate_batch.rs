@@ -2,11 +2,11 @@
 //! (end-to-end).
 //!
 //! Runs the real `empyrean` binary against a **synthetic** three-orbit input
-//! whose MIDDLE orbit is stamped at MJD 400000.0 — far outside the ephemeris
+//! whose MIDDLE orbit is stamped at MJD 400000.0, far outside the ephemeris
 //! span, so its first perturber query fails deterministically and offline.
 //! The batch does not end on that failure: the two other orbits deliver, and
-//! the exit code is the batch's verdict — 0 (all delivered), 3 (some), 4
-//! (none) — mirroring `determine`. The failed orbit is named on stderr with
+//! the exit code is the batch's verdict: 0 (all delivered), 3 (some), 4
+//! (none), mirroring `determine`. The failed orbit is named on stderr with
 //! its message and recorded in the per-orbit `status.json`.
 //!
 //! Needs kernels (`EMPYREAN_DATA_DIR` or `~/.empyrean/data`) and a
@@ -123,8 +123,7 @@ fn skips() -> bool {
 #[test]
 fn partial_batch_exits_three_and_names_the_failed_orbit() {
     if skips() {
-        eprintln!("skipping: no data dir or libempyrean does not load");
-        return;
+        panic!("cannot run: no data dir or libempyrean does not load");
     }
     let dir = tmp_dir("partial");
     let input = write_orbits(&dir, &[GOOD_EPOCH, BAD_EPOCH, GOOD_EPOCH]);
@@ -162,8 +161,7 @@ fn partial_batch_exits_three_and_names_the_failed_orbit() {
 #[test]
 fn total_failure_exits_four() {
     if skips() {
-        eprintln!("skipping: no data dir or libempyrean does not load");
-        return;
+        panic!("cannot run: no data dir or libempyrean does not load");
     }
     let dir = tmp_dir("none");
     let input = write_orbits(&dir, &[BAD_EPOCH, BAD_EPOCH, BAD_EPOCH]);
@@ -181,8 +179,7 @@ fn total_failure_exits_four() {
 #[test]
 fn all_delivered_exits_zero() {
     if skips() {
-        eprintln!("skipping: no data dir or libempyrean does not load");
-        return;
+        panic!("cannot run: no data dir or libempyrean does not load");
     }
     let dir = tmp_dir("all");
     let input = write_orbits(&dir, &[GOOD_EPOCH, GOOD_EPOCH, GOOD_EPOCH]);
@@ -217,7 +214,7 @@ fn all_delivered_exits_zero() {
     assert_eq!(csv.status.code(), Some(0));
     assert!(
         !out_csv.join("status.json").exists(),
-        "csv output stays state-only — no status sidecar"
+        "csv output stays state-only, no status sidecar"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

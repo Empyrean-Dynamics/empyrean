@@ -3,7 +3,7 @@
 //!
 //! Same contract as `propagate_batch.rs`: a three-orbit input whose MIDDLE
 //! orbit is stamped at MJD 400000.0 fails per-orbit without ending the batch.
-//! The exit code is the batch's verdict — 0 / 3 / 4 — and the failed orbit is
+//! The exit code is the batch's verdict (0 / 3 / 4) and the failed orbit is
 //! named on stderr and recorded in `status.json`.
 //!
 //! Needs kernels (`EMPYREAN_DATA_DIR` or `~/.empyrean/data`) and a
@@ -141,8 +141,7 @@ fn ephemeris_without_scale_fails_naming_the_flag() {
 #[test]
 fn partial_batch_exits_three_and_names_the_failed_orbit() {
     if skips() {
-        eprintln!("skipping: no data dir or libempyrean does not load");
-        return;
+        panic!("cannot run: no data dir or libempyrean does not load");
     }
     let dir = tmp_dir("partial");
     let input = write_orbits(&dir, &[GOOD_EPOCH, BAD_EPOCH, GOOD_EPOCH]);
@@ -176,8 +175,7 @@ fn partial_batch_exits_three_and_names_the_failed_orbit() {
 #[test]
 fn total_failure_exits_four() {
     if skips() {
-        eprintln!("skipping: no data dir or libempyrean does not load");
-        return;
+        panic!("cannot run: no data dir or libempyrean does not load");
     }
     let dir = tmp_dir("none");
     let input = write_orbits(&dir, &[BAD_EPOCH, BAD_EPOCH]);
@@ -195,8 +193,7 @@ fn total_failure_exits_four() {
 #[test]
 fn all_delivered_exits_zero() {
     if skips() {
-        eprintln!("skipping: no data dir or libempyrean does not load");
-        return;
+        panic!("cannot run: no data dir or libempyrean does not load");
     }
     let dir = tmp_dir("all");
     let input = write_orbits(&dir, &[GOOD_EPOCH, GOOD_EPOCH]);

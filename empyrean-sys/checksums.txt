@@ -13,7 +13,7 @@
 #
 # The pinned binaries were built from the include/empyrean.h below. Hashing
 # the tarballs proves WHICH bytes were downloaded, not which struct layouts
-# they hold, and EMPYREAN_ABI_VERSION encodes only the base version — so
+# they hold, and EMPYREAN_ABI_VERSION encodes only the base version, so
 # inside one release cycle a struct can grow while the handshake still says
 # 1000. build.rs refuses the download whenever the header in the checkout
 # hashes to anything else. Regenerated with the hashes below.

@@ -11,6 +11,7 @@ import empyrean
 
 empyrean.initialize()
 
+# Needs an ADES PSV file of observations: here apophis_2004_2021.psv, beside the script.
 obs, radar = empyrean.read_ades("apophis_2004_2021.psv")  # optical + radar tables
 fits = empyrean.determine(obs)                            # IOD + DC, every object
 fit = fits.single()                                       # one object in, one fit out
@@ -27,6 +28,8 @@ or not; `fits.orbits` holds the ones that produced an orbit, and
 `object_id`. Index by identifier for the full single-object view:
 
 ```python
+# Needs `multi_object_obs`: an observations table holding several objects,
+# one of them 2024 YR4 (for example a read_ades of a multi-object file).
 fits = empyrean.determine(multi_object_obs)
 print(len(fits), "object(s);", len(fits.delivered), "delivered")
 
@@ -42,6 +45,22 @@ observation arc, using Gauss + Herget refinement or systematic
 ranging, to seed differential
 correction, then iterates DC with adaptive outlier rejection.
 
+## A refused observation file
+
+A file the reader refuses raises `empyrean.AdesParseError`, a
+`ValueError` that names where it failed:
+
+```python
+# Needs arc.psv, an ADES file (a malformed one raises the error handled here).
+try:
+    obs, radar = empyrean.read_ades("arc.psv")
+except empyrean.AdesParseError as e:
+    print(e.kind, e.line, e.column, e.value)
+```
+
+`line`, `column` and `value` are `None` when the refusal does not state
+them.
+
 ## Re-fitting with a prior
 
 When you already have an orbit (e.g. from SBDB) and want to fold in
@@ -49,9 +68,11 @@ new observations:
 
 ```python
 prior  = empyrean.query_sbdb(["99942"])         # CometaryOrbits with covariance
-prior  = empyrean.transform_orbits(prior, empyrean.CartesianOrbits)  # refine needs Cartesian
+prior  = empyrean.transform_orbits(prior, empyrean.CartesianOrbits).orbits  # refine needs Cartesian
 new    = empyrean.query_observations(["99942"]) # MPC ADES
-result = empyrean.refine(prior, new)            # DetermineResult
+# The SBDB orbit declares A1 and A2, so solve those two and hold A3 fixed.
+solve  = empyrean.SolveFor(marsden=[empyrean.ParamDisposition.SOLVED] * 2 + [empyrean.ParamDisposition.FIXED])
+result = empyrean.refine(prior, new, config=empyrean.ODConfig(solve_for_flags=solve))  # DetermineResult
 ```
 
 `refine` always uses the seed orbit's covariance as the Bayesian prior.
@@ -59,11 +80,45 @@ The orbit must carry a covariance, and there is no opt-out toggle:
 calling `refine` is itself the prior-based path, the counterpart to
 `empyrean.determine`, which fits from the observations alone.
 
+A default `refine` solves the state only. An orbit that also declares a
+covariance on a non-gravitational parameter (A1, A2, A3, DT, AMRAT or a
+burn), as a fit that solved one does, is refused until the config names
+each of them solved or considered:
+
+```python
+config = empyrean.ODConfig(solve_for=empyrean.SolveForParams.STATE_AND_NONGRAV)
+result = empyrean.refine(fit.orbit, new, config=config)  # fit solved A1, A2, A3
+```
+
+## Fitting a burn
+
+A spacecraft that burned between two tracking arcs is fitted with the burn
+record it flew. `ThrustParams` states the arcs, the correction to start
+from and the frame the corrections are in; the seed orbit carries a prior on
+the burn on its packed joint (its thrust axes), and
+`SolveFor(thrust=["solved"])` opens it. `refine` and `evaluate` take one
+record, `determine` a dict keyed as `initial_orbits`:
+
+```python
+burns = ThrustParams(arcs=[arc], dv_corrections=[(0.0, 0.0, 0.0)], dv_frame="icrf")
+fit = empyrean.refine(seed, obs, config=config, thrust_arcs=burns)
+fit.thrust    # the arcs, the solved corrections and dv_frame
+empyrean.propagate(fit.orbit, epochs, thrust_arcs=[fit.thrust])   # flies the burn
+fits = empyrean.determine(obs, {"MyCraft": seed}, config=config, thrust_arcs={"MyCraft": burns})
+```
+
+`determine` reads the seed's declared burn variances as the prior only under
+`ODConfig(seed_prior="parameters")`; under the default `starting_point` a burn whose variance rides the seed is refused by name (the text says `seed_prior = parameters` is needed), never solved with the variance dropped; `refine` always reads the whole joint. The solved burn's covariance stays on the fitted orbit's joint. Hand that
+orbit to a call that takes no record (`generate_ephemeris`, impacts,
+b-planes, `evaluate_plan`, `compute_visibility`) and it is refused by name,
+never flown without the burn.
+
 ## Evaluating without fitting
 
 To compute residuals only, no parameter update:
 
 ```python
+# Needs `orbits` (the orbit of a fit) and `observations` (an observations table).
 result = empyrean.evaluate(orbits, observations)
 s = result.summary
 
@@ -89,6 +144,7 @@ For interactive workflows where you want to mask observations and
 compare fits, use `empyrean.Session`:
 
 ```python
+# Needs apophis.psv, an ADES file of observations.
 sess = empyrean.Session("apophis.psv")
 fit0 = sess.refine()
 
@@ -116,6 +172,7 @@ timing bias) alongside the orbit. Enable on
 `empyrean.ODConfig`:
 
 ```python
+# Needs `observations`, an observations table of several stations.
 from empyrean import ODConfig, StationRADecConfig
 
 cfg = ODConfig(
@@ -169,14 +226,17 @@ astrometry is unaffected.
 
 Per-observation weights and pre-Gaia astrometric catalog debiasing are
 on by default; `empyrean.determine` ships with the production
-preset (Vereš, Farnocchia, Chesley & Chamberlin 2017 station floors plus
-nightly de-weighting at the floor-σ policy, and EFCC2020 catalog-bias
-correction at standard healpix resolution). For most workflows you
-don't need to touch these.
+preset (Vereš, Farnocchia, Chesley & Chamberlin 2017, as the paper states
+it: rules by observation type, station and catalogue at the floor-σ
+policy, and its nightly law for CCD-class rows; plus EFCC2020 catalog-bias
+correction at standard healpix resolution). Every row must state its
+observation type (ADES `mode`): a row that states none is refused by name,
+with its row index, observation id, station and mode. For most workflows
+you don't need to touch these.
 
 Under the hood the preset is a per-station noise model.
-`empyrean.WeightingPreset`'s `VFCC2017` default carries the Vereš,
-Farnocchia, Chesley & Chamberlin 2017 station floors, and a
+`empyrean.WeightingPreset`'s `EMPYREAN` default carries the Vereš,
+Farnocchia, Chesley & Chamberlin 2017 rules, nightly law included, and a
 `empyrean.WeightingLayer` of kind `OBSERVATORY_RULE` sets a
 per-station 1σ (RA·cosδ, Dec) that combines with each observation's
 reported σ under a `empyrean.SigmaPolicy` (`DEFAULT_ONLY` or
@@ -200,7 +260,7 @@ To disable either pipeline, or to tune them:
 
 ```python
 from empyrean import (
-    ODConfig, WeightingConfig, WeightingLayer, WeightingLayerKind,
+    ODConfig, NightlyScope, WeightingConfig, WeightingLayer, WeightingLayerKind,
     WeightingPreset, SigmaPolicy, DebiasingConfig, DebiasingResolution,
 )
 
@@ -224,27 +284,44 @@ cfg_custom = ODConfig(
             ),
             WeightingLayer(
                 kind=WeightingLayerKind.NIGHTLY_DEWEIGHTING,
-                max_gap_days=0.5,
+                max_gap_days=0.3,
+                nightly_scope=NightlyScope.CCD_ROWS,
             ),
         ],
     ),
     debiasing=DebiasingConfig(
         enabled=True,
         resolution=DebiasingResolution.HIRES,    # ~567 MB, NSIDE=256
+        bias_dat_path="/path/to/hires/bias.dat", # required for HIRES
     ),
 )
 ```
 
-The default ``ODConfig().weighting`` already includes a
-``NightlyDeweighting`` layer; override ``additional_layers`` only
-when you want to replace that pipeline rather than extend it.
+The default ``ODConfig().weighting`` already ends with the paper's nightly
+law for CCD-class rows, so no nightly layer is needed. A
+``NIGHTLY_DEWEIGHTING`` layer in ``additional_layers`` takes the place of
+the preset's own, in gap and scope (the two never both apply); a station
+rule alone leaves the preset's nightly law in place. The layer's
+`nightly_scheme` picks the law (`NightlyScheme.VFCC2017`, the default, or
+`NightlyScheme.FULL_BATCH`), a station rule's `sigma_scope` says whether its
+sigma applies to every row or only to rows that state one (`SigmaScope`), and
+`SigmaPolicy.REPLACE` makes a rule's sigma replace the stated one outright.
+`RejectionConfig` takes a `schedule` (`RejectionSchedule.WORST_FIRST` or
+`SIMULTANEOUS`) and a `max_rejected_rows`. The fit says what it used:
+`fit.weighting_used` (table, sigma policy, nightly law and scope) and the
+`weighting_table`, `sigma_policy`, `rejection` and `nightly_*` columns of the
+fit summary, so a result never has to be read back against the request.
+A debiasing resolution of `HIRES` needs its table path (`bias_dat_path`) and
+is refused by name without one.
 
 ## Convergence tolerance
 
 The default DC step-tolerance ($\Delta\mathbf{x}^\top \mathcal{N}\,\Delta\mathbf{x}$
-on the parameter update) is ``1e-5``, sigma-quality fits suitable for
-impact-risk and close-approach assessment. Loosen to ``1e-3`` for
-survey-grade speed:
+on the parameter update) is ``1e-10``, the engine's: the statistical
+``1e-5`` of the fit's own sigma polished to the noise floor, so that fits
+begun from different orbits end at the same one (about 3% more time on
+average). It suits impact-risk and close-approach assessment. Loosen to
+``1e-5`` or, for survey-grade speed, ``1e-3``:
 
 ```python
 cfg = ODConfig(convergence_tol=1e-3)
@@ -256,4 +333,4 @@ cfg = ODConfig(convergence_tol=1e-3)
 `fit_acceptable` requires convergence + positive-definite covariance +
 reduced $\chi^2$ + RMS + residual isotropy thresholds;
 `extrapolation_acceptable` adds arc-coverage and
-$\sigma_a / |a|$ gates for trustworthy forward propagation.
+$\sigma_a / \max(|a|, 1\,\mathrm{au})$ gates for trustworthy forward propagation.

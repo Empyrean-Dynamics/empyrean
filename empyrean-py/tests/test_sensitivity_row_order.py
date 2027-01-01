@@ -4,7 +4,7 @@ The engine returns a ``[6][n_params]`` observation Jacobian whose six rows are
 ``[range, RA, Dec, range-rate, RA-rate, Dec-rate]``, and every distribution
 layer marshals it through unreordered. None of them used to say so, and a
 consumer that read row 0 as RA got a range partial in AU instead of an RA
-partial in degrees — finite, plausible, and wrong in both observable and unit.
+partial in degrees: finite, plausible, and wrong in both observable and unit.
 
 The ``SENSITIVITY_ROW_*`` constants exist so nobody hand-indexes it. These
 tests pin their values (a rotation is a breaking change for every consumer and
@@ -70,7 +70,10 @@ def test_python_and_c_abi_agree_on_every_row() -> None:
     mirror of it. A layer that rotates alone is exactly the failure the
     original defect had no way to surface."""
     if not HEADER.is_file():
-        pytest.skip(f"generated C header not present at {HEADER} (installed-wheel run)")
+        pytest.fail(
+            f"generated C header not present at {HEADER}: run from a repository checkout",
+            pytrace=False,
+        )
     text = HEADER.read_text(encoding="utf-8")
     for name, (constant, _) in CONTRACT.items():
         define = f"EMPYREAN_SENSITIVITY_ROW_{name}"

@@ -15,7 +15,7 @@
 //! let ctx = Context::from_data_dir(None)?;
 //! let batch = empyrean::query_sbdb(&["99942"], None)?;
 //!
-//! // 2031-07 — well past the 2029-04 deep flyby.
+//! // 2031-07, well past the 2029-04 deep flyby.
 //! let end_epoch = Epoch::from_mjd_tdb(63000.0);
 //! let methods = vec![
 //!     UncertaintyMethod::FirstOrder,
@@ -48,12 +48,13 @@
 //! - Monte-Carlo diverges from both → tail probabilities matter;
 //!   report the MC value.
 //!
-//! For close-encounter geometry interpretation (Öpik / Valsecchi
-//! axes, gravitational focusing, the impact criterion
+//! For close-encounter geometry interpretation (the Kizner
+//! \\((B\\cdot T, B\\cdot R)\\) axes, gravitational focusing, the impact criterion
 //! \\(|B| < R_\\mathrm{eff}\\)), see [`BPlane`].
 
 use crate::context::Context;
 use crate::coordinate::Origin;
+use crate::encounter::PlaneRefusal;
 use crate::error::{Error, Result};
 use crate::orbit::Orbit;
 use crate::propagate::UncertaintyMethod;
@@ -62,11 +63,11 @@ use std::ffi::CStr;
 /// One impact-probability record produced by a single
 /// [`UncertaintyMethod`] propagation.
 ///
-/// All distances are denominated in both AU and km as the field
+/// All distances are denominated in both au and km as the field
 /// names indicate. Method-specific fields (`ip_second_order`,
 /// `ip_agm`, `ip_mc`, `mc_n_samples`, `mc_n_impacts`) carry
 /// `f64::NAN` / 0 sentinels for rows where the producing method
-/// didn't compute them — e.g. Monte-Carlo sample counts are 0 on a
+/// didn't compute them, e.g. Monte-Carlo sample counts are 0 on a
 /// linear-method row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImpactProbability {
@@ -81,22 +82,26 @@ pub struct ImpactProbability {
     /// Epoch of closest approach.
     pub epoch: crate::Epoch,
     /// Closest-approach geocentric (or body-centric) distance at the
-    /// nominal trajectory (AU).
+    /// nominal trajectory (au).
     pub miss_distance_au: f64,
     /// Closest-approach distance (km).
     pub miss_distance_km: f64,
-    /// Body radius inflated for atmospheric capture — what IP is
-    /// computed against (AU).
+    /// The body's physical radius (au), not the gravitationally focused
+    /// radius. The impact probability is computed against the focused
+    /// radius, which [`BPlane::effective_radius_km`] reports.
     pub effective_radius_au: f64,
-    /// Effective capture radius (km).
+    /// The body's physical radius (km); see
+    /// [`effective_radius_au`](Self::effective_radius_au).
     pub effective_radius_km: f64,
-    /// 1σ uncertainty along the miss-distance direction, linearised (AU).
+    /// 1σ uncertainty along the miss-distance direction, linearised (au).
     pub sigma_distance_au: f64,
     /// 1σ uncertainty along the miss-distance direction, linearised (km).
     pub sigma_distance_km: f64,
-    /// Linear (Φ Σ Φᵀ-mapped) impact probability.
+    /// Linear (Φ Σ Φᵀ-mapped) impact probability. It is the linear
+    /// probability on every row, a sigma-point row included: that method's
+    /// own probability is [`ip_sigma_point`](Self::ip_sigma_point).
     pub ip_linear: f64,
-    /// Encounter relative velocity (AU/day).
+    /// Encounter relative velocity (au/day).
     pub relative_velocity_au_day: f64,
     /// Park-Scheeres second-order Gaussian IP. NaN when the producing
     /// method was first-order only.
@@ -127,16 +132,22 @@ pub struct ImpactProbability {
     /// Altitude of the closest-approach point above the reference
     /// ellipsoid (km). NaN when unavailable.
     pub impact_altitude_km: f64,
-    /// Half-width of the 95% binomial (normal-approximation) confidence
-    /// interval on `ip_mc`: \\(1.96\sqrt{p(1-p)/n}\\). The interval is
-    /// `ip_mc ± mc_confidence_interval`. NaN on non-MC rows.
-    pub mc_confidence_interval: f64,
-    /// Second-order corrected mean miss distance (AU),
+    /// Lower bound of the engine's two-sided 95% confidence interval on
+    /// the probability of impact given a resolved draw, the quantity
+    /// `ip_mc` estimates. It covers sampling error only and is not
+    /// symmetric about `ip_mc`: it is exactly `0` when no draw impacted.
+    /// NaN when the producing method was not Monte Carlo.
+    pub mc_interval_lo: f64,
+    /// Upper bound of the interval whose lower bound is
+    /// `mc_interval_lo`: exactly `1` when every resolved draw impacted.
+    /// NaN when the producing method was not Monte Carlo.
+    pub mc_interval_hi: f64,
+    /// Second-order corrected mean miss distance (au),
     /// \\(\mu_d = d_0 + \tfrac{1}{2}\mathrm{Tr}(H_d \Sigma_0)\\). On
     /// Monte-Carlo rows carries the sample-mean miss distance instead.
     /// NaN when the producing method computed neither.
     pub mean_distance_second_order_au: f64,
-    /// Second-order corrected 1σ miss-distance uncertainty (AU). NaN
+    /// Second-order corrected 1σ miss-distance uncertainty (au). NaN
     /// when the producing method carried no second-order derivatives.
     pub sigma_distance_second_order_au: f64,
     /// Skewness \\(\gamma_1\\) of the miss-distance distribution under
@@ -157,18 +168,73 @@ pub struct ImpactProbability {
     /// Gaussian-mixture IP refinement. 0 when the refinement did not run
     /// (matches `ip_agm` = NaN).
     pub agm_components: u64,
+    /// The sigma-point method's own impact probability: the bivariate
+    /// normal over the focused disc under the sigma-point moment on the
+    /// b-plane. NaN on every row of another method, and on a sigma-point row
+    /// the engine refused one for. [`ip_linear`](Self::ip_linear) is always
+    /// the linear probability, never this one.
+    pub ip_sigma_point: f64,
+}
+
+/// Whether a B-plane row carries its uncertainty.
+///
+/// Every row states it, so a consumer reading `cov_b_plane` never has to
+/// infer from NaN whether the covariance is missing because the orbit
+/// declared none or because the engine withheld it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BPlaneUncertaintyStatus {
+    /// The plane's covariance and ellipse are delivered.
+    Delivered,
+    /// The orbit declared no covariance, so the row carries the nominal
+    /// encounter only: [`Context::compute_b_planes`] answers for such an orbit
+    /// with its nominal plane (an impact probability, which needs a
+    /// covariance, is refused for it by
+    /// [`Context::compute_impact_probabilities`]).
+    NoCovarianceDeclared,
+    /// The orbit carries a covariance but the engine delivered no plane
+    /// uncertainty for this row; the covariance and ellipse fields are
+    /// NaN.
+    Withheld,
+}
+
+impl BPlaneUncertaintyStatus {
+    pub(crate) fn from_ffi(code: u8) -> Result<Self> {
+        match code {
+            empyrean_sys::EMPYREAN_BPLANE_UNCERTAINTY_DELIVERED => Ok(Self::Delivered),
+            empyrean_sys::EMPYREAN_BPLANE_UNCERTAINTY_NO_COVARIANCE_DECLARED => {
+                Ok(Self::NoCovarianceDeclared)
+            }
+            empyrean_sys::EMPYREAN_BPLANE_UNCERTAINTY_WITHHELD => Ok(Self::Withheld),
+            other => Err(Error::invalid_input(format!(
+                "C ABI returned unknown B-plane uncertainty status {other}"
+            ))),
+        }
+    }
+
+    /// The stable lowercase name: `"delivered"`, `"no_covariance_declared"`
+    /// or `"withheld"`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::NoCovarianceDeclared => "no_covariance_declared",
+            Self::Withheld => "withheld",
+        }
+    }
 }
 
 /// One B-plane breakdown for a single close approach.
 ///
-/// The B-plane is the encounter plane perpendicular to the hyperbolic
-/// excess-velocity vector. Coordinates are reported in the canonical
-/// Öpik / Valsecchi frame: the **T axis** points along the projection
-/// of the planet's heliocentric velocity onto the B-plane, and the
-/// **R axis** completes a right-handed frame with the inbound
-/// asymptote of the encounter. `B·T` controls the along-track
-/// encounter geometry (and the resonant-return / keyhole structure);
-/// `B·R` controls the cross-track miss component.
+/// The B-plane is the encounter plane perpendicular to the incoming
+/// asymptote. Coordinates follow Kizner's \\((B\\cdot T, B\\cdot R)\\)
+/// convention with the handedness JPL documents for Horizons: the **T axis**
+/// lies in the ecliptic J2000 plane, toward decreasing celestial
+/// longitude; the **R axis** points toward decreasing celestial latitude
+/// (south); the **S axis** runs along the incoming asymptote, and the B
+/// vector is where the asymptote pierces the plane. This is not the
+/// \\((\\xi, \\zeta)\\) target-plane frame of Öpik's theory, whose axes are
+/// set by the planet's heliocentric velocity. `B·T` and `B·R` are the
+/// two coordinates of the miss in that frame.
 ///
 /// # Impact criterion and gravitational focusing
 ///
@@ -204,22 +270,30 @@ pub struct ImpactProbability {
 /// reach for the second-order or sample-based methods.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BPlane {
+    /// Identifier of the orbit this plane belongs to, as passed in with
+    /// the input orbits.
+    pub orbit_id: String,
+    /// Whether this row's uncertainty is delivered. See
+    /// [`BPlaneUncertaintyStatus`].
+    pub uncertainty_status: BPlaneUncertaintyStatus,
     /// Method that produced this record.
     pub method: UncertaintyMethod,
     /// Body the encounter is relative to.
     pub body: Origin,
     /// Epoch of closest approach.
     pub epoch: crate::Epoch,
-    /// `B · T` — along-track encounter coordinate (km).
+    /// `B · T`: along-track encounter coordinate (km).
     pub b_dot_t_km: f64,
-    /// `B · R` — cross-track encounter coordinate (km).
+    /// `B · R`: cross-track encounter coordinate (km).
     pub b_dot_r_km: f64,
     /// Magnitude of the B vector (km).
     pub b_mag_km: f64,
     /// Hyperbolic-excess velocity v∞ at the encounter (km/s).
     pub v_inf_km_s: f64,
-    /// Body capture radius inflated for gravitational focusing (km) —
-    /// `R_eff² = R² (1 + v_esc² / v_inf²)`.
+    /// The radius the miss is compared against (km). On the asymptotic
+    /// plane it is the effective radius, the body radius inflated for
+    /// gravitational focusing, `R_eff² = R² (1 + v_esc² / v_inf²)`; on a
+    /// periapsis plane it is the physical radius.
     pub effective_radius_km: f64,
     /// Geometric body radius (km).
     pub body_radius_km: f64,
@@ -234,6 +308,188 @@ pub struct BPlane {
     pub ellipse_angle_rad: f64,
     /// Linear (Φ Σ Φᵀ-mapped) impact probability for this encounter.
     pub ip_linear: f64,
+    /// Why the plane carries no uncertainty, or `None` when its uncertainty
+    /// is delivered. An orbit that declares no covariance delivers its
+    /// nominal plane with [`PlaneRefusalKind::NoCovarianceDeclared`] here and
+    /// every uncertainty field NaN, never zero.
+    ///
+    /// [`PlaneRefusalKind::NoCovarianceDeclared`]: crate::PlaneRefusalKind::NoCovarianceDeclared
+    pub plane_refusal: Option<PlaneRefusal>,
+}
+
+/// A typed warning and the method whose run raised it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodWarning {
+    /// The method whose propagation raised the warning.
+    pub method: UncertaintyMethod,
+    /// The warning, exactly as [`Context::propagate`](crate::Context::propagate)
+    /// delivers it.
+    pub warning: crate::PropagationWarning,
+}
+
+/// What one `Auto` method of an impact or B-plane call decided, in the
+/// vocabulary [`Context::propagate`](crate::Context::propagate) delivers it:
+/// each orbit's [`AutoDecision`](crate::AutoDecision) and the
+/// [`AutoRowBasis`](crate::AutoRowBasis) of the row the call asked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodAuto {
+    /// The `Auto` method whose run this states.
+    pub method: UncertaintyMethod,
+    /// What `Auto` decided, one entry per input orbit in input order, exactly
+    /// as [`PropagationResult::auto_decisions`](crate::PropagationResult)
+    /// delivers it. Where `Auto` states the destruction probability: a row
+    /// climbed to Monte Carlo past an encounter that may have destroyed the
+    /// object names it in [`row_bases`](Self::row_bases).
+    pub decisions: Vec<Option<crate::AutoDecision>>,
+    /// Why the row of each input orbit carries the rung it does, one entry per
+    /// input orbit in input order (the call asks one epoch, so each orbit has
+    /// one row), exactly as
+    /// [`PropagatedState::auto_basis`](crate::PropagatedState) delivers it.
+    pub row_bases: Vec<Option<crate::AutoRowBasis>>,
+}
+
+macro_rules! rows_with_warnings {
+    ($(#[$meta:meta])* $name:ident, $row:ty) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct $name {
+            /// The rows, in the engine's order (method by method).
+            pub rows: Vec<$row>,
+            /// Every typed warning the methods' runs raised, each with the
+            /// method that raised it, in the engine's order. Empty when the
+            /// runs raised none.
+            pub warnings: Vec<MethodWarning>,
+            /// What `Auto` decided, one entry per method of the call that was
+            /// `Auto`, in the order of the call's methods. Empty when no
+            /// method was `Auto`: under an explicit method the engine states
+            /// no decision and no basis, and says so by delivering none.
+            pub auto: Vec<MethodAuto>,
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = [$row];
+            fn deref(&self) -> &[$row] {
+                &self.rows
+            }
+        }
+
+        impl IntoIterator for $name {
+            type Item = $row;
+            type IntoIter = std::vec::IntoIter<$row>;
+            fn into_iter(self) -> Self::IntoIter {
+                self.rows.into_iter()
+            }
+        }
+
+        impl<'a> IntoIterator for &'a $name {
+            type Item = &'a $row;
+            type IntoIter = std::slice::Iter<'a, $row>;
+            fn into_iter(self) -> Self::IntoIter {
+                self.rows.iter()
+            }
+        }
+    };
+}
+
+rows_with_warnings! {
+    /// The impact probabilities of [`Context::compute_impact_probabilities`]
+    /// beside the warnings its runs raised.
+    ImpactProbabilities, ImpactProbability
+}
+
+rows_with_warnings! {
+    /// The B-planes of [`Context::compute_b_planes`] beside the warnings its
+    /// runs raised.
+    BPlanes, BPlane
+}
+
+/// Read the warnings an impact or B-plane result owns, each with its method.
+fn read_method_warnings(
+    warnings: *const empyrean_sys::EmpyreanPropagationWarning,
+    tags: *const u8,
+    n: usize,
+    request: crate::TimeScale,
+) -> Result<Vec<MethodWarning>> {
+    let ws = crate::warnings::read_warnings(warnings, n, request)?;
+    if ws.is_empty() {
+        return Ok(Vec::new());
+    }
+    if tags.is_null() {
+        return Err(Error::invalid_input(
+            "C ABI returned warnings without their method tags",
+        ));
+    }
+    let tags = unsafe { std::slice::from_raw_parts(tags, n) };
+    Ok(ws
+        .into_iter()
+        .zip(tags)
+        .map(|(warning, tag)| MethodWarning {
+            method: method_from_tag(*tag),
+            warning,
+        })
+        .collect())
+}
+
+/// Read what `Auto` decided from an impact or B-plane result: the C arrays
+/// run method by method, `num_orbits` entries to a method, in input order, so
+/// entry `k` is input orbit `k % num_orbits` under the tag at `k`.
+#[allow(clippy::too_many_arguments)]
+fn read_method_auto(
+    decisions: *const empyrean_sys::EmpyreanAutoDecision,
+    n_decisions: usize,
+    decision_tags: *const u8,
+    bases: *const empyrean_sys::EmpyreanAutoRowBasis,
+    n_bases: usize,
+    basis_tags: *const u8,
+    num_orbits: usize,
+    request: crate::TimeScale,
+) -> Result<Vec<MethodAuto>> {
+    if n_decisions == 0 && n_bases == 0 {
+        return Ok(Vec::new());
+    }
+    if decisions.is_null()
+        || bases.is_null()
+        || decision_tags.is_null()
+        || basis_tags.is_null()
+        || n_decisions != n_bases
+        || num_orbits == 0
+        || !n_decisions.is_multiple_of(num_orbits)
+    {
+        return Err(Error::invalid_input(format!(
+            "C ABI returned {n_decisions} Auto decisions and {n_bases} row bases for {num_orbits} orbits"
+        )));
+    }
+    let decisions = unsafe { std::slice::from_raw_parts(decisions, n_decisions) };
+    let bases = unsafe { std::slice::from_raw_parts(bases, n_bases) };
+    let decision_tags = unsafe { std::slice::from_raw_parts(decision_tags, n_decisions) };
+    let basis_tags = unsafe { std::slice::from_raw_parts(basis_tags, n_bases) };
+    let mut out = Vec::with_capacity(n_decisions / num_orbits);
+    for block in 0..n_decisions / num_orbits {
+        let range = block * num_orbits..(block + 1) * num_orbits;
+        let tag = decision_tags[range.start];
+        if decision_tags[range.clone()]
+            .iter()
+            .chain(&basis_tags[range.clone()])
+            .any(|t| *t != tag)
+        {
+            return Err(Error::invalid_input(format!(
+                "C ABI returned Auto statements whose method tags change inside the block of {num_orbits} orbits at {}",
+                range.start
+            )));
+        }
+        out.push(MethodAuto {
+            method: method_from_tag(tag),
+            decisions: decisions[range.clone()]
+                .iter()
+                .map(|d| crate::AutoDecision::from_ffi(d, request))
+                .collect::<Result<_>>()?,
+            row_bases: bases[range]
+                .iter()
+                .map(|b| crate::AutoRowBasis::from_ffi(b, request))
+                .collect::<Result<_>>()?,
+        });
+    }
+    Ok(out)
 }
 
 fn method_from_tag(tag: u8) -> UncertaintyMethod {
@@ -244,12 +500,12 @@ fn method_from_tag(tag: u8) -> UncertaintyMethod {
         3 => UncertaintyMethod::monte_carlo(1000),
         // Tag 4 = Auto (adaptive per-CA-window regime selection). Without
         // this arm, Auto IP / B-plane results were silently relabelled
-        // FirstOrder on readback — the IP value was correct but the
+        // FirstOrder on readback; the IP value was correct but the
         // reported method was wrong.
         4 => UncertaintyMethod::auto(),
         // Tag 5 = GaussianMixture (AGM). Without this arm, a mixture IP /
         // B-plane row was silently relabelled FirstOrder on readback (the
-        // `ip_agm` value was correct but the reported method was wrong) —
+        // `ip_agm` value was correct but the reported method was wrong),
         // the same mislabel the Auto arm above fixes.
         5 => UncertaintyMethod::gaussian_mixture(),
         _ => UncertaintyMethod::FirstOrder,
@@ -278,19 +534,73 @@ impl Context {
     /// engine ships ephemerides for: Mercury, Venus, Earth, Moon,
     /// Mars, Jupiter, Saturn, Uranus, Neptune, and Pluto (gas-giant
     /// barycenters as a proxy for the planet, since DE440 ships only
-    /// the barycenter). The Sun is intentionally excluded — IP against
+    /// the barycenter). The Sun is intentionally excluded: IP against
     /// the Sun is not meaningful at the wrapper API level.
     ///
     /// For planetary-defense work, the typical filter is
     /// `&[Origin::EARTH, Origin::MOON]`; for spacecraft mission
     /// analysis, target the body of interest plus its primary.
+    ///
+    /// # Errors
+    ///
+    /// An orbit the engine refuses or cannot fly has no events, so its
+    /// missing rows would read as "no impact risk". Each method's run is
+    /// read before any row: when any orbit of it failed, the call returns
+    /// an [`Error`](crate::Error) whose message names every failed orbit by
+    /// its `orbit_id` with the engine's reason, whose
+    /// [`orbit_index`](crate::Error::orbit_index) and
+    /// [`orbit_id`](crate::Error::orbit_id) place the first of them, and
+    /// whose [`code`](crate::Error::code) is `-1` for a refused input (an
+    /// orbit whose state sits on a perturber's own ephemeris and declares a
+    /// covariance the SPK substitution cannot transport, a malformed
+    /// declared joint) and `-4` for a flight that could not be carried
+    /// through. An orbit that propagated and met no encounter is not a
+    /// failure: it has no row, and that absence means no qualifying close
+    /// approach.
+    ///
+    /// An impact probability is the share of an orbit's uncertainty that
+    /// meets the body, so an orbit that declares no covariance has none. A
+    /// batch holding any such orbit is refused before anything flies, under
+    /// every method: the error's [`code`](crate::Error::code) is `-1`, its
+    /// message names every such orbit by its `orbit_id`, and its
+    /// [`orbit_index`](crate::Error::orbit_index) and
+    /// [`orbit_id`](crate::Error::orbit_id) place the first. Use
+    /// [`Self::compute_b_planes`] for such an orbit's nominal close approach.
+    ///
+    /// A close approach or an impact of any orbit that the run formed no record
+    /// for would read as "no close approach", so the call refuses it too, with
+    /// no row: the message names every such encounter by its `orbit_id`, body,
+    /// epoch and event, and the error places the first. Under Monte Carlo an
+    /// orbit whose declared covariance the engine refuses as the source of its
+    /// draws (a coordinate declared exactly known, say) has no member and no
+    /// record, and the call refuses it first, even when it meets no body. The
+    /// [`code`](crate::Error::code) is the cause's category: `-1` for a
+    /// covariance the engine refused as an input or an impact stated under a
+    /// capture (which [`Context::propagate`](Context::propagate)
+    /// delivers), `-4` when the flight or the ensemble failed. A repeated
+    /// `orbit_id` is refused with `-1`. A failure of the call itself takes its
+    /// own category: `-1` for a refused input (an empty request), `-2` for data
+    /// the context does not carry, `-4` for a flight that did not converge.
+    ///
+    /// The call takes no integrator settings: it flies the engine's own
+    /// tolerance, `1e-9`, not the `1e-7` an unset `epsilon` means in
+    /// [`Context::propagate`](Context::propagate).
+    ///
+    /// # What `Auto` decided
+    ///
+    /// For every method of the call that is
+    /// [`UncertaintyMethod::Auto`], [`ImpactProbabilities::auto`] carries a
+    /// [`MethodAuto`]: each orbit's decision and the basis of its row, as
+    /// [`Context::propagate`](crate::Context::propagate) delivers them. Where
+    /// `Auto` states the destruction probability, it is there and not among
+    /// the warnings. The list is empty when no method was `Auto`.
     pub fn compute_impact_probabilities(
         &self,
         orbits: &[Orbit],
         end_epoch: crate::Epoch,
         methods: &[UncertaintyMethod],
         body_filter: &[Origin],
-    ) -> Result<Vec<ImpactProbability>> {
+    ) -> Result<ImpactProbabilities> {
         let end_mjd_tdb = end_epoch.mjd_tdb()?;
         let mut _orbit_keep: Vec<crate::orbit::OrbitFfiKeep> = Vec::with_capacity(orbits.len());
         let ffi_orbits: Vec<_> = orbits
@@ -306,6 +616,15 @@ impl Context {
         let mut ffi_result = empyrean_sys::EmpyreanImpactProbabilitiesResult {
             records: std::ptr::null_mut(),
             num_records: 0,
+            warnings: std::ptr::null_mut(),
+            num_warnings: 0,
+            warning_method_tags: std::ptr::null_mut(),
+            auto_decisions: std::ptr::null_mut(),
+            num_auto_decisions: 0,
+            auto_decision_method_tags: std::ptr::null_mut(),
+            auto_row_bases: std::ptr::null_mut(),
+            num_auto_row_bases: 0,
+            auto_row_basis_method_tags: std::ptr::null_mut(),
         };
         let code = unsafe {
             empyrean_sys::empyrean_compute_impact_probabilities(
@@ -365,18 +684,40 @@ impl Context {
                     impact_latitude_deg: rec.impact_latitude_deg,
                     impact_longitude_deg: rec.impact_longitude_deg,
                     impact_altitude_km: rec.impact_altitude_km,
-                    mc_confidence_interval: rec.mc_confidence_interval,
+                    mc_interval_lo: rec.mc_interval_lo,
+                    mc_interval_hi: rec.mc_interval_hi,
                     mean_distance_second_order_au: rec.mean_distance_second_order_au,
                     sigma_distance_second_order_au: rec.sigma_distance_second_order_au,
                     skewness: rec.skewness,
                     gradient: rec.gradient,
                     distance_hessian: rec.distance_hessian,
                     agm_components: rec.agm_components,
+                    ip_sigma_point: rec.ip_sigma_point,
                 });
             }
         }
+        let warnings = read_method_warnings(
+            ffi_result.warnings,
+            ffi_result.warning_method_tags,
+            ffi_result.num_warnings,
+            end_epoch.scale(),
+        );
+        let auto = read_method_auto(
+            ffi_result.auto_decisions,
+            ffi_result.num_auto_decisions,
+            ffi_result.auto_decision_method_tags,
+            ffi_result.auto_row_bases,
+            ffi_result.num_auto_row_bases,
+            ffi_result.auto_row_basis_method_tags,
+            orbits.len(),
+            end_epoch.scale(),
+        );
         unsafe { empyrean_sys::empyrean_compute_impact_probabilities_result_free(&mut ffi_result) };
-        Ok(out)
+        Ok(ImpactProbabilities {
+            rows: out,
+            warnings: warnings?,
+            auto: auto?,
+        })
     }
 
     /// Compute the B-plane geometry breakdown for every close
@@ -384,16 +725,39 @@ impl Context {
     /// [`UncertaintyMethod`].
     ///
     /// `body_filter` follows the same convention as
-    /// [`Self::compute_impact_probabilities`] — pass an empty slice to
+    /// [`Self::compute_impact_probabilities`]: pass an empty slice to
     /// monitor every solid body, or a specific subset (typically
     /// `&[Origin::EARTH]` for planetary-defense work).
+    ///
+    /// # Errors
+    ///
+    /// Exactly as [`Self::compute_impact_probabilities`]: a run with any
+    /// failed orbit returns no row and an error naming every failed orbit
+    /// by its `orbit_id` with the engine's reason, code `-1` for a refused
+    /// input and `-4` for a flight that could not be carried through. An
+    /// orbit that propagated and met no close approach is not a failure: it
+    /// has no row, and that absence means no close approach. A close approach
+    /// whose record withholds its plane refuses the call too, rather than
+    /// returning a row without a plane, and so does a periapsis or an impact
+    /// the run formed no record for (the message names every such encounter by
+    /// its `orbit_id`, body, epoch and event; code `-1` where the engine
+    /// refused the orbit's declared covariance as an input, `-4` where the
+    /// flight or the ensemble failed). An orbit that declares no covariance is not refused: its row is
+    /// the nominal close approach. The call takes no integrator settings: it
+    /// flies the engine's own tolerance, `1e-9`, not the `1e-7` an unset
+    /// `epsilon` means in
+    /// [`Context::propagate`](Context::propagate).
+    ///
+    /// # What `Auto` decided
+    ///
+    /// As for [`Self::compute_impact_probabilities`]: [`BPlanes::auto`].
     pub fn compute_b_planes(
         &self,
         orbits: &[Orbit],
         end_epoch: crate::Epoch,
         methods: &[UncertaintyMethod],
         body_filter: &[Origin],
-    ) -> Result<Vec<BPlane>> {
+    ) -> Result<BPlanes> {
         let end_mjd_tdb = end_epoch.mjd_tdb()?;
         let mut _orbit_keep: Vec<crate::orbit::OrbitFfiKeep> = Vec::with_capacity(orbits.len());
         let ffi_orbits: Vec<_> = orbits
@@ -409,6 +773,15 @@ impl Context {
         let mut ffi_result = empyrean_sys::EmpyreanBPlanesResult {
             records: std::ptr::null_mut(),
             num_records: 0,
+            warnings: std::ptr::null_mut(),
+            num_warnings: 0,
+            warning_method_tags: std::ptr::null_mut(),
+            auto_decisions: std::ptr::null_mut(),
+            num_auto_decisions: 0,
+            auto_decision_method_tags: std::ptr::null_mut(),
+            auto_row_bases: std::ptr::null_mut(),
+            num_auto_row_bases: 0,
+            auto_row_basis_method_tags: std::ptr::null_mut(),
         };
         let code = unsafe {
             empyrean_sys::empyrean_compute_b_planes(
@@ -443,6 +816,8 @@ impl Context {
                     ))
                 })?;
                 out.push(BPlane {
+                    orbit_id: unsafe { cstr_to_string(rec.orbit_id) },
+                    uncertainty_status: BPlaneUncertaintyStatus::from_ffi(rec.uncertainty_status)?,
                     method: method_from_tag(rec.method_tag),
                     body,
                     // Engine-found close-approach instant, returned in the
@@ -460,10 +835,35 @@ impl Context {
                     semi_minor_3sig_km: rec.semi_minor_3sig_km,
                     ellipse_angle_rad: rec.ellipse_angle_rad,
                     ip_linear: rec.ip_linear,
+                    plane_refusal: PlaneRefusal::from_ffi(
+                        rec.plane_refusal,
+                        rec.plane_disc_refusal,
+                        rec.plane_refusal_message,
+                    )?,
                 });
             }
         }
+        let warnings = read_method_warnings(
+            ffi_result.warnings,
+            ffi_result.warning_method_tags,
+            ffi_result.num_warnings,
+            end_epoch.scale(),
+        );
+        let auto = read_method_auto(
+            ffi_result.auto_decisions,
+            ffi_result.num_auto_decisions,
+            ffi_result.auto_decision_method_tags,
+            ffi_result.auto_row_bases,
+            ffi_result.num_auto_row_bases,
+            ffi_result.auto_row_basis_method_tags,
+            orbits.len(),
+            end_epoch.scale(),
+        );
         unsafe { empyrean_sys::empyrean_compute_b_planes_result_free(&mut ffi_result) };
-        Ok(out)
+        Ok(BPlanes {
+            rows: out,
+            warnings: warnings?,
+            auto: auto?,
+        })
     }
 }

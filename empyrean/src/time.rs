@@ -2,7 +2,7 @@
 //!
 //! Native (no astropy required) round-trip via villeneuve's leap-second
 //! table and the full periodic Fairhead & Bretagnon (1990) TDB-TT
-//! series — the annual term is carried, not truncated away.
+//! series: the annual term is carried, not truncated away.
 
 use std::ffi::{CStr, CString};
 
@@ -99,18 +99,13 @@ impl Epoch {
 
     /// Return the MJD value converted to TDB.
     ///
-    /// No-op when the epoch is already TDB; otherwise round-trips
-    /// through the wrapper's ISO conversion path (nanosecond-precision
-    /// formatting, so the round trip is not the precision limiter) so
-    /// the leap-second table and the periodic TDB-TT series are applied
-    /// consistently.
+    /// No-op when the epoch is already TDB; otherwise the numeric
+    /// conversion [`mjd_to_mjd`], so the leap-second table and the
+    /// periodic TDB-TT series are applied with no text formed on the way.
     pub fn mjd_tdb(&self) -> Result<f64> {
         match self.scale {
             TimeScale::TDB => Ok(self.mjd),
-            TimeScale::UTC => {
-                let iso = mjd_to_iso(self.mjd, TimeScale::UTC)?;
-                iso_to_mjd(&iso, TimeScale::TDB)
-            }
+            TimeScale::UTC => mjd_to_mjd(self.mjd, TimeScale::UTC, TimeScale::TDB),
         }
     }
 
@@ -118,10 +113,7 @@ impl Epoch {
     pub fn mjd_utc(&self) -> Result<f64> {
         match self.scale {
             TimeScale::UTC => Ok(self.mjd),
-            TimeScale::TDB => {
-                let iso = mjd_to_iso(self.mjd, TimeScale::TDB)?;
-                iso_to_mjd(&iso, TimeScale::UTC)
-            }
+            TimeScale::TDB => mjd_to_mjd(self.mjd, TimeScale::TDB, TimeScale::UTC),
         }
     }
 
@@ -229,6 +221,30 @@ pub fn mjd_to_iso(mjd: f64, scale: TimeScale) -> Result<String> {
     Ok(cstr.to_string_lossy().into_owned())
 }
 
+/// Convert an MJD value from one time scale to another, numerically.
+///
+/// The two stamps are numbers end to end: nothing is formatted to text
+/// and parsed back. Same-scale pairs validate the stamp (finite) and
+/// return it unchanged. A non-finite stamp is refused by name.
+///
+/// # Examples
+///
+/// ```no_run
+/// use empyrean::time::{mjd_to_mjd, TimeScale};
+/// let tdb = mjd_to_mjd(60523.0, TimeScale::UTC, TimeScale::TDB)?;
+/// assert!(tdb > 60523.0);
+/// # Ok::<(), empyrean::Error>(())
+/// ```
+pub fn mjd_to_mjd(mjd: f64, from: TimeScale, to: TimeScale) -> Result<f64> {
+    crate::context::ensure_engine_loaded()?;
+    let mut out = 0.0f64;
+    let code = unsafe { empyrean_sys::empyrean_mjd_to_mjd(mjd, from as i32, to as i32, &mut out) };
+    if code != 0 {
+        return Err(Error::capture(code));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +277,52 @@ mod tests {
         let same = e.to_scale(TimeScale::UTC).unwrap();
         assert_eq!(same.scale(), TimeScale::UTC);
         assert_eq!(same.mjd(), 60000.123456789);
+    }
+
+    /// The numeric conversion agrees with the ISO route to well under a
+    /// microsecond and round-trips, and a same-scale pair is exact. The
+    /// engine is loaded through the C ABI, so this needs the library the
+    /// test suite already builds against.
+    #[test]
+    fn numeric_conversion_agrees_with_the_iso_route_and_round_trips() {
+        for mjd in [51544.5, 57023.25, 60000.123456789, 60523.0, 61000.75] {
+            let numeric = mjd_to_mjd(mjd, TimeScale::UTC, TimeScale::TDB).unwrap();
+            let iso = mjd_to_iso(mjd, TimeScale::UTC).unwrap();
+            let via_text = iso_to_mjd(&iso, TimeScale::TDB).unwrap();
+            assert!(
+                (numeric - via_text).abs() < 1e-11,
+                "numeric {numeric} vs text {via_text} at {mjd}"
+            );
+            let back = mjd_to_mjd(numeric, TimeScale::TDB, TimeScale::UTC).unwrap();
+            assert!((back - mjd).abs() < 1e-11, "round trip {back} vs {mjd}");
+            assert_eq!(
+                mjd_to_mjd(mjd, TimeScale::UTC, TimeScale::UTC).unwrap(),
+                mjd
+            );
+        }
+    }
+
+    /// A non-finite stamp is refused by name, in every direction.
+    #[test]
+    fn numeric_conversion_refuses_a_non_finite_stamp() {
+        for (from, to) in [
+            (TimeScale::UTC, TimeScale::TDB),
+            (TimeScale::TDB, TimeScale::UTC),
+            (TimeScale::UTC, TimeScale::UTC),
+        ] {
+            assert!(mjd_to_mjd(f64::NAN, from, to).is_err());
+            assert!(mjd_to_mjd(f64::INFINITY, from, to).is_err());
+        }
+    }
+
+    /// The conversion forms no text: a far-future instant converts
+    /// numerically and round trips.
+    #[test]
+    fn numeric_conversion_needs_no_text_form() {
+        let mjd = 3_000_000.0;
+        let tdb = mjd_to_mjd(mjd, TimeScale::UTC, TimeScale::TDB).unwrap();
+        assert!(tdb > mjd);
+        let back = mjd_to_mjd(tdb, TimeScale::TDB, TimeScale::UTC).unwrap();
+        assert!((back - mjd).abs() < 1e-9, "{back}");
     }
 }

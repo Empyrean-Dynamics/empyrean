@@ -1,4 +1,4 @@
-//! Parquet row source — one record batch resident at a time.
+//! Parquet row source, one record batch resident at a time.
 
 use std::path::{Path, PathBuf};
 
@@ -90,7 +90,7 @@ impl RowSource for ParquetSource {
     }
 }
 
-/// Exact row count from the Parquet footer — no page is decoded.
+/// Exact row count from the Parquet footer, no page is decoded.
 pub fn row_count(path: &Path) -> Result<u64, ShowError> {
     let file = std::fs::File::open(path).map_err(|e| ShowError::io(path, "open", e))?;
     let reader = SerializedFileReader::new(file)
@@ -132,8 +132,8 @@ fn cell_at(
         D::Utf8 => Cell::Text(array.as_string::<i32>().value(row).to_string()),
         D::LargeUtf8 => Cell::Text(array.as_string::<i64>().value(row).to_string()),
         D::Utf8View => Cell::Text(array.as_string_view().value(row).to_string()),
-        // A list column — the packed covariance triangle `cov_tri` is the
-        // one in the 0.11.0 orbit wire — renders as a compact bracketed
+        // A list column (the packed covariance triangle `cov_tri` is the
+        // one in the 0.11.0 orbit wire) renders as a compact bracketed
         // cell, the same shape the JSON source gives a nested array. It is
         // shown, never dropped: the atomic joint stays visible in `show`.
         D::List(_) | D::LargeList(_) | D::FixedSizeList(_, _) => {

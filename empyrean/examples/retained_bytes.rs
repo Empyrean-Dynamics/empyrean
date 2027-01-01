@@ -1,4 +1,4 @@
-//! What a propagation result retains after its states have been read —
+//! What a propagation result retains after its states have been read:
 //! the measurement behind the per-(orbit, epoch) figures documented on
 //! [`PropagationResult::into_states`](empyrean::propagate::PropagationResult::into_states).
 //!
@@ -22,12 +22,12 @@
 //!
 //! **One phase per process, deliberately.** Running both in one process
 //! lets the first phase's freed pages back the second phase's
-//! allocations, so the second reads far below what it costs — that
+//! allocations, so the second reads far below what it costs; that
 //! aliasing swung an earlier single-process version of this harness by
 //! 40% between runs. Requires a data directory
 //! (`EMPYREAN_DATA_DIR`, else `~/.empyrean/data`).
 //!
-//! Measurement only — not part of the crate's published surface, and not
+//! Measurement only, not part of the crate's published surface, and not
 //! run by CI. The `states` figure is a small delta against a
 //! kernel-loaded baseline of over a gigabyte, so it carries page-
 //! granularity noise the `results` figure does not; treat it as an
@@ -105,7 +105,7 @@ fn batch() -> Vec<Orbit> {
 fn main() {
     // One phase per process. Running both in one process lets the first
     // phase's freed pages back the second phase's allocations, so the
-    // second reads far lower than it costs — which is what made an
+    // second reads far lower than it costs, which is what made an
     // earlier single-process version of this harness swing by 40%.
     let which = std::env::args().nth(1).unwrap_or_else(|| "second".into());
     let phase = std::env::args().nth(2).unwrap_or_else(|| "results".into());

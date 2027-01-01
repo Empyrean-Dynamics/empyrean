@@ -12,7 +12,7 @@ use crate::{CoordinateState, EmpyreanContext, set_last_error};
 /// input: these entry points transform the bare state only, and the engine's
 /// coordinate transform does not transport a covariance. Use
 /// [`empyrean_transform_orbits`], which carries the full packed joint. Not a
-/// silent drop — refused by name with this code.
+/// silent drop, refused by name with this code.
 pub const EMPYREAN_TRANSFORM_COVARIANCE_UNSUPPORTED: i32 = -50;
 
 /// Resolve the three target-basis integers once for a whole call.
@@ -41,14 +41,14 @@ fn resolve_target(
 
 /// Marshal a whole transformed batch back to the flat C shape, or fail.
 ///
-/// Two guards, both about the same thing — the caller's array must come
+/// Two guards, both about the same thing: the caller's array must come
 /// back complete or not at all.
 ///
 /// **Row correspondence.** `expected` is what the caller's array is
 /// sized for, and element `i` out belongs to element `i` in. Checking it
 /// here rather than at the write loop matters because the natural write
 /// (`zip`) would stop at the shorter side and report success, leaving
-/// the tail of `states_out` untouched — and an untouched zeroed
+/// the tail of `states_out` untouched, and an untouched zeroed
 /// `CoordinateState` reads back as a perfectly valid Cartesian / ICRF /
 /// SSB state at MJD 0. Zero-fill presented as data is the failure the
 /// output contract exists to prevent.
@@ -66,16 +66,16 @@ fn flatten_batch(
 ) -> Result<Vec<CoordinateState>, String> {
     if transformed.len() != expected {
         return Err(format!(
-            "batch transform returned {} state(s) for {expected} input(s) — the row \
+            "batch transform returned {} state(s) for {expected} input(s), the row \
              correspondence the caller's array depends on is broken",
             transformed.len()
         ));
     }
     let mut flat = Vec::with_capacity(transformed.len());
     for (i, c) in transformed.iter().enumerate() {
-        // The transform carries the state only — the engine's
+        // The transform carries the state only; the engine's
         // `transform_coordinates` takes and returns a bare `Coordinates`
-        // with no uncertainty — so the marshaled flat state carries no
+        // with no uncertainty, so the marshaled flat state carries no
         // covariance. A covariance-bearing input is refused up front (see
         // `coordinate_state_to_coordinates_for_transform`), so nothing is
         // dropped silently here.
@@ -91,12 +91,12 @@ fn flatten_batch(
 /// for a transform that carries the **state only**.
 ///
 /// The engine's coordinate transform (`transform_coordinates`) takes and
-/// returns a bare `Coordinates` with no uncertainty — this engine
+/// returns a bare `Coordinates` with no uncertainty; this engine
 /// revision does not propagate a covariance through a representation /
 /// frame / origin change. So a covariance-bearing input state has no
 /// honest home on this path: transporting the state while dropping the
 /// 6×6 would return half an answer (a new-basis state wearing an
-/// old-basis — or absent — covariance), and the output contract forbids a
+/// old-basis, or absent, covariance), and the output contract forbids a
 /// silently dropped field. A state with `has_covariance != 0` is
 /// therefore **refused by name** rather than transformed; the covariance
 /// is propagated through a propagate / OD path instead.
@@ -123,6 +123,45 @@ fn coordinate_state_to_coordinates_for_transform(
     Ok(coords)
 }
 
+/// Hand the engine's transform warnings to the caller, or refuse by name when
+/// the caller gave no place to put them: a warning never vanishes. Returns the
+/// refusal text on failure.
+fn deliver_transform_warnings(
+    warnings: &[empyrean_core::propagation::PropagationWarning],
+    warnings_out: *mut *mut crate::warnings::EmpyreanPropagationWarning,
+    num_warnings_out: *mut usize,
+) -> Result<(), String> {
+    if warnings_out.is_null() || num_warnings_out.is_null() {
+        if let Some(w) = warnings.first() {
+            return Err(format!(
+                "the transform raised {} warning(s) and no warnings output was given; \
+                 first: {w}",
+                warnings.len()
+            ));
+        }
+        return Ok(());
+    }
+    let (ptr, n) = crate::warnings::propagation_warnings_to_c(warnings);
+    unsafe {
+        *warnings_out = ptr;
+        *num_warnings_out = n;
+    }
+    Ok(())
+}
+
+/// Zero the warnings outputs so every path leaves them defined.
+fn clear_transform_warnings(
+    warnings_out: *mut *mut crate::warnings::EmpyreanPropagationWarning,
+    num_warnings_out: *mut usize,
+) {
+    if !warnings_out.is_null() && !num_warnings_out.is_null() {
+        unsafe {
+            *warnings_out = std::ptr::null_mut();
+            *num_warnings_out = 0;
+        }
+    }
+}
+
 /// Transform a **batch** of coordinate states to a new representation,
 /// frame, and/or origin.
 ///
@@ -133,9 +172,17 @@ fn coordinate_state_to_coordinates_for_transform(
 /// numerical one.
 ///
 /// `states` and `states_out` are both caller-owned arrays of exactly
-/// `num_states` elements — nothing is heap-allocated here and there is no
-/// result to free. They may not overlap. `num_states == 0` is a valid
+/// `num_states` elements. They may not overlap. `num_states == 0` is a valid
 /// no-op call (both pointers are then ignored and may be null).
+///
+/// The engine's typed warnings for the batch come back through
+/// `warnings_out` and `num_warnings_out`: on success `*warnings_out` is an
+/// owned array of `*num_warnings_out` records (null and 0 when the transform
+/// raised none), freed with `empyrean_propagation_warnings_free`. Both are
+/// set to null and 0 on every path, failures included. Passing null for
+/// either declines the channel; a transform that then raises a warning fails
+/// with `-2` naming it, so a warning is never dropped. The carrier-less batch
+/// raises none today.
 ///
 /// # What the batch does and does not buy
 ///
@@ -143,13 +190,13 @@ fn coordinate_state_to_coordinates_for_transform(
 /// state and the engine pays each once per distinct key rather than once
 /// per state: gravitational-parameter resolution (keyed on the origin)
 /// and the origin shift (keyed on `(from, to, epoch)`). States sharing an
-/// epoch — a catalogue snapshot, a sigma-point cloud — reuse one shift.
+/// epoch (a catalogue snapshot, a sigma-point cloud) reuse one shift.
 ///
 /// Note what that does **not** buy: those memos are scoped to the
 /// context, not to the call, so a loop over
 /// [`empyrean_transform_coordinates_single`] on the same context hits
 /// them too. Measured against such a loop the batch is ~17% faster from a
-/// thousand states up and indistinguishable at one — what it saves is the
+/// thousand states up and indistinguishable at one; what it saves is the
 /// per-call boundary crossing, not the shift. Reach for it for the shape
 /// (one call, one error, one index) rather than for a large speedup. A
 /// batch that reuses nothing costs the same as the equivalent
@@ -158,13 +205,13 @@ fn coordinate_state_to_coordinates_for_transform(
 /// # Returns
 ///
 /// `0` on success. `-1` for a null pointer or an unresolvable target
-/// basis — an argument-shaped failure of the call as a whole; `-2` when
+/// basis: an argument-shaped failure of the call as a whole; `-2` when
 /// an individual element fails, whether the input state is malformed,
 /// the engine refuses it, or its result cannot be marshaled back out.
 /// **Fail-fast, with the index**: the first failing element aborts the
 /// batch, `states_out` is left untouched, and `empyrean_last_error()`
 /// names the zero-based index of the element that failed along with its
-/// underlying cause. No partial output is ever written — a batch either
+/// underlying cause. No partial output is ever written: a batch either
 /// transforms completely or not at all.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_transform_coordinates(
@@ -175,13 +222,16 @@ pub unsafe extern "C" fn empyrean_transform_coordinates(
     target_frame: i32,
     target_origin: i32,
     states_out: *mut CoordinateState,
+    warnings_out: *mut *mut crate::warnings::EmpyreanPropagationWarning,
+    num_warnings_out: *mut usize,
 ) -> i32 {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        clear_transform_warnings(warnings_out, num_warnings_out);
         if ctx.is_null() {
             set_last_error("null context pointer");
             return -1;
         }
-        // An empty batch touches nothing — mirror the engine, which
+        // An empty batch touches nothing; mirror the engine, which
         // returns an empty Vec without consulting the SPK set.
         if num_states == 0 {
             return 0;
@@ -206,7 +256,7 @@ pub unsafe extern "C" fn empyrean_transform_coordinates(
         // Element-attributed up front too: a malformed input state is
         // just as much "element i failed" as an engine-side failure, and
         // a caller with a 10⁵-row catalogue cannot find the bad row from
-        // a bare message. It returns -2 for the same reason — the code is
+        // a bare message. It returns -2 for the same reason: the code is
         // the part of the contract a C caller branches on without
         // parsing the message, so an element failure must not arrive
         // wearing the code that means "your arguments are wrong".
@@ -240,13 +290,23 @@ pub unsafe extern "C" fn empyrean_transform_coordinates(
             }
         };
 
-        let flat = match flatten_batch(&transformed, num_states) {
+        // The engine's own warnings channel is delivered as it publishes it:
+        // the carrier-less batch raises none today, and a warning the engine
+        // adds later reaches the caller (or is refused by name when the
+        // caller gave no place for it), never dropped.
+        let flat = match flatten_batch(&transformed.coordinates, num_states) {
             Ok(f) => f,
             Err(e) => {
                 set_last_error(&e);
                 return -2;
             }
         };
+        if let Err(e) =
+            deliver_transform_warnings(&transformed.warnings, warnings_out, num_warnings_out)
+        {
+            set_last_error(&e);
+            return -2;
+        }
 
         let out_slice = unsafe { std::slice::from_raw_parts_mut(states_out, num_states) };
         out_slice.copy_from_slice(&flat);
@@ -267,7 +327,7 @@ pub unsafe extern "C" fn empyrean_transform_coordinates(
 ///
 /// The single-state unit of work; [`empyrean_transform_coordinates`] is
 /// the batched form that transforms a whole array in one call. Reach for
-/// the batch when a whole table is going to the same target basis — for
+/// the batch when a whole table is going to the same target basis, for
 /// the call shape (one call, one error, one index), not for a large
 /// speedup: the engine's memos are scoped to the context, so a loop over
 /// this function on the same context amortizes them just as well. See
@@ -353,8 +413,8 @@ pub unsafe extern "C" fn empyrean_transform_coordinates_single(
     }
 }
 
-/// Transform a batch of **orbits** — state AND its full packed-joint
-/// covariance — to a new representation, frame, and/or origin.
+/// Transform a batch of **orbits** (state AND its full packed-joint
+/// covariance) to a new representation, frame, and/or origin.
 ///
 /// The orbit-level dual of [`empyrean_transform_coordinates`]: where that
 /// transforms a bare [`CoordinateState`] and **refuses** a covariance-bearing
@@ -365,19 +425,35 @@ pub unsafe extern "C" fn empyrean_transform_coordinates_single(
 ///
 /// `orbits` is a caller-owned array of `num_orbits` [`EmpyreanOrbit`]; `out` is
 /// a caller-allocated [`EmpyreanOrbitBatch`] the library fills and the caller
-/// releases with [`empyrean_orbits_batch_free`] — each output joint's triangle
+/// releases with [`empyrean_orbits_batch_free`]; each output joint's triangle
 /// is library-owned, the same ownership the orbit readers use. Each output
 /// orbit's covariance is the transported joint, marshaled through the one
 /// packed-joint wire (angular state rows in degrees); the flat
 /// `CoordinateState.covariance` is its state block, derived from the joint.
 ///
+/// The engine's typed warnings for the transform (a covariance carried
+/// through a singular map, say) come back through `warnings_out` and
+/// `num_warnings_out`: on success `*warnings_out` is an owned array of
+/// `*num_warnings_out` records (null and 0 when the transform raised none),
+/// freed with `empyrean_propagation_warnings_free`. Both are set to null and 0
+/// on every path, failures included. Passing null for either declines the
+/// channel; a transform that then raises a warning fails with `-2` naming it,
+/// so a warning is never dropped.
+///
+/// **Ids.** Every orbit comes back under the ids it went in with, row for row,
+/// in `out`'s `orbit_ids` and `object_ids` arrays (the output orbit's own
+/// `orbit_id` and `object_id` pointers stay null, as on every batch the library
+/// hands out). An orbit whose `orbit_id` is null or empty is named by its
+/// position, `orbit_<row>`, and an `object_id` that was null comes back null.
+/// No positional name is ever put over an `orbit_id` the caller supplied.
+///
 /// # Returns
 ///
 /// `0` on success. `-1` for a null pointer or an unresolvable target basis. A
 /// per-orbit input refusal keeps its packed-joint code (−40…−49, e.g. a
-/// malformed wire joint). `-2` when the engine refuses the transform — the
+/// malformed wire joint). `-2` when the engine refuses the transform: the
 /// failing orbit's index is named in `empyrean_last_error` (the engine's
-/// `TransformError::Element`) — or when the result cannot be marshaled back
+/// `TransformError::Element`), or when the result cannot be marshaled back
 /// out. `num_orbits == 0` is a valid no-op leaving `out` empty.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_transform_orbits(
@@ -388,8 +464,11 @@ pub unsafe extern "C" fn empyrean_transform_orbits(
     target_frame: i32,
     target_origin: i32,
     out: *mut crate::io::EmpyreanOrbitBatch,
+    warnings_out: *mut *mut crate::warnings::EmpyreanPropagationWarning,
+    num_warnings_out: *mut usize,
 ) -> i32 {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        clear_transform_warnings(warnings_out, num_warnings_out);
         if ctx.is_null() || out.is_null() {
             set_last_error("null pointer argument");
             return -1;
@@ -426,6 +505,19 @@ pub unsafe extern "C" fn empyrean_transform_orbits(
                     return e.code.unwrap_or(-1);
                 }
             };
+        // Photometry does not move a body, so the flight builder leaves it off;
+        // it is still a value of the orbit, and the engine's transform carries
+        // it through, so attach it here or the orbit comes back without it.
+        for (i, orbit) in orbit_slice.iter().enumerate() {
+            match crate::propagate::empyrean_orbit_photometric_params(orbit) {
+                Ok(Some(photometry)) => orbits_in.set_photometric_params(i, Some(photometry)),
+                Ok(None) => {}
+                Err(e) => {
+                    set_last_error(&format!("orbit {i}: {e}"));
+                    return -1;
+                }
+            }
+        }
         // The input builder tracks object ids in a side vector; set them on the
         // batch so the transformed output carries them (the transform clones
         // every per-orbit vector, ids included).
@@ -434,7 +526,7 @@ pub unsafe extern "C" fn empyrean_transform_orbits(
                 orbits_in.set_object_id(i, Some(obj.clone()));
             }
         }
-        // The SPK set is consulted iff at least one orbit must change origin —
+        // The SPK set is consulted iff at least one orbit must change origin;
         // the same rule the coordinate transform uses.
         let spk = if orbits_in
             .coordinates()
@@ -464,8 +556,19 @@ pub unsafe extern "C" fn empyrean_transform_orbits(
                 return -2;
             }
         };
-        match crate::io::orbits_to_batch(&transformed) {
+        // Orbit transforms can raise typed warnings (a covariance carried
+        // through a singular map, say): they ride the call's warnings output,
+        // and are refused by name when the caller gave none, never dropped.
+        match crate::io::orbits_to_batch(&transformed.orbits) {
             Ok(batch) => {
+                if let Err(e) = deliver_transform_warnings(
+                    &transformed.warnings,
+                    warnings_out,
+                    num_warnings_out,
+                ) {
+                    set_last_error(&e);
+                    return -2;
+                }
                 *out_ref = batch;
                 0
             }
@@ -514,8 +617,8 @@ mod batch_contract_tests {
         };
         vec![
             base(59000.0, 1.0),
-            base(59000.0, 1.4), // shares an epoch with [0] — memo hit
-            base(59200.0, 2.3), // distinct epoch — memo miss
+            base(59000.0, 1.4), // shares an epoch with [0], memo hit
+            base(59200.0, 2.3), // distinct epoch, memo miss
         ]
     }
 
@@ -538,11 +641,10 @@ mod batch_contract_tests {
     #[test]
     fn batch_element_is_bit_identical_to_single() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping batch_element_is_bit_identical_to_single: no data dir");
-            return;
+            panic!("cannot run batch_element_is_bit_identical_to_single: no data dir");
         };
         let states = inputs();
-        // Keplerian (1), EclipticJ2000 (1), SSB (0) — every axis of the
+        // Keplerian (1), EclipticJ2000 (1), SSB (0): every axis of the
         // transform moves, and the origin change forces the SPK shift.
         let (rep, frame, origin) = (1, 1, 0);
 
@@ -556,6 +658,8 @@ mod batch_contract_tests {
                 frame,
                 origin,
                 batch_out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(code, 0, "batch transform must succeed");
@@ -591,7 +695,7 @@ mod batch_contract_tests {
     ///
     /// It can only fire if the engine ever returns a different number of
     /// states than it was given, which no input can force from the C
-    /// side — so testing it through `empyrean_transform_coordinates`
+    /// side, so testing it through `empyrean_transform_coordinates`
     /// would mean testing a branch no test can reach. Drive the marshal
     /// step itself instead: a short result must be an error, never a
     /// short write that the caller reads back as zero-filled data.
@@ -615,7 +719,7 @@ mod batch_contract_tests {
         let ok = flatten_batch(&coords, 3).expect("a full result marshals");
         assert_eq!(ok.len(), 3);
 
-        // Short by one — a dropped row, a filtered element, an early
+        // Short by one: a dropped row, a filtered element, an early
         // return upstream. This is the shape that used to be written out
         // as two good rows plus an untouched (zeroed) third, with a
         // success code on top.
@@ -630,7 +734,7 @@ mod batch_contract_tests {
             "the error names what broke: {err}"
         );
 
-        // Long, too — a duplicated row breaks the correspondence just as
+        // Long, too: a duplicated row breaks the correspondence just as
         // thoroughly as a dropped one.
         let mut four = coords.clone();
         four.push(coords[0]);
@@ -649,17 +753,26 @@ mod batch_contract_tests {
     // "covariance survives a basis change" contract is an
     // `empyrean_transform_orbits` round trip, added separately.
 
-    /// An empty batch is a no-op that touches neither pointer — the
+    /// An empty batch is a no-op that touches neither pointer: the
     /// engine's own contract, mirrored so a caller with a zero-row
     /// catalogue does not have to special-case the call.
     #[test]
     fn an_empty_batch_is_a_no_op() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping an_empty_batch_is_a_no_op: no data dir");
-            return;
+            panic!("cannot run an_empty_batch_is_a_no_op: no data dir");
         };
         let code = unsafe {
-            empyrean_transform_coordinates(&ctx, std::ptr::null(), 0, 1, 1, 0, std::ptr::null_mut())
+            empyrean_transform_coordinates(
+                &ctx,
+                std::ptr::null(),
+                0,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
         };
         assert_eq!(
             code, 0,
@@ -674,8 +787,7 @@ mod batch_contract_tests {
     #[test]
     fn the_return_codes_match_their_documented_meanings() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping the_return_codes_match_their_documented_meanings: no data dir");
-            return;
+            panic!("cannot run the_return_codes_match_their_documented_meanings: no data dir");
         };
         let states = inputs();
         let mut out = zeroed_out(states.len());
@@ -695,6 +807,8 @@ mod batch_contract_tests {
                     frame,
                     origin,
                     out.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 )
             };
             assert_eq!(code, -1, "an unresolvable target {what} is -1, not -2");
@@ -710,16 +824,28 @@ mod batch_contract_tests {
                 1,
                 0,
                 out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(code, -1, "a null states pointer is -1");
 
-        // A malformed element is an element failure, so -2 — even though
+        // A malformed element is an element failure, so -2, even though
         // it is caught before the engine is ever entered.
         let mut bad = inputs();
         bad[1].representation = 99;
         let code = unsafe {
-            empyrean_transform_coordinates(&ctx, bad.as_ptr(), bad.len(), 1, 1, 0, out.as_mut_ptr())
+            empyrean_transform_coordinates(
+                &ctx,
+                bad.as_ptr(),
+                bad.len(),
+                1,
+                1,
+                0,
+                out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
         };
         assert_eq!(
             code, -2,
@@ -728,13 +854,12 @@ mod batch_contract_tests {
     }
 
     /// A failing element aborts the whole batch, names its index, and
-    /// leaves the output array untouched — no partial write that a C
+    /// leaves the output array untouched; no partial write that a C
     /// caller would read back as a complete answer.
     #[test]
     fn a_failing_element_names_its_index_and_writes_nothing() {
         let Ok(ctx) = empyrean_core::Context::from_data_dir(None) else {
-            eprintln!("skipping a_failing_element_names_its_index_and_writes_nothing: no data dir");
-            return;
+            panic!("cannot run a_failing_element_names_its_index_and_writes_nothing: no data dir");
         };
         let mut states = inputs();
         // Element 1 carries an unknown representation tag: the flat ->
@@ -752,6 +877,8 @@ mod batch_contract_tests {
                 1,
                 0,
                 out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(

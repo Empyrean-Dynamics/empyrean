@@ -5,7 +5,7 @@ driven by a synthetic flat event dict (no propagation, no data):
 
 * ``PossibleImpacts`` absent second-order / AGM / MC probabilities must
   marshal to Arrow **null**, matching ``compute_impact_probabilities``' own
-  encoding — not NaN, which made ``row.ip_agm is not None`` a false positive on
+  encoding, not NaN, which made ``row.ip_agm is not None`` a false positive on
   every event row.
 * ``Impacts`` must carry ``relative_velocity_au_day`` (the impact speed
   the flat C-ABI surface already ships), NaN -> null where unresolved.

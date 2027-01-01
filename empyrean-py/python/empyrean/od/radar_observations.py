@@ -11,7 +11,7 @@ import quivr as qv
 # so the bundled type stubs do not declare them and mypy cannot resolve
 # ``pc.is_in`` / ``pc.equal`` as attributes. Bind the ones we use to
 # precisely-typed module-level aliases via the module ``__dict__`` (the
-# alias is the exact same function object — runtime behavior is unchanged)
+# alias is the exact same function object; runtime behavior is unchanged)
 # so every call site gets a real signature.
 _is_in: Callable[..., pa.BooleanArray] = pc.__dict__["is_in"]
 _equal: Callable[[pa.ChunkedArray | pa.Array, pa.Scalar], pa.BooleanArray] = pc.__dict__["equal"]
@@ -23,23 +23,23 @@ class ADESRadarObservations(qv.Table):
     ADES models radar astrometry as its own top-level table, parallel to
     the optical :class:`~empyrean.od.ades_observations.ADESObservations`
     (not as an optical ``mode``). Each record carries a round-trip time
-    **delay** *or* a **Doppler** shift — the ADES ``RadarValue`` is an XSD
-    ``<choice>`` — referred to a transmitting (``trx``) and receiving
+    **delay** *or* a **Doppler** shift; the ADES ``RadarValue`` is an XSD
+    ``<choice>``, referred to a transmitting (``trx``) and receiving
     (``rcv``) station (equal for a monostatic observation, distinct for a
     bistatic one).
 
-    Units are ADES-native end to end — no conversion is applied in this
+    Units are ADES-native end to end: no conversion is applied in this
     layer (the single SI normalization happens once downstream):
 
-    * ``delay`` — round-trip time delay in **seconds**
-    * ``rms_delay`` — its 1σ uncertainty in **microseconds** (the
+    * ``delay``: round-trip time delay in **seconds**
+    * ``rms_delay``: its 1σ uncertainty in **microseconds** (the
       asymmetry vs ``delay`` is intentional in the ADES schema)
-    * ``doppler`` / ``rms_doppler`` — Doppler shift and 1σ in **Hz**
+    * ``doppler`` / ``rms_doppler``: Doppler shift and 1σ in **Hz**
       (signed value)
-    * ``frq`` — transmit carrier reference frequency in **MHz**
+    * ``frq``: transmit carrier reference frequency in **MHz**
 
-    The ``observable`` discriminator column (``"delay"`` / ``"doppler"``)
-    — *not* a NaN probe — records which measurement each row carries, so a
+    The ``observable`` discriminator column (``"delay"`` / ``"doppler"``),
+    *not* a NaN probe, records which measurement each row carries, so a
     genuine 0.0-Hz Doppler is never confused with an absent one. The
     inactive value column is null for that row.
     """

@@ -18,13 +18,13 @@ Three gates live here:
    traceback the user sees.
 3. :func:`test_declared_scale_is_honored_end_to_end` proves the scale is
    read rather than assumed: the same instant handed in as UTC and as
-   TDB — two MJD numbers ~69 s apart — propagates to bit-identical
+   TDB, two MJD numbers ~69 s apart, propagates to bit-identical
    states, which is only possible if the declared scale is applied.
 
 Three carve-outs, all deliberate:
 
 * Parameters whose name pins the scale (``epoch_mjd_tdb``,
-  ``end_mjd_tdb``) are already unambiguous — the name is the statement —
+  ``end_mjd_tdb``) are already unambiguous (the name is the statement)
   and stay plain floats, matching the ``empyrean-core`` signatures they
   mirror.
 * :class:`Epochs`' own constructors take bare numbers, because that is
@@ -33,7 +33,7 @@ Three carve-outs, all deliberate:
   :func:`test_epochs_constructors_require_an_explicit_scale`.
 * The ``epoch`` column on the four coordinate tables is a plain float,
   MJD TDB by definition. It is a column you read, not a parameter you
-  pass, so the scan below cannot see it in the first place —
+  pass, so the scan below cannot see it in the first place:
   ``from_kwargs`` is inherited from quivr and never reaches
   :func:`_time_parameters`. It is listed here so the boundary is
   greppable: converting it for reuse as a time input is
@@ -63,14 +63,14 @@ from empyrean.orbits.joint import (
 )
 
 # Epoch of the sample orbit below (MJD TDB), and a plain heliocentric
-# state to propagate. Nothing here depends on the particular orbit — the
+# state to propagate. Nothing here depends on the particular orbit; the
 # tests care only that the same call is made two ways.
 _ORBIT_EPOCH_MJD_TDB = 61000.0
 
 
 @pytest.fixture
 def sample_orbit() -> CartesianOrbits:
-    """A single heliocentric orbit, no covariance — enough to propagate."""
+    """A single heliocentric orbit, no covariance, enough to propagate."""
     coordinates = CartesianCoordinates.from_kwargs(
         epochs=Epochs.from_kwargs(mjd=[_ORBIT_EPOCH_MJD_TDB], scale="tdb"),
         x=[2.0],
@@ -117,7 +117,7 @@ def _iter_package_modules() -> list[Any]:
             continue
         try:
             modules.append(importlib.import_module(info.name))
-        except Exception as exc:  # noqa: BLE001 — any import failure is a real failure
+        except Exception as exc:  # noqa: BLE001 (any import failure is a real failure)
             pytest.fail(f"could not import {info.name}: {exc}")
     return modules
 
@@ -154,8 +154,8 @@ def _public_callables() -> list[tuple[str, Any]]:
 def _annotation_text(annotation: Any) -> str:
     """Render an annotation as source-like text, module prefixes stripped.
 
-    Plain classes render by ``__name__``; everything else — unions above
-    all — renders by ``str()``. Reaching for ``__name__`` first would be
+    Plain classes render by ``__name__``; everything else (unions above
+    all) renders by ``str()``. Reaching for ``__name__`` first would be
     a silent hole: a ``X | Y`` union reports ``__name__ == "Union"`` on
     Python 3.14, which mentions neither arm, so every forbidden type
     would slip through unseen.
@@ -174,7 +174,7 @@ def _annotation_text(annotation: Any) -> str:
 def test_annotation_rendering_shows_union_arms() -> None:
     """Guard the guard: a union must render its arms, not collapse to a word.
 
-    ``(Epochs | np.ndarray).__name__`` is ``"Union"`` on Python 3.14 —
+    ``(Epochs | np.ndarray).__name__`` is ``"Union"`` on Python 3.14,
     a rendering that mentions no arm at all would make every gate below
     vacuously green.
     """
@@ -200,7 +200,7 @@ def _time_parameters() -> list[tuple[str, str, str]]:
 
 
 def test_public_time_surface_is_non_empty() -> None:
-    """The scan finds real entry points — a silent zero-case would pass."""
+    """The scan finds real entry points; a silent zero-case would pass."""
     found = _time_parameters()
     assert len(found) >= 8, f"scan found only {len(found)} time parameters: {found}"
     labels = {label for label, _, _ in found}
@@ -230,7 +230,7 @@ def test_no_public_time_parameter_admits_bare_numbers(
     admitted = [t for t in _FORBIDDEN if re.search(rf"\b{t}\b", annotation)]
     assert not admitted, (
         f"{label}({param}: {annotation}) admits {', '.join(admitted)}. "
-        f"A time input must be an Epochs table — a bare value carries no "
+        f"A time input must be an Epochs table; a bare value carries no "
         f"time scale. Change the annotation to `Epochs` and coerce with "
         f"`_require_epochs` / `_epochs_mjd_tdb` / `_require_single_epoch`."
     )
@@ -300,7 +300,7 @@ def test_epochs_from_iso_keeps_its_output_scale_default() -> None:
     """ISO input states its own scale, so only the *output* scale defaults.
 
     ``from_iso`` requires the trailing ``Z``, so the input is UTC by
-    format — nothing is left unstated. Its ``scale`` argument selects
+    format; nothing is left unstated. Its ``scale`` argument selects
     what comes back, and defaulting that to UTC changes no instant.
     """
     assert inspect.signature(Epochs.from_iso).parameters["scale"].default is not (
@@ -377,7 +377,7 @@ def test_propagate_refuses_bare_times(sample_orbit: Any, bare: Any) -> None:
 
 @pytest.mark.parametrize("bare", _BARE_TIMES)
 def test_query_horizons_refuses_bare_times(bare: Any) -> None:
-    """Refused at the entry point — before any network call is made."""
+    """Refused at the entry point, before any network call is made."""
     with pytest.raises(TypeError) as excinfo:
         empyrean.query_horizons(["99942"], "500", bare)
     _assert_teaches_the_fix(str(excinfo.value))
@@ -433,8 +433,8 @@ def _orbit_with_joint() -> CartesianOrbits:
     """The ``sample_orbit`` state carrying a width-6 state joint.
 
     The sensitivity chain exists only when the propagated orbit carried a
-    covariance — a joint-less orbit raises "sensitivity chain has no initial
-    covariance" — so the lookup-refusal gate pushes a joint to reach the
+    covariance: a joint-less orbit raises "sensitivity chain has no initial
+    covariance", so the lookup-refusal gate pushes a joint to reach the
     chain it is testing.
     """
     cov6 = np.diag([1e-12, 1e-12, 1e-12, 1e-16, 1e-16, 1e-16])
@@ -529,7 +529,7 @@ def test_refusal_is_not_a_deprecation_warning(
 
 # ── Scale honesty, end to end ─────────────────────────────────────────
 
-# 2026-01-01 12:00 UTC — comfortably inside the leap-second era, where
+# 2026-01-01 12:00 UTC, comfortably inside the leap-second era, where
 # TDB - UTC is ~69.18 s and the two clock readings are far enough apart
 # to be unmistakable at double precision.
 _HONESTY_EPOCH_UTC_ISO = "2026-01-01T12:00:00.000Z"
@@ -546,13 +546,13 @@ def test_the_two_scales_are_far_apart_at_this_epoch() -> None:
 def test_declared_scale_is_honored_end_to_end(sample_orbit: Any) -> None:
     """The same instant, declared two ways, propagates to the same state.
 
-    ``rebuilt_utc`` and ``as_tdb`` hold *different numbers* — 61041.5
-    UTC vs 61041.500800740 TDB, 69.18 s apart — that name the *same
+    ``rebuilt_utc`` and ``as_tdb`` hold *different numbers*, 61041.5
+    UTC vs 61041.500800740 TDB, 69.18 s apart, that name the *same
     instant*. Each is reconstructed from its raw MJD rather than reused
     from the converted table, so the scale attribute is the only thing
     distinguishing them. If ``propagate`` ignored it and read both as
     TDB, the two runs would start 69 s apart and their x-components would
-    land ~363 km apart — one component of a ~1460 km along-track
+    land ~363 km apart, one component of a ~1460 km along-track
     displacement at this fixture's 21.1 km/s (see
     :func:`test_a_scale_lie_moves_the_state`). Instead they agree
     **bit for bit**: the declared UTC is converted to the identical
@@ -581,7 +581,7 @@ def test_a_scale_lie_moves_the_state(sample_orbit: Any) -> None:
     """The counter-check: mislabelling the scale changes the answer.
 
     Same number, two scale labels. If the entry point were ignoring the
-    declared scale, these would agree — the fact that they differ is
+    declared scale, these would agree; the fact that they differ is
     what makes the test above meaningful rather than vacuous.
     """
     mjd = Epochs.from_iso([_HONESTY_EPOCH_UTC_ISO], scale="utc").to_numpy()

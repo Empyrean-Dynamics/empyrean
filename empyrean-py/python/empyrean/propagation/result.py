@@ -9,34 +9,52 @@ a ``sensitivity/`` subdir.
 
 import os
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import quivr as qv
 
 from empyrean.ephemeris.sensitivity import StateSensitivities
+from empyrean.io._writes import WriteSet
 from empyrean.orbits.orbits import CartesianOrbits
+from empyrean.propagation.auto import AutoDecisions, AutoRowBases, AutoWindows
+from empyrean.propagation.encounters import EncounterPoints, read_encounter_points
 from empyrean.propagation.events import (
     AtmosphericEntries,
     AtmosphericExits,
+    Bifurcations,
+    CapturedAtEpochs,
     CaptureEnds,
+    CaptureEpisodes,
+    CapturePeriapses,
     CaptureStarts,
+    CentralPeriapses,
+    ChaoticRegions,
     CloseApproachEnds,
     CloseApproachStarts,
     CovarianceRegimeChanges,
+    EphemerisOverlaps,
     Events,
     EventSummary,
+    HighNonlinearities,
+    HighSensitivities,
     Impacts,
+    Keyholes,
+    NominalEncounters,
     Periapses,
     PossibleImpacts,
+    SampledContactsOutsideEncounters,
     ShadowEntries,
     ShadowExits,
+    SurfaceExits,
 )
 from empyrean.propagation.mixtures import MixtureChains, MixtureComponent
+from empyrean.propagation.row_refusals import RowRefusals
 from empyrean.propagation.status import OrbitOutcome, OrbitStatuses
 from empyrean.propagation.tagged_covariance import (
     TaggedCovariance,
     TaggedCovariances,
 )
+from empyrean.propagation.warnings import PropagationWarnings
 
 # Table name → quivr class. Used by from_dir to map directory entries
 # back into typed event tables.
@@ -54,6 +72,19 @@ _EVENT_TABLE_MAP = {
     "shadow_entries": ShadowEntries,
     "shadow_exits": ShadowExits,
     "covariance_regime_changes": CovarianceRegimeChanges,
+    "surface_exits": SurfaceExits,
+    "sampled_contacts_outside_encounters": SampledContactsOutsideEncounters,
+    "captured_at_epochs": CapturedAtEpochs,
+    "capture_episodes": CaptureEpisodes,
+    "capture_periapses": CapturePeriapses,
+    "high_sensitivities": HighSensitivities,
+    "chaotic_regions": ChaoticRegions,
+    "high_nonlinearities": HighNonlinearities,
+    "keyholes": Keyholes,
+    "bifurcations": Bifurcations,
+    "central_periapses": CentralPeriapses,
+    "ephemeris_overlaps": EphemerisOverlaps,
+    "nominal_encounters": NominalEncounters,
 }
 
 _T = TypeVar("_T", bound=qv.Table)
@@ -83,12 +114,12 @@ class PropagationResult:
     events : Events
         All detected dynamical events, grouped by type.
     sensitivity : StateSensitivities, optional
-        Flat per-``(orbit, epoch)`` sensitivity table — STMs and
+        Flat per-``(orbit, epoch)`` sensitivity table, STMs and
         optional STTs. ``None`` when the propagation method did not
         produce sensitivities (Monte Carlo / SigmaPoint).
     tagged_covariance : TaggedCovariances, optional
         Flat per-``(orbit, epoch)`` provenance-tagged, resolved-kind
-        covariance readback — the honest covariance that distinguishes
+        covariance readback, the honest covariance that distinguishes
         a second-order close-approach ellipsoid from the bare linear
         ``Φ Σ₀ Φᵀ`` mapping on ``states``. ``None`` unless
         :func:`~empyrean.propagate` was called with
@@ -97,7 +128,7 @@ class PropagationResult:
         orbit.
     mixtures : MixtureChains
         Flat per-``(orbit, CA epoch, component)`` readback of the AGM
-        mixture components the engine retained — the mixture itself, not
+        mixture components the engine retained, the mixture itself, not
         its moment collapse. Empty (zero rows) when nothing split, which
         is every ``FIRST_ORDER`` run. Always populated; no opt-in flag,
         because the components ride along with the result at no extra
@@ -105,7 +136,7 @@ class PropagationResult:
         :mod:`~empyrean.propagation.mixtures` for the four limits on what
         is retained.
     status : OrbitStatuses
-        Per-input-orbit delivery table — one row per input orbit, in input
+        Per-input-orbit delivery table, one row per input orbit, in input
         order, whether or not it delivered. A per-orbit failure no longer
         ends the batch: the failing orbit is carried here as a ``FAILED``
         row with its classified ``error_code`` and the engine's
@@ -113,6 +144,38 @@ class PropagationResult:
         states. Read delivery from this table, never from ``len(states)``.
         Use :attr:`all_delivered` for the batch verdict and
         :meth:`rows_for` to select one orbit's states.
+    warnings : PropagationWarnings
+        The typed warnings the run raised, one row per warning in the
+        engine's order: ``kind``, ``message``, the ``orbit_id`` it names
+        and the kind's own numbers (null where a kind does not carry a
+        column). A withheld or conditioned covariance, a Monte Carlo run
+        below its ensemble floor and an Earth-orientation fallback are
+        reported here and nowhere else. Empty (zero rows) is a run that
+        raised none.
+    auto_decisions : AutoDecisions
+        What ``Auto`` decided, one row per input orbit that ran it: the
+        close-approach gate, how the second pass ran, the rows the
+        certification condemned and the Monte Carlo run they climbed to.
+        Empty (zero rows) for a run that did not use ``Auto``.
+    auto_windows : AutoWindows
+        The close-approach windows ``Auto`` escalated, one row per window
+        per orbit, with the rung each resolved to and delivered.
+    auto_row_bases : AutoRowBases
+        Why each delivered row of an ``Auto`` orbit carries its rung: the
+        base, the window it lies in and what, if anything, climbed it to
+        Monte Carlo. ``row_index`` is the row's position in ``states``.
+    encounters : EncounterPoints
+        The dense points of every encounter, one row per point: orbit id,
+        object id, body, encounter index, the state (epoch, position and
+        velocity, frame and origin, covariance when the orbit has one) and the
+        distance to the body in km. Empty unless
+        ``EventConfig.dense_output`` was set.
+    row_refusals : RowRefusals
+        The state rows whose covariance the engine refused (past the
+        nominal's impact, before its egress, or past a struck mixture
+        component). The row is delivered; its covariance is null and this
+        table says why. ``row_index`` is the row's position in ``states``.
+        Empty when no row was refused.
     """
 
     states: CartesianOrbits
@@ -121,6 +184,12 @@ class PropagationResult:
     tagged_covariance: TaggedCovariances | None = None
     mixtures: MixtureChains = field(default_factory=MixtureChains.empty)
     status: OrbitStatuses = field(default_factory=OrbitStatuses.empty)
+    warnings: PropagationWarnings = field(default_factory=PropagationWarnings.empty)
+    auto_decisions: AutoDecisions = field(default_factory=AutoDecisions.empty)
+    auto_windows: AutoWindows = field(default_factory=AutoWindows.empty)
+    auto_row_bases: AutoRowBases = field(default_factory=AutoRowBases.empty)
+    row_refusals: RowRefusals = field(default_factory=RowRefusals.empty)
+    encounters: EncounterPoints = field(default_factory=EncounterPoints.empty)
 
     @property
     def all_delivered(self) -> bool:
@@ -133,7 +202,7 @@ class PropagationResult:
         Returns the orbit's ``[first_row, first_row + num_rows)`` block of
         :attr:`states`, ``None`` if the orbit failed (it delivered no
         states), or ``None`` if ``orbit_index`` is out of range. A delivered
-        orbit with zero rows returns an empty table, not ``None`` — delivery
+        orbit with zero rows returns an empty table, not ``None``: delivery
         is the outcome, never the row count.
         """
         if orbit_index < 0 or orbit_index >= len(self.status):
@@ -150,7 +219,7 @@ class PropagationResult:
         Thin accessor over
         :meth:`~empyrean.propagation.mixtures.MixtureChains.to_chains`,
         mirroring :meth:`tagged_covariance_series`'s shape. Returns an
-        empty list for an orbit that retained nothing — a real answer,
+        empty list for an orbit that retained nothing, a real answer,
         not an error.
 
         Parameters
@@ -201,7 +270,7 @@ class PropagationResult:
         # A joint-less orbit (no input covariance) carries aligned,
         # zero-filled placeholder rows whose ``has_tagged`` is False and that
         # hold no joint. Its series is refused by name rather than returned as
-        # an empty list — an empty series reads as "this orbit has no output
+        # an empty list: an empty series reads as "this orbit has no output
         # epochs", a different and misleading claim. A tagged series is never
         # fabricated from a joint-less orbit.
         if len(chain) > 0 and not any(chain.has_tagged.to_pylist()):
@@ -217,14 +286,34 @@ class PropagationResult:
 
         The per-orbit delivery :attr:`status` table rides this Parquet
         bundle (``status.parquet``) and is read back by :meth:`from_dir`. A
-        flat, state-only export — the CSV form of ``states`` alone — does
+        flat, state-only export, the CSV form of ``states`` alone, does
         not carry it; persist through this directory (or JSON) to keep the
         accounting of which orbits failed.
         """
         os.makedirs(path, exist_ok=True)
+        # Every file that can be written is written: one that fails (a path
+        # that is a directory, a full disk) must not take the others with it.
+        # The failures are named together, once, after the last write.
+        writes = WriteSet()
 
-        self.states.to_parquet(os.path.join(path, "states.parquet"))
-        self.status.to_parquet(os.path.join(path, "status.parquet"))
+        def put(name: str, table: Any) -> None:
+            writes.attempt(name, lambda: table.to_parquet(os.path.join(path, name)))
+
+        put("states.parquet", self.states)
+        put("status.parquet", self.status)
+        # Always written, empty included: the file is the record that the
+        # run's warnings were captured, and a reused directory never keeps a
+        # stale one.
+        put("warnings.parquet", self.warnings)
+        # Always written, empty included, for the same reason: a reused
+        # directory never keeps the decision of an earlier run.
+        put("auto_decisions.parquet", self.auto_decisions)
+        put("auto_windows.parquet", self.auto_windows)
+        put("auto_row_bases.parquet", self.auto_row_bases)
+        # Always written, empty included, like the warnings.
+        put("row_refusals.parquet", self.row_refusals)
+        # Always written, empty included, like the other run records.
+        put("encounters.parquet", self.encounters)
 
         for name, table in [
             ("summary", self.events.summary),
@@ -240,21 +329,39 @@ class PropagationResult:
             ("shadow_entries", self.events.shadow_entries),
             ("shadow_exits", self.events.shadow_exits),
             ("covariance_regime_changes", self.events.covariance_regime_changes),
+            ("surface_exits", self.events.surface_exits),
+            (
+                "sampled_contacts_outside_encounters",
+                self.events.sampled_contacts_outside_encounters,
+            ),
+            ("captured_at_epochs", self.events.captured_at_epochs),
+            ("capture_episodes", self.events.capture_episodes),
+            ("capture_periapses", self.events.capture_periapses),
+            ("high_sensitivities", self.events.high_sensitivities),
+            ("chaotic_regions", self.events.chaotic_regions),
+            ("high_nonlinearities", self.events.high_nonlinearities),
+            ("keyholes", self.events.keyholes),
+            ("bifurcations", self.events.bifurcations),
+            ("central_periapses", self.events.central_periapses),
+            ("ephemeris_overlaps", self.events.ephemeris_overlaps),
+            ("nominal_encounters", self.events.nominal_encounters),
         ]:
             if len(table) > 0:
-                table.to_parquet(os.path.join(path, f"{name}.parquet"))
+                put(f"{name}.parquet", table)
 
         if self.sensitivity is not None and len(self.sensitivity) > 0:
-            self.sensitivity.to_parquet(os.path.join(path, "sensitivity.parquet"))
+            put("sensitivity.parquet", self.sensitivity)
 
         if self.tagged_covariance is not None and len(self.tagged_covariance) > 0:
-            self.tagged_covariance.to_parquet(os.path.join(path, "tagged_covariance.parquet"))
+            put("tagged_covariance.parquet", self.tagged_covariance)
 
         # Written only when non-empty, matching every other optional
         # table here: an absent file reads back as the empty table, which
         # is the same claim as "nothing split".
         if len(self.mixtures) > 0:
-            self.mixtures.to_dir(path)
+            writes.attempt("mixtures.parquet", lambda: self.mixtures.to_dir(path))
+
+        writes.finish()
 
     @classmethod
     def from_dir(cls, path: str) -> "PropagationResult":
@@ -280,6 +387,21 @@ class PropagationResult:
             covariance_regime_changes=_load_event_table(
                 CovarianceRegimeChanges, path, "covariance_regime_changes"
             ),
+            surface_exits=_load_event_table(SurfaceExits, path, "surface_exits"),
+            sampled_contacts_outside_encounters=_load_event_table(
+                SampledContactsOutsideEncounters, path, "sampled_contacts_outside_encounters"
+            ),
+            captured_at_epochs=_load_event_table(CapturedAtEpochs, path, "captured_at_epochs"),
+            capture_episodes=_load_event_table(CaptureEpisodes, path, "capture_episodes"),
+            capture_periapses=_load_event_table(CapturePeriapses, path, "capture_periapses"),
+            high_sensitivities=_load_event_table(HighSensitivities, path, "high_sensitivities"),
+            chaotic_regions=_load_event_table(ChaoticRegions, path, "chaotic_regions"),
+            high_nonlinearities=_load_event_table(HighNonlinearities, path, "high_nonlinearities"),
+            keyholes=_load_event_table(Keyholes, path, "keyholes"),
+            bifurcations=_load_event_table(Bifurcations, path, "bifurcations"),
+            central_periapses=_load_event_table(CentralPeriapses, path, "central_periapses"),
+            ephemeris_overlaps=_load_event_table(EphemerisOverlaps, path, "ephemeris_overlaps"),
+            nominal_encounters=_load_event_table(NominalEncounters, path, "nominal_encounters"),
         )
 
         sens_path = os.path.join(path, "sensitivity.parquet")
@@ -299,6 +421,17 @@ class PropagationResult:
             else OrbitStatuses.empty()
         )
 
+        warnings_path = os.path.join(path, "warnings.parquet")
+        warnings = (
+            PropagationWarnings.from_parquet(warnings_path)
+            if os.path.exists(warnings_path)
+            else PropagationWarnings.empty()
+        )
+
+        def _read(table_cls: Any, name: str) -> Any:
+            f = os.path.join(path, name)
+            return table_cls.from_parquet(f) if os.path.exists(f) else table_cls.empty()
+
         return cls(
             states=states,
             events=events,
@@ -306,4 +439,10 @@ class PropagationResult:
             tagged_covariance=tagged_covariance,
             mixtures=MixtureChains.from_dir(path),
             status=status,
+            warnings=warnings,
+            auto_decisions=_read(AutoDecisions, "auto_decisions.parquet"),
+            auto_windows=_read(AutoWindows, "auto_windows.parquet"),
+            auto_row_bases=_read(AutoRowBases, "auto_row_bases.parquet"),
+            row_refusals=_read(RowRefusals, "row_refusals.parquet"),
+            encounters=read_encounter_points(path),
         )

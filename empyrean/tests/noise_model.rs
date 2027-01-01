@@ -62,8 +62,7 @@ fn fit(ctx: &Context, cfg: &ODConfig) -> Result<empyrean::DetermineResult, Strin
 #[test]
 fn default_law_is_bit_identical_to_explicit_gaussian() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping: no ephemeris data directory");
-        return;
+        panic!("cannot run: no ephemeris data directory");
     };
     let defaulted = fit(&ctx, &base_config()).expect("default-law fit delivers");
 
@@ -72,7 +71,7 @@ fn default_law_is_bit_identical_to_explicit_gaussian() {
     let explicit = fit(&ctx, &explicit).expect("explicit-Gaussian fit delivers");
 
     // The law is the only thing that changed, and it is the same law, so
-    // the fit is bit-identical — state and posterior covariance alike.
+    // the fit is bit-identical: state and posterior covariance alike.
     assert_eq!(
         defaulted.covariance, explicit.covariance,
         "covariance must be bit-identical between defaulted and explicit Gaussian"
@@ -100,8 +99,7 @@ fn default_law_is_bit_identical_to_explicit_gaussian() {
 #[test]
 fn student_t_with_blunder_gate_reports_the_law_and_calibration() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping: no ephemeris data directory");
-        return;
+        panic!("cannot run: no ephemeris data directory");
     };
     let mut cfg = base_config();
     cfg.weighting.noise_model = NoiseModel::StudentT { nu: 4.0 };
@@ -160,14 +158,13 @@ fn student_t_with_blunder_gate_reports_the_law_and_calibration() {
 #[test]
 fn student_t_with_rejection_unset_is_refused() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping: no ephemeris data directory");
-        return;
+        panic!("cannot run: no ephemeris data directory");
     };
     // A non-Gaussian law with rejection left at the engine default (None)
     // is refused rather than silently chosen for. This refusal is a
     // fit-time ODError (DetermineError::OD(NoiseModelRejectionUnset)), so
     // it surfaces as a per-object DetermineFailure carrying the specific
-    // OD-error variant — NOT a config-build error (the nu refusals below
+    // OD-error variant, NOT a config-build error (the nu refusals below
     // take that other path).
     let mut unset = base_config();
     unset.weighting.noise_model = NoiseModel::StudentT { nu: 4.0 };
@@ -190,7 +187,7 @@ fn student_t_with_rejection_unset_is_refused() {
         failure.od_error
     );
 
-    // The same law with rejection declared on does deliver — proving the
+    // The same law with rejection declared on does deliver, proving the
     // refusal is specifically about the unset pairing, not the law.
     let mut declared = base_config();
     declared.weighting.noise_model = NoiseModel::StudentT { nu: 4.0 };
@@ -208,8 +205,7 @@ fn student_t_with_rejection_unset_is_refused() {
 #[test]
 fn a_per_station_rule_reports_its_law_on_that_station_alone() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping: no ephemeris data directory");
-        return;
+        panic!("cannot run: no ephemeris data directory");
     };
     // Pick a station that appears in the fixture.
     let obs = eros(&ctx);
@@ -217,8 +213,7 @@ fn a_per_station_rule_reports_its_law_on_that_station_alone() {
         let c = o.obs_code.clone();
         (!c.trim().is_empty()).then_some(c)
     }) else {
-        eprintln!("skipping: fixture carries no station code");
-        return;
+        panic!("cannot run: fixture carries no station code");
     };
 
     let mut cfg = base_config();
@@ -226,13 +221,18 @@ fn a_per_station_rule_reports_its_law_on_that_station_alone() {
     cfg.weighting.additional_layers = vec![
         empyrean::WeightingLayer::ObservatoryRule {
             obs_code: target.clone(),
-            sigma: [0.5, 0.5],
+            sigma: Some([0.5, 0.5]),
+            sigma_scope: empyrean::SigmaScope::EveryRow,
             start_epoch: None,
             end_epoch: None,
             scale: 1.0,
             noise_model: Some(NoiseModel::StudentT { nu: 4.0 }),
         },
-        empyrean::WeightingLayer::NightlyDeweighting { max_gap_days: 0.5 },
+        empyrean::WeightingLayer::NightlyDeweighting {
+            max_gap_days: 0.5,
+            scope: empyrean::NightlyScope::CcdRows,
+            scheme: empyrean::NightlyScheme::VFCC2017,
+        },
     ];
     cfg.rejection = RejectionConfig {
         enabled: Some(true),
@@ -267,8 +267,7 @@ fn a_per_station_rule_reports_its_law_on_that_station_alone() {
 #[test]
 fn expected_information_is_accepted_under_a_student_t_law() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping: no ephemeris data directory");
-        return;
+        panic!("cannot run: no ephemeris data directory");
     };
     let mut cfg = base_config();
     cfg.weighting.noise_model = NoiseModel::StudentT { nu: 4.0 };
@@ -295,11 +294,10 @@ fn expected_information_is_accepted_under_a_student_t_law() {
 #[test]
 fn nu_at_or_below_two_is_refused_at_the_boundary() {
     let Some(ctx) = try_context() else {
-        eprintln!("skipping: no ephemeris data directory");
-        return;
+        panic!("cannot run: no ephemeris data directory");
     };
     // ν ≤ 2 has no finite variance and is refused by name at the FFI
-    // boundary — the determine call itself errors.
+    // boundary; the determine call itself errors.
     let mut cfg = base_config();
     cfg.weighting.noise_model = NoiseModel::StudentT { nu: 2.0 };
     cfg.rejection = RejectionConfig {

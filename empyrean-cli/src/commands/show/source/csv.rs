@@ -1,4 +1,4 @@
-//! CSV row source — one record resident at a time.
+//! CSV row source: one record resident at a time.
 //!
 //! RFC 4180 shape: comma separated, `"` quoted, `""` for a literal quote
 //! inside a quoted field, and newlines permitted inside quotes. The
@@ -66,7 +66,7 @@ impl RowSource for CsvSource {
 
 /// Read one CSV record, or `None` at end of file.
 ///
-/// Fields accumulate as bytes and are decoded as UTF-8 once complete —
+/// Fields accumulate as bytes and are decoded as UTF-8 once complete:
 /// pushing each byte as a `char` would mangle every non-ASCII designation
 /// in the file (`Faye`, `Encke`, and every observatory name with an
 /// accent) into mojibake.

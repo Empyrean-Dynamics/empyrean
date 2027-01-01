@@ -2,7 +2,7 @@
 
 ``Path.mkdir(exist_ok=True)`` re-raises ``FileExistsError`` whenever the
 path exists but is not a directory, and ``mkdir(2)`` never follows a
-trailing symbolic link — so a data dir that is a link to nowhere raises a
+trailing symbolic link, so a data dir that is a link to nowhere raises a
 bare ``[Errno 17] File exists`` that names neither the link nor its
 target. These pin the diagnosis on :func:`empyrean._ensure_data_dir`
 directly: no kernels, no network, no global context.
@@ -19,7 +19,7 @@ def test_a_real_directory_is_created_and_reused(tmp_path):
     target = tmp_path / "nested" / "data"
     _ensure_data_dir(target)
     assert target.is_dir()
-    # Idempotent — a second call over an existing directory is a no-op.
+    # Idempotent: a second call over an existing directory is a no-op.
     _ensure_data_dir(target)
     assert target.is_dir()
 

@@ -3,7 +3,7 @@
 //! acceptability thresholds).
 //!
 //! The weighting / debiasing / rejection / per-station nuisance
-//! sub-configs live in their own sibling modules — see
+//! sub-configs live in their own sibling modules; see
 //! [`super::weighting`], [`super::debiasing`], [`super::rejection`],
 //! [`super::nuisance`].
 
@@ -11,7 +11,7 @@ pub use crate::propagate::ForceModelTier;
 
 use super::debiasing::{DebiasingConfig, DebiasingResolution};
 use super::nuisance::StationRADecConfig;
-use super::rejection::{RejectionConfig, RejectionKind};
+use super::rejection::{RejectionConfig, RejectionKind, RejectionSchedule};
 use super::result::{OriginPolicy, OutputEpoch, PhotometryModel, SolveForParams};
 use super::weighting::{SigmaPolicy, WeightingConfig, WeightingPreset, weighting_layer_to_ffi};
 
@@ -92,6 +92,15 @@ pub struct AcceptabilityThresholds {
     pub min_arc_days: f64,
     /// Maximum acceptable σₐ / |a|.
     pub fractional_sigma_a: f64,
+    /// The smallest fraction of the observations a fit may keep and still be
+    /// acceptable (default 0.5).
+    pub min_selected_fraction: f64,
+    /// The smallest fraction of the arc's span the kept observations must
+    /// cover (default 0.8).
+    pub min_selected_arc_fraction: f64,
+    /// The longest stretch, in days, between the last kept observation and
+    /// the end of the arc that an acceptable fit may leave (default 30).
+    pub max_trailing_gap_days: f64,
 }
 
 impl Default for AcceptabilityThresholds {
@@ -102,6 +111,9 @@ impl Default for AcceptabilityThresholds {
             at_ct_ratio: 3.0,
             min_arc_days: 7.0,
             fractional_sigma_a: 0.1,
+            min_selected_fraction: 0.5,
+            min_selected_arc_fraction: 0.8,
+            max_trailing_gap_days: 30.0,
         }
     }
 }
@@ -114,16 +126,17 @@ impl Default for AcceptabilityThresholds {
 ///
 /// # Sentinel rule (footgun)
 ///
-/// Numeric fields here are FFI sentinels — `0` / `0.0` does **not**
+/// Numeric fields here are FFI sentinels: `0` / `0.0` does **not**
 /// mean "tightest possible". It means "use the engine default" (e.g.
-/// `convergence_tol = 0.0` resolves to `1e-5`, not 0; `epsilon = 0.0`
-/// resolves to `1e-9`). To force a specific value, set it explicitly
-/// — including the engine default if you want to lock that in
+/// `convergence_tol = 0.0` resolves to the engine's `1e-10`, not 0;
+/// `epsilon = 0.0` resolves to `1e-7`). To force a specific value, set it explicitly,
+/// including the engine default if you want to lock that in
 /// against a future default change.
 ///
-/// Documented negative-value sentinels
-/// (`iod.opposition_gap_days < 0`, `rejection.lambda < 0`) retain
-/// their disable-this-feature meanings.
+/// The documented negative-value sentinel
+/// (`iod.opposition_gap_days < 0`) retains its disable-this-feature
+/// meaning. A rejection threshold that is NaN or negative is refused by
+/// name, not run as the default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ODConfig {
     // ── Shared (all OD entry points) ────────────────────────────────
@@ -137,24 +150,23 @@ pub struct ODConfig {
     /// - [`IntegratorChoice::DOP853`](crate::IntegratorChoice::DOP853):
     ///   relative tolerance, paired with a fixed `atol = 1e-14`.
     ///
-    /// `0.0` → engine default (1e-9). The OD pipeline uses whatever
+    /// `0.0` → the distribution GR15 default
+    /// ([`GR15_DEFAULT_EPSILON`](crate::GR15_DEFAULT_EPSILON), 1e-7). The OD pipeline uses whatever
     /// integrator the underlying propagation config selects; if you
     /// switch backends, re-validate against your accuracy budget.
     pub epsilon: f64,
-    /// Maximum light-time iterations. 0 → engine default (3).
-    pub max_light_time_iterations: usize,
     /// Threads for batch operations. 0 → all available cores.
     pub num_threads: usize,
     /// Output reference frame.
     pub frame: crate::coordinate::Frame,
-    /// Observation weighting pipeline. Default = `enabled` + VFCC2017
+    /// Observation weighting pipeline. Default = `enabled` + the empyrean
     /// preset (production hot path).
     pub weighting: WeightingConfig,
     /// Catalog-bias-correction configuration. Default = `enabled` +
     /// EFCC2020 standard resolution (production hot path).
     pub debiasing: DebiasingConfig,
     /// Bodies to exclude from the perturber set (for self-determination
-    /// of perturbed asteroids — e.g. fitting Eros while excluding
+    /// of perturbed asteroids, e.g. fitting Eros while excluding
     /// [`Origin::asteroid(433)`](crate::Origin::asteroid)). Empty = use all.
     pub excluded_perturbers: Vec<crate::coordinate::Origin>,
     /// Origin-policy selector. Default [`OriginPolicy::Auto`]
@@ -173,12 +185,15 @@ pub struct ODConfig {
     pub output_epoch: OutputEpoch,
     /// Maximum DC iterations. 0 → engine default (100).
     pub max_iterations: u32,
-    /// DC convergence tolerance, tested on the **undamped** Gauss–Newton
-    /// step's quadratic form — the number published back as
+    /// DC convergence tolerance, tested on the **undamped** Gauss-Newton
+    /// step's quadratic form, the number published back as
     /// [`DetermineResult::gn_step_qnorm`](crate::DetermineResult::gn_step_qnorm),
     /// NOT the μ-damped
     /// [`update_norm`](crate::DetermineResult::update_norm), which this
-    /// tolerance does not bound. 0.0 → engine default (1e-5).
+    /// tolerance does not bound. Default `1e-10`, the engine's: the
+    /// statistical `1e-5` of the fit's own σ polished to the noise floor,
+    /// so that where a fit ends does not depend on where it started. 0.0 →
+    /// the engine's default.
     pub convergence_tol: f64,
     /// Allow the outward-expansion pipeline to truncate a sub-arc it
     /// cannot fit as one piece. Default `true` (the engine default).
@@ -191,12 +206,12 @@ pub struct ODConfig {
     /// [`rejection`](Self::rejection) is orthogonal and still runs (turn
     /// it off too to fit the whole arc or fail), and under
     /// [`OriginPolicy::Auto`] the refusal feeds the origin cascade rather
-    /// than surfacing — pin the origin to get a pure loud failure.
+    /// than surfacing; pin the origin to get a pure loud failure.
     pub allow_arc_truncation: bool,
     /// Master switch for the co-orbital IOD lane. Default `true` (the
     /// engine default).
     ///
-    /// Enabling it does not route ordinary objects through the lane — it
+    /// Enabling it does not route ordinary objects through the lane; it
     /// still fires only when every co-orbitality gate passes. Set `false`
     /// to force the historical cascade.
     pub coorbital_enabled: bool,
@@ -211,7 +226,8 @@ pub struct ODConfig {
     /// Per-station RA/Dec bias config. Honored only when
     /// `fit_station_biases` is true.
     pub station_radec: StationRADecConfig,
-    /// Use span-grouped Jacobian reuse.
+    /// Retired: span-grouped Jacobian reuse no longer exists. Must be
+    /// `false` (the default); `true` is refused.
     pub use_span_grouping: bool,
 
     // ── Rejection ──────────────────────────────────────────────────
@@ -223,7 +239,7 @@ pub struct ODConfig {
     pub output_representation: crate::coordinate::Representation,
     /// Permit solving a thrust Δv segment whose burn window is not
     /// bracketed by observations (the state absorbs it otherwise; the
-    /// Gates prior then carries it). Default `false` — refuse loudly.
+    /// Gates prior then carries it). Default `false`: refuse loudly.
     pub allow_unbracketed_maneuvers: bool,
     /// Post-OD photometric fit. `None` (default) disables it; the fit
     /// runs after the orbit is solved and never touches the state.
@@ -233,13 +249,76 @@ pub struct ODConfig {
     /// [`UncertaintyMethod::FirstOrder`](crate::UncertaintyMethod::FirstOrder)
     /// (the default) is delivered and
     /// [`UncertaintyMethod::auto`](crate::UncertaintyMethod::auto) resolves
-    /// to first order — reported on
+    /// to first order, reported on
     /// [`DetermineResult::resolved_method`](crate::DetermineResult::resolved_method)
     /// and, for `Auto`, on
     /// [`DetermineResult::warnings`](crate::DetermineResult::warnings).
     /// Every richer method (`SecondOrder` / `SigmaPoint` / `MonteCarlo` /
     /// `Mixture`) is refused by name rather than silently downgraded.
     pub uncertainty_method: crate::UncertaintyMethod,
+    /// Form the expansion index of the row a fit delivers at a date outside its
+    /// data hull. Default `false`: only `Auto` forms it, so a default fit does
+    /// not pay for a second-order run. The index says whether the delivered
+    /// first-order covariance still describes the distribution at that date;
+    /// forming it costs one extra second-order propagation of the orbit, and
+    /// without it the row reads "no curvature propagated". A date inside the
+    /// hull is solved there and flies nothing, so the switch does nothing
+    /// there. The switch never changes a delivered value.
+    pub assess_expansion_validity: bool,
+    /// What the variances a seed orbit declares mean to a determination. See
+    /// [`SeedPrior`]. Default [`SeedPrior::StartingPoint`].
+    pub seed_prior: SeedPrior,
+}
+
+/// What the variances a seed orbit declares on a solved or considered
+/// non-state axis mean to a determination.
+///
+/// With [`Parameters`](Self::Parameters) the fit is
+/// \\(P = (H^\\top W H + \\Lambda)^{-1}\\), the prior \\(\\Lambda\\) centred on the
+/// declared parameter values and zero on the state: the rows are counted once.
+/// A determination setting: [`Context::determine`](crate::Context::determine)
+/// with no seed, a seed that declares no variance on a solved or considered
+/// axis, and [`Context::refine`](crate::Context::refine) (whose prior is the
+/// whole joint) each refuse it by name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SeedPrior {
+    /// Nothing the seed declares is read as a prior (the default).
+    #[default]
+    StartingPoint,
+    /// Every variance the seed declares on a solved or considered non-state
+    /// axis is that axis's prior.
+    Parameters,
+}
+
+impl SeedPrior {
+    /// The wire name: `"starting_point"` or `"parameters"`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SeedPrior::StartingPoint => "starting_point",
+            SeedPrior::Parameters => "parameters",
+        }
+    }
+
+    pub(crate) fn to_ffi(self) -> u8 {
+        match self {
+            SeedPrior::StartingPoint => empyrean_sys::EMPYREAN_SEED_PRIOR_STARTING_POINT as u8,
+            SeedPrior::Parameters => empyrean_sys::EMPYREAN_SEED_PRIOR_PARAMETERS as u8,
+        }
+    }
+}
+
+impl std::str::FromStr for SeedPrior {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "starting_point" => Ok(SeedPrior::StartingPoint),
+            "parameters" => Ok(SeedPrior::Parameters),
+            other => Err(format!(
+                "unknown seed_prior {other:?} (starting_point or parameters)"
+            )),
+        }
+    }
 }
 
 /// One band-to-Johnson-V conversion: the additive offset to V
@@ -256,12 +335,12 @@ pub struct BandConversion {
 
 /// Caller-supplied band→V conversions for the post-OD photometric fit.
 ///
-/// [`default`](Self::default) is the MPC Magnitude Bands table unchanged
-/// — the fit converts every reported survey-band magnitude to Johnson V
+/// [`default`](Self::default) is the MPC Magnitude Bands table unchanged:
+/// the fit converts every reported survey-band magnitude to Johnson V
 /// with it. [`with`](Self::with) supplies an entry: it replaces a code the
 /// MPC table carries or adds one it does not (the LSST `Lu Lg Lr Li Lz
 /// Ly`, Gaia `Gb`/`Gr`, the wide `VR`, …). The LSST codes carry no MPC
-/// default and are refused by name until supplied — their magnitudes are
+/// default and are refused by name until supplied; their magnitudes are
 /// then excluded from the photometric fit with a report, and the
 /// astrometry is unaffected. The comet magnitude flags `T`/`N` are refused
 /// regardless of any supplied entry. Each converted band's offset is
@@ -294,7 +373,7 @@ impl BandConversions {
             .map(|(code, conv)| (code.as_str(), *conv))
     }
 
-    /// True when no entry is supplied — the fit runs on the MPC table.
+    /// True when no entry is supplied; the fit runs on the MPC table.
     pub fn is_empty(&self) -> bool {
         self.supplied.is_empty()
     }
@@ -384,14 +463,13 @@ impl PhotometryConfig {
 impl Default for ODConfig {
     fn default() -> Self {
         // Production hot path:
-        //   - VFCC2017 station weighting + nightly de-weighting on
+        //   - empyrean weighting on (the VFCC2017 rules and nightly law, and the stated-sigma rule for station 274)
         //   - EFCC2020 catalog debiasing on (if `bias.dat` is on disk)
         //   - SolveForParams::Auto (escalates 6→9 params on poor fit)
         //   - Adaptive rejection enabled
         Self {
             force_model: ForceModelTier::Standard,
-            epsilon: 1e-9,
-            max_light_time_iterations: 3,
+            epsilon: crate::GR15_DEFAULT_EPSILON,
             num_threads: 0,
             frame: crate::coordinate::Frame::ICRF,
             weighting: WeightingConfig::default(),
@@ -401,11 +479,11 @@ impl Default for ODConfig {
             iod: IODConfig::default(),
             output_epoch: OutputEpoch::default(),
             max_iterations: 100,
-            // 1e-5 on \\(\Delta\mathbf{x}^\top \mathcal{N} \, \Delta\mathbf{x}\\) —
-            // tighter than survey-grade so the FFI path and the direct-engine
-            // path agree at sub-meter level rather than the noise floor a
-            // looser tol leaves behind.
-            convergence_tol: 1e-5,
+            // The engine's default (a test pins it against the C layer's own
+            // resolution of 0.0): 1e-10 on
+            // \\(\Delta\mathbf{x}^\top \mathcal{N} \, \Delta\mathbf{x}\\), the
+            // statistical 1e-5 polished to the noise floor.
+            convergence_tol: 1e-10,
             allow_arc_truncation: true,
             coorbital_enabled: true,
             solve_for: SolveForParams::Auto,
@@ -420,6 +498,8 @@ impl Default for ODConfig {
             allow_unbracketed_maneuvers: false,
             photometry: None,
             uncertainty_method: crate::UncertaintyMethod::FirstOrder,
+            assess_expansion_validity: false,
+            seed_prior: SeedPrior::StartingPoint,
         }
     }
 }
@@ -428,7 +508,7 @@ impl Default for ODConfig {
 /// FFI struct holds raw pointers into this struct's owned `Vec`s /
 /// `CString`; drop the keepalive only after the FFI call has returned.
 //
-// Fields aren't "read" in Rust — the FFI struct points into them and
+// Fields aren't "read" in Rust; the FFI struct points into them and
 // they exist purely for lifetime extension. `#[allow(dead_code)]`
 // suppresses the false-positive dead-code warning.
 #[allow(dead_code)]
@@ -443,10 +523,70 @@ pub(crate) struct ODConfigKeepalive {
     pub band_conversions: Vec<empyrean_sys::EmpyreanBandConversion>,
 }
 
+/// The C-ABI weighting configuration of a [`WeightingConfig`], with the layer
+/// rows it points into. The rows live on the heap, so the pointer stays valid
+/// while the returned `Vec` is kept alive and not mutated.
+pub(crate) fn weighting_to_ffi(
+    w: &WeightingConfig,
+) -> crate::error::Result<(
+    empyrean_sys::EmpyreanWeightingConfig,
+    Vec<empyrean_sys::EmpyreanWeightingLayer>,
+)> {
+    let weighting_layers: Vec<empyrean_sys::EmpyreanWeightingLayer> = w
+        .additional_layers
+        .iter()
+        .enumerate()
+        .map(|(idx, layer)| weighting_layer_to_ffi(idx, layer))
+        .collect::<crate::error::Result<Vec<_>>>()?;
+    let weighting = empyrean_sys::EmpyreanWeightingConfig {
+        enabled: u8::from(w.enabled),
+        preset: match w.preset {
+            WeightingPreset::None => empyrean_sys::EMPYREAN_WEIGHTING_PRESET_NONE as u8,
+            WeightingPreset::VFCC2017 => empyrean_sys::EMPYREAN_WEIGHTING_PRESET_VFCC2017 as u8,
+            WeightingPreset::Empyrean => empyrean_sys::EMPYREAN_WEIGHTING_PRESET_EMPYREAN as u8,
+        },
+        default_sigma_arcsec: w.default_sigma_arcsec,
+        sigma_policy: match w.sigma_policy {
+            None => -1,
+            Some(SigmaPolicy::DefaultOnly) => {
+                empyrean_sys::EMPYREAN_SIGMA_POLICY_DEFAULT_ONLY as i32
+            }
+            Some(SigmaPolicy::Floor) => empyrean_sys::EMPYREAN_SIGMA_POLICY_FLOOR as i32,
+            Some(SigmaPolicy::Replace) => empyrean_sys::EMPYREAN_SIGMA_POLICY_REPLACE as i32,
+        },
+        additional_layers: if weighting_layers.is_empty() {
+            std::ptr::null()
+        } else {
+            weighting_layers.as_ptr()
+        },
+        num_additional_layers: weighting_layers.len(),
+        noise_model: w.noise_model.to_ffi(),
+        covariance_information: w.covariance_information.to_ffi(),
+        preset_nightly_off: u8::from(!w.preset_nightly),
+    };
+    Ok((weighting, weighting_layers))
+}
+
 impl ODConfig {
     pub(crate) fn to_ffi_with(
         &self,
     ) -> crate::error::Result<(empyrean_sys::EmpyreanODConfig, ODConfigKeepalive)> {
+        self.rejection.validate()?;
+        // The C layer reads 0 as "use the engine's default"; here a zero cap
+        // is a mistake, not a request for the default, so it is refused by
+        // name. State the default (100) by writing it.
+        if self.max_iterations == 0 {
+            return Err(crate::error::Error::invalid_input(
+                "max_iterations = 0 is refused: a fit takes at least one iteration \
+                 (leave the field at its default, 100, to use the default)",
+            ));
+        }
+        if self.use_span_grouping {
+            return Err(crate::error::Error::invalid_input(
+                "use_span_grouping is retired: span-grouped Jacobian reuse no longer \
+                 exists; leave it false",
+            ));
+        }
         let perturbers: Vec<i32> = self
             .excluded_perturbers
             .iter()
@@ -474,38 +614,8 @@ impl ODConfig {
             band_conversions.as_ptr()
         };
         // Materialize weighting layers (validates obs_codes against
-        // the 4-byte C-ABI field — no silent truncation).
-        let weighting_layers: Vec<empyrean_sys::EmpyreanWeightingLayer> = self
-            .weighting
-            .additional_layers
-            .iter()
-            .enumerate()
-            .map(|(idx, layer)| weighting_layer_to_ffi(idx, layer))
-            .collect::<crate::error::Result<Vec<_>>>()?;
-        let weighting = empyrean_sys::EmpyreanWeightingConfig {
-            enabled: u8::from(self.weighting.enabled),
-            preset: match self.weighting.preset {
-                WeightingPreset::None => empyrean_sys::EMPYREAN_WEIGHTING_PRESET_NONE as u8,
-                WeightingPreset::VFCC2017 => empyrean_sys::EMPYREAN_WEIGHTING_PRESET_VFCC2017 as u8,
-                WeightingPreset::NEODYS => empyrean_sys::EMPYREAN_WEIGHTING_PRESET_NEODYS as u8,
-            },
-            default_sigma_arcsec: self.weighting.default_sigma_arcsec,
-            sigma_policy: match self.weighting.sigma_policy {
-                None => -1,
-                Some(SigmaPolicy::DefaultOnly) => {
-                    empyrean_sys::EMPYREAN_SIGMA_POLICY_DEFAULT_ONLY as i32
-                }
-                Some(SigmaPolicy::Floor) => empyrean_sys::EMPYREAN_SIGMA_POLICY_FLOOR as i32,
-            },
-            additional_layers: if weighting_layers.is_empty() {
-                std::ptr::null()
-            } else {
-                weighting_layers.as_ptr()
-            },
-            num_additional_layers: weighting_layers.len(),
-            noise_model: self.weighting.noise_model.to_ffi(),
-            covariance_information: self.weighting.covariance_information.to_ffi(),
-        };
+        // the 4-byte C-ABI field, no silent truncation).
+        let (weighting, weighting_layers) = weighting_to_ffi(&self.weighting)?;
         // Materialize debiasing config (CString for the optional path).
         let bias_dat_path = self
             .debiasing
@@ -531,7 +641,6 @@ impl ODConfig {
         let cfg = empyrean_sys::EmpyreanODConfig {
             force_model: self.force_model as i32,
             epsilon: self.epsilon,
-            max_light_time_iterations: self.max_light_time_iterations,
             num_threads: self.num_threads,
             frame: self.frame as i32,
             weighting,
@@ -571,7 +680,7 @@ impl ODConfig {
             convergence_tol: self.convergence_tol,
             // Tri-state at the ABI: this wrapper always states a value,
             // so the engine-default branch (negative) is never taken from
-            // here — the Rust surface's own default carries it instead.
+            // here; the Rust surface's own default carries it instead.
             allow_arc_truncation: i8::from(self.allow_arc_truncation),
             coorbital_enabled: i8::from(self.coorbital_enabled),
             solve_for: self.solve_for.to_int(),
@@ -613,11 +722,13 @@ impl ODConfig {
                 max_threshold: self.rejection.max_threshold,
                 chi2_rej: self.rejection.chi2_rej,
                 chi2_rec: self.rejection.chi2_rec,
-                max_passes: self.rejection.max_passes,
+                schedule: RejectionSchedule::to_ffi(self.rejection.schedule),
+                has_max_rejected_rows: u8::from(self.rejection.max_rejected_rows.is_some()),
+                max_rejected_rows: self.rejection.max_rejected_rows.map_or(0, |n| n as u64),
             },
             auto_force_model: u8::from(self.auto_force_model),
             output_representation: self.output_representation as i32,
-            // Per-axis flags — read by the C ABI only when solve_for == 3
+            // Per-axis flags, read by the C ABI only when solve_for == 3
             // (EXPLICIT); harmless for the coarse codes.
             solve_for_flags: self.solve_for.flags().to_ffi(),
             allow_unbracketed_maneuvers: u8::from(self.allow_unbracketed_maneuvers),
@@ -628,6 +739,13 @@ impl ODConfig {
                 .map(|p| p.to_ffi(band_ptr, band_conversions.len()))
                 .unwrap_or_default(),
             uncertainty_method: self.uncertainty_method.to_ffi(),
+            selection_gates: empyrean_sys::EmpyreanSelectionGates {
+                min_selected_fraction: self.acceptability.min_selected_fraction,
+                min_selected_arc_fraction: self.acceptability.min_selected_arc_fraction,
+                max_trailing_gap_days: self.acceptability.max_trailing_gap_days,
+            },
+            assess_expansion_validity: u8::from(self.assess_expansion_validity),
+            seed_prior: self.seed_prior.to_ffi(),
         };
         let keep = ODConfigKeepalive {
             perturbers,
@@ -654,7 +772,7 @@ mod uncertainty_method_tests {
     use super::*;
 
     /// The default config marshals the first-order tag across the FFI
-    /// boundary — the OD seam's historical behaviour, now explicit.
+    /// boundary, the OD seam's historical behaviour, now explicit.
     /// Mutation guard: dropping `uncertainty_method` from `to_ffi_with`
     /// would leave the FFI struct's `memset(0)` tag at 0 and pass this one
     /// but fail the SecondOrder case below.
@@ -677,6 +795,50 @@ mod uncertainty_method_tests {
 }
 
 #[cfg(test)]
+mod expansion_switch_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_off_by_default_and_marshals_when_asked() {
+        assert!(!ODConfig::default().assess_expansion_validity);
+        let (ffi, _keep) = ODConfig::default().to_ffi_with().expect("marshals");
+        assert_eq!(ffi.assess_expansion_validity, 0);
+        let on = ODConfig {
+            assess_expansion_validity: true,
+            ..ODConfig::default()
+        };
+        let (ffi, _keep) = on.to_ffi_with().expect("marshals");
+        assert_eq!(ffi.assess_expansion_validity, 1);
+    }
+}
+
+#[cfg(test)]
+mod seed_prior_tests {
+    use super::*;
+
+    /// The setting is the starting point by default, marshals as its own
+    /// byte, and its names parse back. Mutations that must fail it: swap the
+    /// two bytes; read an unknown name as the default.
+    #[test]
+    fn seed_prior_marshals_and_parses_by_name() {
+        assert_eq!(ODConfig::default().seed_prior, SeedPrior::StartingPoint);
+        let (ffi, _keep) = ODConfig::default().to_ffi_with().expect("marshals");
+        assert_eq!(ffi.seed_prior, 0);
+        let on = ODConfig {
+            seed_prior: SeedPrior::Parameters,
+            ..ODConfig::default()
+        };
+        let (ffi, _keep) = on.to_ffi_with().expect("marshals");
+        assert_eq!(ffi.seed_prior, 1);
+        for p in [SeedPrior::StartingPoint, SeedPrior::Parameters] {
+            assert_eq!(p.name().parse::<SeedPrior>(), Ok(p));
+        }
+        let e = "prior".parse::<SeedPrior>().unwrap_err();
+        assert!(e.contains("starting_point or parameters"), "{e}");
+    }
+}
+
+#[cfg(test)]
 mod band_conversion_tests {
     use super::*;
 
@@ -693,7 +855,7 @@ mod band_conversion_tests {
         assert_eq!(ffi.photometry.band_conversions_len, 0);
     }
 
-    /// Photometry with the default (empty) table marshals no rows — the
+    /// Photometry with the default (empty) table marshals no rows; the
     /// engine applies the MPC table, not an empty one.
     #[test]
     fn default_table_marshals_no_rows() {
@@ -837,5 +999,91 @@ mod noise_model_config_tests {
             ffi.weighting.noise_model.tag as u32,
             empyrean_sys::EMPYREAN_NOISE_MODEL_GAUSSIAN
         );
+    }
+
+    /// The C initialiser fills what this wrapper sends when nothing is set:
+    /// every field of the two structs agrees, printed field by field.
+    #[test]
+    fn the_c_initialiser_is_what_the_wrapper_sends() {
+        let (rust, _keep) = ODConfig::default().to_ffi_with().unwrap();
+        let mut c: empyrean_sys::EmpyreanODConfig = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { empyrean_sys::empyrean_od_config_default(&mut c) },
+            0
+        );
+        assert_same(&format!("{rust:#?}"), &format!("{c:#?}"));
+    }
+
+    #[test]
+    fn the_c_propagation_and_ephemeris_initialisers_are_what_the_wrapper_sends() {
+        let (rust, _keep) = crate::propagate::PropagationConfig::default().to_ffi_with();
+        let mut c: empyrean_sys::EmpyreanPropagationConfig = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { empyrean_sys::empyrean_propagation_config_default(&mut c) },
+            0
+        );
+        assert_same(&format!("{rust:#?}"), &format!("{c:#?}"));
+
+        let (rust, _keep) = crate::ephemeris::EphemerisConfig::default()
+            .to_ffi_with()
+            .unwrap();
+        let mut c: empyrean_sys::EmpyreanEphemerisConfig = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { empyrean_sys::empyrean_ephemeris_config_default(&mut c) },
+            0
+        );
+        assert_same(&format!("{rust:#?}"), &format!("{c:#?}"));
+    }
+
+    fn assert_same(r: &str, c: &str) {
+        let diff: Vec<String> = r
+            .lines()
+            .zip(c.lines())
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| format!("rust {} | c {}", a.trim(), b.trim()))
+            .collect();
+        assert!(diff.is_empty(), "differs:\n{}", diff.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A zero iteration cap is refused by name where the C layer would read
+    /// it as the default; the default's own value is accepted.
+    #[test]
+    fn a_zero_iteration_cap_is_refused() {
+        let zero = ODConfig {
+            max_iterations: 0,
+            ..ODConfig::default()
+        };
+        let err = zero.to_ffi_with().err().expect("0 must be refused");
+        assert!(
+            err.to_string().contains("max_iterations = 0"),
+            "the refusal must name the field: {err}"
+        );
+        assert!(ODConfig::default().to_ffi_with().is_ok());
+        let one = ODConfig {
+            max_iterations: 1,
+            ..ODConfig::default()
+        };
+        assert!(one.to_ffi_with().is_ok());
+    }
+
+    /// The retired span-grouping knob is refused by name; its default
+    /// (false) is accepted.
+    #[test]
+    fn the_retired_span_grouping_knob_is_refused() {
+        let on = ODConfig {
+            use_span_grouping: true,
+            ..ODConfig::default()
+        };
+        let err = on.to_ffi_with().err().expect("true must be refused");
+        assert!(
+            err.to_string().contains("use_span_grouping is retired"),
+            "the refusal must name the field: {err}"
+        );
+        assert!(ODConfig::default().to_ffi_with().is_ok());
     }
 }

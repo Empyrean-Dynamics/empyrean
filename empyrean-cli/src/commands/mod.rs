@@ -1,10 +1,18 @@
 pub mod cache;
 pub mod determine;
+pub mod engine_args;
 pub mod ephemeris;
+pub mod fit_controls;
+pub mod fit_settings;
+pub mod impacts;
 pub mod init;
+pub mod plan;
+pub mod planning_args;
 pub mod propagate;
 pub mod query;
+pub mod refine;
 pub mod show;
+pub mod visibility;
 
 use std::path::{Path, PathBuf};
 
@@ -37,8 +45,8 @@ impl DataOptions {
     ///
     /// `refresh` records what the *flags* asked for. The floor is applied
     /// by the wrapper inside context construction, so anything this CLI
-    /// does over the network **before** building a context — `init`'s
-    /// kernel download, above all — has to consult this instead, or the
+    /// does over the network **before** building a context, `init`'s
+    /// kernel download, above all, has to consult this instead, or the
     /// floor would cover the load and not the fetch, which is the half
     /// that touches the network.
     pub fn effective_refresh(&self) -> bool {
@@ -51,7 +59,7 @@ impl DataOptions {
     /// daemon's context was built once, at `serve` time, under whatever
     /// options that invocation carried. There is no way to apply a
     /// client's offline request to it after the fact, so an offline
-    /// client runs in-process instead — the same reason
+    /// client runs in-process instead; the same reason
     /// `--tagged-covariance` and `--thrust-arcs` fall through. Serving
     /// the request anyway would ignore the flag without saying so.
     pub fn daemon_eligible(&self) -> bool {
@@ -93,7 +101,7 @@ impl DataOptions {
 /// own context line.
 ///
 /// A batch call fails as a whole. When the failure belongs to one orbit,
-/// [`empyrean::Error`] says which — and that line is the remedy, in the
+/// [`empyrean::Error`] says which, and that line is the remedy, in the
 /// same way the absent-file list is the remedy for a strict-offline
 /// failure, so it gets the same treatment: its own block rather than a
 /// clause buried at the end of one long line. A failure that names no
@@ -112,16 +120,44 @@ pub fn with_orbit_context(e: empyrean::Error) -> anyhow::Error {
     anyhow::Error::new(e).context(named)
 }
 
+/// The text that names an observation file's refusal: the file, the line
+/// and the column the reader named, then the reader's own message. A failure
+/// that is not a refusal of the file's contents passes through with only the
+/// file named.
+pub fn ades_refusal_text(path: &str, e: &empyrean::Error) -> String {
+    match e.ades_error() {
+        Some(a) => {
+            let mut at = path.to_string();
+            if let Some(line) = a.line() {
+                at.push_str(&format!(", line {line}"));
+            }
+            if let Some(column) = a.column() {
+                at.push_str(&format!(", column {column}"));
+            }
+            format!("{at}: {}", a.message())
+        }
+        None => format!("{path}: {e}"),
+    }
+}
+
 /// Load a context for a command, printing how long it took (the existing
 /// `Loaded context (Ns)` line every subcommand emits) and, when
-/// `--no-refresh` is in force, saying so before the attempt — an offline
-/// failure should never look like a mysterious missing kernel.
-pub fn load_context(data: &DataOptions) -> Result<empyrean::Context> {
+/// `--no-refresh` is in force, saying so before the attempt: an offline
+/// failure should never look like a mysterious missing kernel. The `--spk`
+/// kernels are attached on top of the registered set, in the order given.
+pub fn load_context_with_spk(
+    data: &DataOptions,
+    spk: &engine_args::SpkArgs,
+) -> Result<empyrean::Context> {
+    // The kernels are checked before the engine is touched, so a wrong
+    // path costs no context load.
+    spk.check()?;
     let t0 = std::time::Instant::now();
     if !data.effective_refresh() {
         eprintln!("Loading context (strict offline, no downloads)...");
     }
-    let ctx = data.build_context().context("failed to load context")?;
+    let mut ctx = data.build_context().context("failed to load context")?;
+    spk.attach(&mut ctx)?;
     eprintln!("Loaded context ({:.1}s)", t0.elapsed().as_secs_f64());
     Ok(ctx)
 }
@@ -200,7 +236,7 @@ mod data_options_tests {
     }
 
     /// An offline request must never be served by a daemon whose context
-    /// was built under a different policy — that would ignore the flag
+    /// was built under a different policy, that would ignore the flag
     /// without saying so.
     #[test]
     fn offline_requests_bypass_the_daemon() {
@@ -218,8 +254,8 @@ mod data_options_tests {
     }
 
     /// `EMPYREAN_OFFLINE=1` is a floor over `--no-refresh`, so anything
-    /// this CLI does over the network *before* building a context — the
-    /// `init` download above all — has to see it. It only ever removes
+    /// this CLI does over the network *before* building a context, the
+    /// `init` download above all, has to see it. It only ever removes
     /// network access, never grants it.
     #[test]
     fn the_offline_env_floors_effective_refresh() {
@@ -239,7 +275,7 @@ mod data_options_tests {
                 "a floored run must also bypass the daemon"
             );
         });
-        // Only the exact value 1 asserts the floor — a half-set variable
+        // Only the exact value 1 asserts the floor: a half-set variable
         // must not quietly change behaviour.
         for v in ["0", "true", "yes", ""] {
             with_offline(Some(v), || {
@@ -252,7 +288,7 @@ mod data_options_tests {
     }
 
     /// A `DataOptions` carrying a directory hands exactly that directory
-    /// to the wrapper — no silent substitution of the platform default.
+    /// to the wrapper; no silent substitution of the platform default.
     #[test]
     fn dir_is_passed_through_verbatim() {
         let data = DataOptions {
@@ -273,7 +309,7 @@ mod data_options_tests {
 mod orbit_context_tests {
     use super::with_orbit_context;
 
-    /// A wrapper error carrying a message and no position — the shape
+    /// A wrapper error carrying a message and no position, the shape
     /// of every failure that belongs to no single orbit. Built as a
     /// literal rather than provoked from the engine so the test needs no
     /// data directory and touches no network.
@@ -285,11 +321,13 @@ mod orbit_context_tests {
             orbit_index: None,
             orbit_id: None,
             epoch_mjd_tdb: None,
+            split: None,
+            ades: None,
         }
     }
 
     /// A failure that names no orbit is printed exactly as it always
-    /// was — no invented row, no extra block.
+    /// was, no invented row, no extra block.
     #[test]
     fn a_failure_with_no_orbit_is_passed_through() {
         let e = unlocated();
@@ -325,7 +363,7 @@ mod orbit_context_tests {
         );
     }
 
-    /// A partial position renders what it has and claims nothing more —
+    /// A partial position renders what it has and claims nothing more:
     /// an index with no id, and an id with no index, both read cleanly.
     #[test]
     fn partial_positions_render_only_what_is_known() {
@@ -345,5 +383,41 @@ mod orbit_context_tests {
             rendered.contains("the batch failed on orbit_id \"2024 YR4\""),
             "{rendered}"
         );
+    }
+}
+
+/// A clap value parser for an MJD: a finite number, refused by name otherwise
+/// (a NaN epoch would deliver every orbit with no rows).
+pub fn finite_mjd(s: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a number (expected an MJD)"))?;
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("'{s}' is not a finite MJD"))
+    }
+}
+
+/// A clap value parser for a number that must be finite and greater than zero.
+pub fn positive_number(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("'{s}' is not a number"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("'{s}' must be a finite number greater than zero"))
+    }
+}
+
+/// A clap value parser for a count that must be at least one (zero would
+/// silently mean the engine's default).
+pub fn at_least_one_count(s: &str) -> Result<u32, String> {
+    let v: u32 = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a whole number"))?;
+    if v == 0 {
+        Err("must be at least 1: zero would mean the engine's default".to_string())
+    } else {
+        Ok(v)
     }
 }

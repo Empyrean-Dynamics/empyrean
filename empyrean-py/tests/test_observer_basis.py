@@ -98,7 +98,7 @@ def test_requested_basis_moves_the_state(frame, origin):
     """A non-default basis must change the numbers, not just the label.
 
     A binding that accepted ``frame=`` / ``origin=`` and then relabelled
-    the untouched ICRF / SSB numbers would be the worst possible failure —
+    the untouched ICRF / SSB numbers would be the worst possible failure:
     correct-looking tags on the wrong vectors. This catches it.
     """
     icrf_ssb = Observers.from_codes(CODES, EPOCHS)
@@ -107,7 +107,7 @@ def test_requested_basis_moves_the_state(frame, origin):
     assert moved.coordinates.frame == frame.value
     assert moved.coordinates.origin.to_pylist() == [str(origin)] * len(moved)
     assert not np.allclose(_xyz(icrf_ssb), _xyz(moved)), (
-        f"({frame}, {origin}) returned the ICRF/SSB vectors unchanged — "
+        f"({frame}, {origin}) returned the ICRF/SSB vectors unchanged: "
         f"the request was labelled but not applied"
     )
 
@@ -124,14 +124,14 @@ def test_requested_basis_agrees_with_the_engine_transform(frame, origin):
     """The basis change is the engine's own transform, bit for bit.
 
     Cross-checks the widened observer path against
-    :func:`empyrean.transform_coordinates` — two independent routes to the
+    :func:`empyrean.transform_coordinates`, two independent routes to the
     same numbers, so a bespoke rotation sneaking into either one shows up.
     """
     icrf_ssb = Observers.from_codes(CODES, EPOCHS)
     direct = Observers.from_codes(CODES, EPOCHS, frame=frame, origin=origin)
     via_transform = empyrean.transform_coordinates(
         icrf_ssb.coordinates, CartesianCoordinates, frame=frame, origin=origin
-    )
+    ).coordinates
 
     np.testing.assert_array_equal(
         _xyz(direct),

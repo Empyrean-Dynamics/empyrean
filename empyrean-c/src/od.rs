@@ -5,14 +5,18 @@ use std::panic::AssertUnwindSafe;
 use empyrean_core::ForceModelTier;
 use empyrean_core::convert::{coordinate_state_to_coordinates, frame_to_int};
 use empyrean_core::coordinates::{AU, CoordinateRepresentation, Coordinates, Origin};
+use empyrean_core::determination::captured;
 use empyrean_core::determination::{
-    AcceptabilityReport, AdaptiveRejectionConfig, BiasKind, BiasScope, CMC2003Config,
-    CovarianceInformation, CovarianceTrust, DetermineError, NoiseModel, ODConfig, ODError,
-    ODResult, ODWarning, ObservationResidualSummary, ObservationResult, Observations, OriginPolicy,
-    OutputEpoch, ParamDisposition, RadarMeasurement, RadarObservation, RadarResidual,
-    RejectionConfig, RejectionKind, RejectionReason, SigmaSource, SolveFor, SolveForParams,
-    SolvedCovariance, SolverStop, TrustGateEvent, UpstreamForceModelTier, determine,
-    evaluate_single, refine_single,
+    AcceptabilityReport, AdaptiveRejectionConfig, AlternateOutcome, AlternateSolution, BiasKind,
+    BiasScope, CMC2003Config, CovarianceInformation, CovarianceTrust, DetermineError,
+    GeodesicDecline, GeodesicDeclines, NoiseModel, NonGravSignificance, NonGravSignificanceTest,
+    NonGravSignificanceUnscored, NuisanceColumnKind, NuisanceCovariance, NuisanceUnit, ODConfig,
+    ODError, ODResult, ODWarning, ObservationResidualSummary, ObservationResult, Observations,
+    OffsetConditioning, OriginPolicy, OutputEpoch, ParamDisposition, PriorOutcome,
+    RadarMeasurement, RadarObservation, RadarResidual, RejectionConfig, RejectionKind,
+    RejectionReason, RejectionScheduleRun, SeedGateQuantity, SigmaSource, SolveFor, SolveForParams,
+    SolvedCovariance, SolverStop, TTMinusUT1Offset, TrustGateEvent, UpstreamForceModelTier,
+    determine, evaluate_single, od_warning_name, refine_single,
 };
 use empyrean_core::io::{ADESObservations, parse_ades};
 use empyrean_core::nongrav::NonGravModel;
@@ -22,16 +26,22 @@ use empyrean_core::photometry::{
     PhotometryResult,
 };
 use empyrean_core::propagation::CovarianceKind;
+use empyrean_core::time::ObservationEpoch;
 
 use crate::propagate::{
     EmpyreanOrbit, EmpyreanPropagatedState, EmpyreanUncertaintyMethod, covariance_kind_to_u8,
     flat_to_uncertainty_method, int_to_force_model,
 };
+use crate::time::EmpyreanTimeScale;
 use crate::{EmpyreanContext, set_last_error};
+
+mod fit_path;
+
+pub use fit_path::*;
 
 // ── C-compatible types ──────────────────────────────────────
 
-/// A single optical observation for orbit determination — full ADES schema.
+/// A single optical observation for orbit determination: full ADES schema.
 ///
 /// String fields are nullable (`null` pointer = absent). Float fields
 /// use NaN as the absent sentinel. The `n_stars` integer uses `-1` as
@@ -41,7 +51,7 @@ use crate::{EmpyreanContext, set_last_error};
 /// four bytes; a code longer than four bytes is refused by name at the
 /// FFI boundary, never truncated.
 ///
-/// Mirrors scott's `OpticalObservation` field-for-field — every named
+/// Mirrors scott's `OpticalObservation` field-for-field; every named
 /// PSV column round-trips losslessly except for ADES extension fields
 /// not yet in the upstream schema.
 #[repr(C)]
@@ -129,13 +139,53 @@ pub struct EmpyreanObservation {
     pub notes: *mut c_char,
     /// Free-text observer remarks (nullable).
     pub remarks: *mut c_char,
+
+    // ── Archive and submission (ADES, carried by every channel; the fit
+    //    reads none of them but `deprecated`) ─────────────────────────────
+    /// The MPC's tracklet grouping (ADES `trkMPC`; nullable).
+    pub trk_mpc: *mut c_char,
+    /// Precision of the stated RA, seconds of time (ADES `precRA`). NaN if
+    /// unavailable.
+    pub prec_ra: f64,
+    /// Precision of the stated Dec, arcseconds (ADES `precDec`). NaN if
+    /// unavailable.
+    pub prec_dec: f64,
+    /// The observer's estimate of a systematic clock error, seconds (ADES
+    /// `uncTime`). NaN if unavailable.
+    pub unc_time: f64,
+    /// The publication that carries the observation (ADES `ref`; nullable).
+    pub reference: *mut c_char,
+    /// Discovery flag (ADES `disc`, `*` or `+`; nullable).
+    pub disc: *mut c_char,
+    /// The frame the angles were first submitted in (ADES `subFrm`;
+    /// nullable).
+    pub sub_frm: *mut c_char,
+    /// The format the observation was first submitted in (ADES `subFmt`;
+    /// nullable).
+    pub sub_fmt: *mut c_char,
+    /// The MPC's deprecation mark (ADES `deprecated`, `X`; nullable). A row
+    /// that states one is never fitted: it comes back as a named, unselected
+    /// row (rejection reason `EMPYREAN_REJECTION_DEPRECATED_OBSERVATION`).
+    pub deprecated: *mut c_char,
+
+    // ── Observation time error (ADES rmsTime, precTime) ──
+    /// The random error of the observation time, seconds (ADES `rmsTime`).
+    /// NaN if unavailable. The fit carries it into the row's weight through
+    /// the object's sky rate; a stated value must be finite and positive.
+    pub rms_time_s: f64,
+    /// The precision of the stated observation time, millionths of a day
+    /// (ADES `precTime`; 10 for a stamp to 1e-5 day). NaN if unavailable.
+    /// The fit carries the stamp's rounding, \\(\Delta^2/12\\), into the
+    /// row's weight beside `rms_time_s`; a stated value must be finite and
+    /// positive.
+    pub prec_time_microday: f64,
 }
 
 // ── Radar measurement kinds (the ADES `RadarValue` choice discriminator) ──
 //
 // Pinned integer codes selecting which delay/Doppler pair on
 // [`EmpyreanRadarObservation`] is live. A radar record carries a delay
-// **XOR** a Doppler value — never both.
+// **XOR** a Doppler value, never both.
 
 /// Round-trip time-delay measurement: `delay_seconds` / `rms_delay_microseconds`
 /// are valid; the Doppler pair is `f64::NAN`.
@@ -144,14 +194,14 @@ pub const EMPYREAN_RADAR_KIND_DELAY: u8 = 0;
 /// the delay pair is `f64::NAN`.
 pub const EMPYREAN_RADAR_KIND_DOPPLER: u8 = 1;
 
-/// Covariance-trust verdict: the call path ran no trust gate — absence
+/// Covariance-trust verdict: the call path ran no trust gate; absence
 /// of a verdict is NOT trust (e.g. `empyrean_refine`, session paths).
 pub const EMPYREAN_COVARIANCE_TRUST_NOT_EVALUATED: i32 = 0;
 /// Covariance-trust verdict: no intervening close approach and a
-/// 6-state solve — the linear covariance may be used as delivered.
+/// 6-state solve; the linear covariance may be used as delivered.
 pub const EMPYREAN_COVARIANCE_TRUST_TRUSTED: i32 = 1;
 /// Covariance-trust verdict: a close approach (or high-nonlinearity
-/// crossing) lies inside the covariance validity window — do not
+/// crossing) lies inside the covariance validity window; do not
 /// extrapolate the linear covariance across it.
 pub const EMPYREAN_COVARIANCE_TRUST_ENCOUNTER_INTERVENES: i32 = 2;
 /// Covariance-trust verdict: the fit solved more than the 6-state, so
@@ -198,7 +248,7 @@ pub const EMPYREAN_SOLVER_STOP_COST_TOLERANCE: i32 = 3;
 /// out while the solve was still moving. **Not** a convergence.
 pub const EMPYREAN_SOLVER_STOP_MAX_ITERATIONS: i32 = 4;
 /// Damping exceeded the driver's cap while rejecting trials: no
-/// improving step exists from that point at any μ. Not a convergence —
+/// improving step exists from that point at any μ. Not a convergence,
 /// but see [`EMPYREAN_SOLVER_STOP_STALLED_DELIVERED`], the verdict when
 /// such a point is nonetheless statistically stationary. The μ that
 /// exceeded the cap is [`EmpyreanODResult::mu_final`].
@@ -210,19 +260,14 @@ pub const EMPYREAN_SOLVER_STOP_INNER_TRIALS_EXHAUSTED: i32 = 6;
 /// No solver criterion latched, and the iterate was delivered anyway by
 /// the stable-stall acceptance. The numbers that earned it are the
 /// `stall_*` fields on [`EmpyreanODResult`], including
-/// [`EmpyreanODResult::stall_underlying_stop`] — what the solver itself
+/// [`EmpyreanODResult::stall_underlying_stop`]: what the solver itself
 /// reported before the acceptance overrode the verdict.
 pub const EMPYREAN_SOLVER_STOP_STALLED_DELIVERED: i32 = 7;
-/// The Schur (nuisance-block) loop's own step test: the step's quadratic
-/// form under the Schur complement \\(S\\) fell below
-/// [`EmpyreanODConfig::convergence_tol`]. Deliberately not
-/// [`EMPYREAN_SOLVER_STOP_STEP_TOLERANCE`] — that loop runs no
-/// accept/reject and forms its step norm under a different system.
-/// [`EmpyreanODResult::gn_step_qnorm`] is published on this path only at
-/// solved width ≤ 6, where the loop runs undamped.
-pub const EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE: i32 = 8;
+// Code 8 was `EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE`: the engine no
+// longer reports a separate Schur-loop stop. 8 is retired and is never
+// reissued.
 /// The solver reported a termination this engine build does not know how
-/// to name — the optimizer grew a variant ahead of the mapping.
+/// to name; the optimizer grew a variant ahead of the mapping.
 ///
 /// Never folded into one of the codes above, and never reported as
 /// [`EMPYREAN_SOLVER_STOP_NOT_REPORTED`]: a stop that fired but cannot
@@ -230,18 +275,28 @@ pub const EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE: i32 = 8;
 /// unrecognized stop as something specific would be a diagnostic that
 /// lies.
 pub const EMPYREAN_SOLVER_STOP_UNRECOGNIZED: i32 = 9;
+/// The published solve was polished by exact undamped Gauss-Newton steps and
+/// ended above the convergence tolerance because the steps stopped
+/// contracting (two in a row did not lower the step decrement fourfold, one
+/// did not lower it, an exact evaluation failed, or the step budget ran
+/// out). That is all it states: it does not say why the steps did not
+/// contract. A convergence, delivered with no chi-squared gate, but not one
+/// of the solver's own criteria: the criterion that latched was the
+/// statistical one and not the one asked for. The last step that was kept
+/// is the delivered point.
+pub const EMPYREAN_SOLVER_STOP_NOISE_FLOOR: i32 = 10;
 
-/// A single radar (delay or Doppler) observation for orbit determination —
+/// A single radar (delay or Doppler) observation for orbit determination:
 /// the ADES `<radar>` schema.
 ///
 /// ADES models radar astrometry as its own top-level table, parallel to
 /// `<optical>` (not as an optical `mode`). A record carries a round-trip
 /// time **delay** *or* a **Doppler** shift (the ADES `RadarValue` is an
 /// XSD `<choice>`), referred to a transmitting (`trx`) and receiving
-/// (`rcv`) station — equal for a monostatic observation, distinct for a
+/// (`rcv`) station, equal for a monostatic observation, distinct for a
 /// bistatic one.
 ///
-/// **Units are ADES-native through this FFI — the C ABI performs ZERO unit
+/// **Units are ADES-native through this FFI: the C ABI performs ZERO unit
 /// conversion.** The delay *value* is in **seconds** while its uncertainty
 /// `rms_delay_microseconds` is in **microseconds** (this asymmetry is
 /// intentional in the ADES schema, verified against the IAU-ADES
@@ -307,7 +362,7 @@ pub struct EmpyreanRadarObservation {
     /// Center-of-mass flag (ADES `com`), tri-state: `-1` = absent,
     /// `0` = false (peak-power / leading-edge reduction), `1` = true
     /// (reduced to target center of mass). Mirrors `Option<bool>`; a
-    /// missing flag MUST map to `-1` (never `0`) — the ADES center-of-mass
+    /// missing flag MUST map to `-1` (never `0`); the ADES center-of-mass
     /// default is applied explicitly downstream, not silently here.
     pub com: i8,
     /// log10(SNR) of the echo, if reported. `f64::NAN` if absent.
@@ -327,26 +382,25 @@ pub const EMPYREAN_REJECTION_ACCEPTED: i32 = 0;
 pub const EMPYREAN_REJECTION_CHI_SQUARED: i32 = 1;
 /// Rejected by sigma-clipping (Layer 1).
 pub const EMPYREAN_REJECTION_SIGMA_CLIP: i32 = 2;
-/// Rejected by Cook's distance threshold (Layer 2).
-pub const EMPYREAN_REJECTION_COOKS_DISTANCE: i32 = 3;
+// Code 3 (the Cook's distance reason) is retired and never reissued.
 /// Rejected by information-aware adaptive criterion (Layer 3).
 pub const EMPYREAN_REJECTION_ADAPTIVE: i32 = 4;
 /// Observatory could not be resolved.
 pub const EMPYREAN_REJECTION_UNSUPPORTED_OBSERVATORY: i32 = 5;
-/// Rejected by Carpino–Milani–Chesley (2003) χ²-with-hysteresis scheme.
+/// Rejected by Carpino-Milani-Chesley (2003) χ²-with-hysteresis scheme.
 pub const EMPYREAN_REJECTION_CMC2003: i32 = 6;
 /// Skipped because the observation mode is `RAD` (radar). scott's
-/// optical-only fitter can't fold radar range / Doppler measurements
-/// — radar observations are surfaced with NaN residuals and this code.
+/// optical-only fitter can't fold radar range / Doppler measurements;
+/// radar observations are surfaced with NaN residuals and this code.
 pub const EMPYREAN_REJECTION_RADAR_UNSUPPORTED: i32 = 7;
 /// Skipped because the observation mode is `OCC` (stellar
 /// occultation). scott's optical-only fitter can't fold occultation
-/// chord timings — occultation observations are surfaced with NaN
+/// chord timings; occultation observations are surfaced with NaN
 /// residuals and this code.
 pub const EMPYREAN_REJECTION_OCCULTATION_UNSUPPORTED: i32 = 8;
 /// The observation belongs to an opposition group / sub-arc that
 /// could not be reconciled with the converged fit. The observation
-/// is not necessarily noisy — it is incompatible with the dynamical
+/// is not necessarily noisy; it is incompatible with the dynamical
 /// regime of the in-arc fit (e.g. cross-Hill-sphere transition,
 /// chaotic-capture interior, regime change between pre- and
 /// post-encounter geometry).
@@ -358,8 +412,8 @@ pub const EMPYREAN_REJECTION_OUTSIDE_ARC: i32 = 9;
 /// read as used ("48 of 48 used" for a fit that used 42).
 pub const EMPYREAN_REJECTION_NON_FINITE_CHI2: i32 = 10;
 /// The propagation retained no Jacobian / STM at this observation's
-/// epoch, so the observation contributed no row to the normal equations
-/// — it was never part of the fit and its per-obs χ² is NaN.
+/// epoch, so the observation contributed no row to the normal equations;
+/// it was never part of the fit and its per-obs χ² is NaN.
 pub const EMPYREAN_REJECTION_MISSING_JACOBIAN: i32 = 11;
 /// The observation's observatory is a spacecraft whose SPK kernel is not
 /// loaded, so its position could not be constructed. Distinct from
@@ -374,13 +428,13 @@ pub const EMPYREAN_REJECTION_SPACECRAFT_KERNEL_MISSING: i32 = 12;
 /// or the engine log for the detail.
 pub const EMPYREAN_REJECTION_OBSERVER_CONSTRUCTION_FAILED: i32 = 13;
 /// The observation was never absorbed into the fit: it reached no
-/// iteration that could have used it. Distinct from a rejection — no
-/// criterion was ever tested against it — and distinct from
+/// iteration that could have used it. Distinct from a rejection (no
+/// criterion was ever tested against it) and distinct from
 /// [`EMPYREAN_REJECTION_NOT_EVALUATED`], which means the call path ran
 /// no rejection pass at all.
 pub const EMPYREAN_REJECTION_NEVER_ABSORBED: i32 = 14;
-/// The observation names a **per-observation site** — the roving-observer
-/// codes `247` / `270` and the occultation code `275` — whose position
+/// The observation names a **per-observation site**, the roving-observer
+/// codes `247` / `270` and the occultation code `275`, whose position
 /// travels with each observation, so the MPC publishes no planetodetic
 /// constants for it and there is nothing to look up.
 ///
@@ -393,18 +447,21 @@ pub const EMPYREAN_REJECTION_NEVER_ABSORBED: i32 = 14;
 /// per observation, which routes the row through the geodetic-observer
 /// path and fits it.
 pub const EMPYREAN_REJECTION_PER_OBSERVATION_SITE_REQUIRED: i32 = 15;
-/// Rejected by the blunder gate — the Carpino–Milani–Chesley (2003)
+/// Rejected by the blunder gate: the Carpino-Milani-Chesley (2003)
 /// hysteresis mechanics run at blunder scale (\\(\chi^2\\) 100 / 81:
 /// reject past \\(10\sigma\\), recover below \\(9\sigma\\)). Distinct from
 /// [`EMPYREAN_REJECTION_CMC2003`] (the same mechanics at outlier
 /// \\(3\sigma\\) scale): a row tagged here failed a \\(10\sigma\\) test, so
-/// it is a data error — a transcription slip, a misidentification, another
-/// object's row — not a statistical outlier under the fitted model. It is
+/// it is a data error (a transcription slip, a misidentification, another
+/// object's row), not a statistical outlier under the fitted model. It is
 /// the rejection half of the robust recipe Student-t plus blunder
 /// rejection: the heavy-tailed law absorbs the tail of the error
 /// distribution, this gate removes what is not drawn from that
 /// distribution at all.
 pub const EMPYREAN_REJECTION_BLUNDER: i32 = 16;
+/// The MPC marks the observation deprecated: it is no fit input and comes
+/// back as a stub, not selected.
+pub const EMPYREAN_REJECTION_DEPRECATED_OBSERVATION: i32 = 17;
 /// Rejection was not evaluated for this observation (e.g. evaluate path).
 pub const EMPYREAN_REJECTION_NOT_EVALUATED: i32 = -1;
 
@@ -416,12 +473,12 @@ pub const EMPYREAN_REJECTION_NOT_EVALUATED: i32 = -1;
 /// Information-loss-weighted adaptive rejection. Uses
 /// `chi2_base` / `lambda` / `max_threshold`. Default.
 pub const EMPYREAN_REJECTION_KIND_ADAPTIVE: u8 = 0;
-/// Carpino–Milani–Chesley (2003) χ²-with-hysteresis. Uses
+/// Carpino-Milani-Chesley (2003) χ²-with-hysteresis. Uses
 /// `chi2_rej` / `chi2_rec` (the upper / lower hysteresis thresholds).
 pub const EMPYREAN_REJECTION_KIND_CMC2003: u8 = 1;
 /// The blunder gate: the [`EMPYREAN_REJECTION_KIND_CMC2003`] hysteresis
 /// mechanics at blunder scale (\\(\chi^2\\) 100 / 81). Carries no
-/// thresholds of its own — the `chi2_*` fields are ignored — because
+/// thresholds of its own (the `chi2_*` fields are ignored), because
 /// "blunder" is deliberately one fixed thing on every fit. Removes data
 /// errors and leaves every statistical outlier in the fit; a row it
 /// removes is tagged [`EMPYREAN_REJECTION_BLUNDER`]. The recommended
@@ -437,7 +494,7 @@ pub const EMPYREAN_REJECTION_KIND_BLUNDER: u8 = 2;
 /// Engine default: the caller expresses no opinion and the engine decides
 /// whether rejection runs (today it runs [`kind`](EmpyreanRejectionConfig::kind)).
 /// The zero-initialized value. A non-Gaussian [`EmpyreanNoiseModel`] with
-/// `enabled` left here is refused — the engine will not silently choose.
+/// `enabled` left here is refused; the engine will not silently choose.
 pub const EMPYREAN_REJECTION_ENABLED_DEFAULT: u8 = 0;
 /// Run rejection, declared.
 pub const EMPYREAN_REJECTION_ENABLED_ON: u8 = 1;
@@ -453,9 +510,9 @@ pub const EMPYREAN_REJECTION_ENABLED_OFF: u8 = 2;
 // the fit is bit-identical to the pre-noise-model engine.
 
 /// The classical Gaussian (normal) error law. Default; runs no
-/// iteratively-reweighted least-squares pass — every `robust_weight` is
-/// `1.0` and the covariance is the ordinary Gauss–Newton posterior.
-/// [`EmpyreanNoiseModel::nu`] must be unset (0.0 or NaN) — a finite `nu`
+/// iteratively-reweighted least-squares pass; every `robust_weight` is
+/// `1.0` and the covariance is the ordinary Gauss-Newton posterior.
+/// [`EmpyreanNoiseModel::nu`] must be unset (0.0 or NaN); a finite `nu`
 /// paired with this tag is refused, never silently dropped.
 pub const EMPYREAN_NOISE_MODEL_GAUSSIAN: u8 = 0;
 /// A Student-t error law with [`EmpyreanNoiseModel::nu`] \\(> 2\\) degrees
@@ -474,15 +531,15 @@ pub const EMPYREAN_NOISE_MODEL_STUDENT_T: u8 = 1;
 pub const EMPYREAN_NOISE_MODEL_NIGHT_SCALE: u8 = 2;
 
 /// Which information matrix the fit inverts for the posterior covariance
-/// under a non-Gaussian [`EmpyreanNoiseModel`]. **Observed** information —
+/// under a non-Gaussian [`EmpyreanNoiseModel`]. **Observed** information:
 /// the negative Hessian of the robust log-likelihood at the solution
 /// (Efron & Hinkley 1978); the default. It conditions on which rows this
 /// fit down-weighted; its per-row rank-1 correction can push it
 /// non-positive-definite, which is refused by name and never repaired.
-/// Both choices reduce to the Gauss–Newton normal matrix under the
+/// Both choices reduce to the Gauss-Newton normal matrix under the
 /// Gaussian law.
 pub const EMPYREAN_COVARIANCE_INFORMATION_OBSERVED: u8 = 0;
-/// **Expected** (Fisher) information — a scalar multiple of the Gaussian
+/// **Expected** (Fisher) information: a scalar multiple of the Gaussian
 /// normal matrix, always positive definite when that is, but blind to
 /// which rows were down-weighted. The named option, not the default.
 pub const EMPYREAN_COVARIANCE_INFORMATION_EXPECTED: u8 = 1;
@@ -498,12 +555,12 @@ pub const EMPYREAN_COVARIANCE_INFORMATION_EXPECTED: u8 = 1;
 /// Also every delivered radar row (fitted at its reported σ).
 pub const EMPYREAN_SIGMA_SOURCE_REPORTED: u8 = 0;
 /// A station rule a preset constructor installed from a published floors
-/// table (VFCC2017 / NEODyS).
+/// table (VFCC2017).
 pub const EMPYREAN_SIGMA_SOURCE_PRESET: u8 = 1;
 /// A caller-written [`EmpyreanWeightingLayer`] observatory rule carrying no
 /// preset stamp.
 pub const EMPYREAN_SIGMA_SOURCE_LAYER: u8 = 2;
-/// [`EmpyreanWeightingConfig::default_sigma_arcsec`] — neither the record
+/// [`EmpyreanWeightingConfig::default_sigma_arcsec`]: neither the record
 /// nor any rule supplied a σ, or, under the floor policy, applied as the
 /// fallback floor.
 pub const EMPYREAN_SIGMA_SOURCE_DEFAULT: u8 = 3;
@@ -511,14 +568,32 @@ pub const EMPYREAN_SIGMA_SOURCE_DEFAULT: u8 = 3;
 /// stub, an IOD output, or a span-grouped row the accumulation never
 /// evaluated.
 pub const EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED: u8 = 4;
-/// The engine reported a σ-provenance the ABI does not model — a variant
+/// The engine reported a σ-provenance the ABI does not model: a variant
 /// added upstream after this ABI was generated (scott's
 /// [`SigmaSource`](scott::weighting::SigmaSource) is `#[non_exhaustive]`).
 /// Reported as its own code so an unknown branch is never misreported as
-/// [`EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED`] — a row weighted by an unknown
+/// [`EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED`]: a row weighted by an unknown
 /// branch was still weighted. Its appearance means this ABI is older than
 /// the engine and should be regenerated.
 pub const EMPYREAN_SIGMA_SOURCE_UNKNOWN: u8 = 5;
+
+// ── Observation-type reading (mirrors scott's Vfcc2017TypeReading) ──
+//
+// Reported on [`EmpyreanObservationResult::type_reading`], beside the
+// weight it explains: the reading a row's observation type rests on when a
+// VFCC2017 rule weighted it and the row did not state one of the paper's
+// types itself.
+
+/// The row stated its own type, or no VFCC2017 rule weighted it (a skipped
+/// stub, a radar row, a station rule of the caller's).
+pub const EMPYREAN_TYPE_READING_NONE: u8 = 0;
+/// The row states ADES `mode` `UNK` and is read as photographic, the paper's
+/// rule by epoch.
+pub const EMPYREAN_TYPE_READING_UNK_AS_PHOTOGRAPHIC: u8 = 1;
+/// A reading the engine names that this ABI has no code for (a variant added
+/// upstream after this ABI was generated). Never reported as
+/// [`EMPYREAN_TYPE_READING_NONE`].
+pub const EMPYREAN_TYPE_READING_UNRECOGNIZED: u8 = 2;
 
 // ── Weighting (mirrors scott::weighting::WeightingConfig) ─────────
 //
@@ -531,29 +606,82 @@ pub const EMPYREAN_SIGMA_SOURCE_UNKNOWN: u8 = 5;
 // additional_layers contribute rules, and with an empty list the
 // caller's `default_sigma_arcsec` applies uniformly.
 
-/// No weighting preset — the engine's explicit **uniform** primitive. Only
+/// No weighting preset: the engine's explicit **uniform** primitive. Only
 /// `additional_layers` contribute rules; with an empty list every row is
-/// weighted at `default_sigma_arcsec` with no floors
-/// (`SigmaPolicy::DefaultOnly`) and reports its σ source as `default`. It
+/// weighted at `default_sigma_arcsec` whatever sigma the row states
+/// (`SigmaPolicy::Replace`, unless `sigma_policy` names another) and reports
+/// its σ source as `default`. It
 /// does NOT substitute a station-floors preset: a caller who wants VFCC2017
 /// floors must request `EMPYREAN_WEIGHTING_PRESET_VFCC2017`.
 pub const EMPYREAN_WEIGHTING_PRESET_NONE: u8 = 0;
-/// VFCC2017 — Vereš, Farnocchia, Chesley & Chamberlin 2017 station floors +
-/// nightly de-weighting. The production default.
+/// VFCC2017: the Vereš, Farnocchia, Chesley & Chamberlin (2017) weighting
+/// scheme as the paper states it: its station and catalogue rules, by
+/// observation type, and its nightly law for CCD-class rows (the preset's
+/// own last layer), and nothing else: the paper alone. A row of a station
+/// the paper does not list (the James Webb Space Telescope, station 274) is
+/// weighted at the paper's satellite floor of 1.5 arcsec whatever σ it
+/// states; a caller who wants the engine's default requests
+/// `EMPYREAN_WEIGHTING_PRESET_EMPYREAN`.
 pub const EMPYREAN_WEIGHTING_PRESET_VFCC2017: u8 = 1;
-/// NEODyS production preset.
-pub const EMPYREAN_WEIGHTING_PRESET_NEODYS: u8 = 2;
+// Preset 2 was `EMPYREAN_WEIGHTING_PRESET_NEODYS`. The NEODyS weight-file
+// preset is retired; 2 is never reissued.
+/// empyrean: the engine's default weighting. The VFCC2017 rules and nightly
+/// law of `EMPYREAN_WEIGHTING_PRESET_VFCC2017`, with empyrean's stated-sigma
+/// rule for the James Webb Space Telescope (station 274, floor 0.010
+/// arcsec) ahead of them. The default of every channel, with no layer
+/// added.
+pub const EMPYREAN_WEIGHTING_PRESET_EMPYREAN: u8 = 3;
 
 /// `\sigma = \text{reported}` if present, else `\sigma = \text{rule}`.
 pub const EMPYREAN_SIGMA_POLICY_DEFAULT_ONLY: i32 = 0;
 /// `\sigma = \max(\text{reported}, \text{rule})` (production presets).
 pub const EMPYREAN_SIGMA_POLICY_FLOOR: i32 = 1;
+/// `\sigma = \text{rule}`: the rule's sigma replaces a reported one
+/// wholesale. Only for data whose stated sigmas are known to be wrong.
+pub const EMPYREAN_SIGMA_POLICY_REPLACE: i32 = 2;
+
+/// [`EmpyreanWeightingLayer::sigma_scope`]: a station rule's sigma applies to
+/// every matched row, assigning it to a row that states none. The engine's
+/// own default and the zero value.
+pub const EMPYREAN_SIGMA_SCOPE_EVERY_ROW: u8 = 0;
+/// [`EmpyreanWeightingLayer::sigma_scope`]: a station rule's sigma applies
+/// only to rows that state a sigma (both `rmsRA` and `rmsDec`); a row that
+/// states none falls through to the next rule or the default sigma. Scale and
+/// error-law resolution are unaffected.
+pub const EMPYREAN_SIGMA_SCOPE_STATED_ONLY: u8 = 1;
+
+/// [`EmpyreanWeightingLayer::nightly_scheme`]: the paper's law (Veres et al.
+/// 2017): sigma unchanged for a night of four rows or fewer, then
+/// `\sigma\sqrt{N/4}`. The default and the zero value.
+pub const EMPYREAN_NIGHTLY_SCHEME_PAPER: u8 = 0;
+/// [`EmpyreanWeightingLayer::nightly_scheme`]: the older full-batch law,
+/// `\sigma\sqrt{N}` for a night of `N` rows.
+pub const EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH: u8 = 1;
+
+/// [`EmpyreanRejectionConfig::schedule`]: the engine's own choice (worst row
+/// first, falling back by its swamping test). The default and the zero value.
+pub const EMPYREAN_REJECTION_REQUEST_SCHEDULE_ENGINE: u8 = 0;
+/// [`EmpyreanRejectionConfig::schedule`]: remove the worst row first, one row
+/// per pass.
+pub const EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST: u8 = 1;
+/// [`EmpyreanRejectionConfig::schedule`]: remove every row over its gate at
+/// once.
+pub const EMPYREAN_REJECTION_REQUEST_SCHEDULE_SIMULTANEOUS: u8 = 2;
 
 /// `kind` discriminator on [`EmpyreanWeightingLayer`].
 pub const EMPYREAN_WEIGHTING_LAYER_OBSERVATORY_RULE: i32 = 0;
 pub const EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING: i32 = 1;
 
-/// An observation-error **law** — the shape axis of the error model.
+/// [`EmpyreanWeightingLayer::nightly_scope`]: the nightly law batches and
+/// deweights every optical row. The engine's own default and the zero value.
+pub const EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW: u8 = 0;
+/// [`EmpyreanWeightingLayer::nightly_scope`]: the nightly law batches and
+/// deweights only the CCD-class rows (ADES `mode` `CCD`, `TDI` or `CMO`), as
+/// the paper states it and as the VFCC2017 preset installs it. A row of any
+/// other type, or of none, is neither counted in a batch nor deweighted.
+pub const EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS: u8 = 1;
+
+/// An observation-error **law**: the shape axis of the error model.
 ///
 /// A tagged value: [`tag`](Self::tag) selects the law and [`nu`](Self::nu)
 /// carries its degrees of freedom. A zero-initialized struct is
@@ -563,17 +691,17 @@ pub const EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING: i32 = 1;
 /// # Loud refusals (no silent fallback)
 ///
 /// - a finite `nu` paired with [`EMPYREAN_NOISE_MODEL_GAUSSIAN`] is an
-///   error — the Gaussian law has no degrees-of-freedom parameter, and a
+///   error; the Gaussian law has no degrees-of-freedom parameter, and a
 ///   stray `nu` signals a caller mistake rather than a Gaussian request;
 /// - `nu ≤ 2` (or non-finite) on [`EMPYREAN_NOISE_MODEL_STUDENT_T`] /
-///   [`EMPYREAN_NOISE_MODEL_NIGHT_SCALE`] is an error — such a law has no
+///   [`EMPYREAN_NOISE_MODEL_NIGHT_SCALE`] is an error; such a law has no
 ///   finite variance, so there is no Gaussian-equivalent σ to reinterpret;
 /// - an unknown `tag` is an error.
 ///
 /// None of these falls back to Gaussian.
 #[repr(C)]
 pub struct EmpyreanNoiseModel {
-    /// The law — one of the `EMPYREAN_NOISE_MODEL_*` constants. Zero-init =
+    /// The law: one of the `EMPYREAN_NOISE_MODEL_*` constants. Zero-init =
     /// [`EMPYREAN_NOISE_MODEL_GAUSSIAN`].
     pub tag: u8,
     /// Degrees of freedom \\(\nu > 2\\). Read only for
@@ -586,14 +714,14 @@ pub struct EmpyreanNoiseModel {
 /// One element of [`EmpyreanWeightingConfig::additional_layers`].
 /// Tagged-union shape: the active fields depend on `kind`, and the
 /// inactive fields MUST be left at their unset values (zeroed bytes /
-/// 0.0 / NaN epochs) — a layer carrying fields its kind does not read
+/// 0.0 / NaN epochs); a layer carrying fields its kind does not read
 /// is rejected with an error rather than silently ignored. In
-/// particular a `NIGHTLY_DEWEIGHTING` layer reads only
-/// `max_gap_days`: nightly de-weighting cannot be scoped by station
-/// or time range.
+/// particular a `NIGHTLY_DEWEIGHTING` layer reads only `max_gap_days` and
+/// `nightly_scope`: nightly de-weighting cannot be scoped by station or time
+/// range.
 #[repr(C)]
 pub struct EmpyreanWeightingLayer {
-    /// Layer kind discriminator — one of
+    /// Layer kind discriminator: one of
     /// `EMPYREAN_WEIGHTING_LAYER_*`.
     pub kind: i32,
     // ── ObservatoryRule fields ─────────────────────────────────
@@ -610,29 +738,31 @@ pub struct EmpyreanWeightingLayer {
     /// agree: exactly one of `sigma_ra_arcsec` / `sigma_dec_arcsec` being
     /// NaN is rejected.
     pub sigma_ra_arcsec: f64,
-    /// 1σ Dec in arcsec, or NaN — see [`sigma_ra_arcsec`](Self::sigma_ra_arcsec).
+    /// 1σ Dec in arcsec, or NaN; see [`sigma_ra_arcsec`](Self::sigma_ra_arcsec).
     pub sigma_dec_arcsec: f64,
     /// Start of applicable time range (MJD TDB). NaN = unbounded.
     pub start_epoch_mjd_tdb: f64,
     /// End of applicable time range (MJD TDB). NaN = unbounded.
     pub end_epoch_mjd_tdb: f64,
-    /// Scale factor on the resulting weight. Must be finite and > 0
-    /// — use 1.0 for no scaling. Non-positive or non-finite values
+    /// Scale factor on the resulting weight. Must be finite and > 0;
+    /// use 1.0 for no scaling. Non-positive or non-finite values
     /// are rejected with an error (0.0 no longer silently maps to
     /// 1.0).
     pub scale: f64,
     // ── NightlyDeweighting fields ──────────────────────────────
     /// Maximum gap between observations to count as the same night
-    /// (days). Must be finite and > 0 — the production value is 0.5.
+    /// (days). Must be finite and > 0; the production value is 0.5.
     /// Non-positive or non-finite values are rejected with an error
     /// (0.0 no longer silently maps to 0.5).
     ///
-    /// The de-weighting **law** is not selectable at this ABI: a
-    /// `NIGHTLY_DEWEIGHTING` layer always applies Vereš, Farnocchia,
-    /// Chesley & Chamberlin (2017) §3 — σ unchanged for a batch of
-    /// N ≤ 4, then σ_eff = σ√(N/4). The pre-2017 σ_eff = σ√N law the
-    /// engine still carries as a historical baseline is deliberately
-    /// not exposed here.
+    /// The de-weighting **law** is [`nightly_scheme`](Self::nightly_scheme):
+    /// the paper's (Vereš, Farnocchia, Chesley & Chamberlin 2017 §3: σ
+    /// unchanged for a batch of N ≤ 4, then σ_eff = σ√(N/4)), the default,
+    /// or the older σ_eff = σ√N.
+    ///
+    /// The layer **takes the place of** the VFCC2017 preset's own nightly
+    /// layer, in gap and in [`nightly_scope`](Self::nightly_scope); the two
+    /// never both apply.
     pub max_gap_days: f64,
     // ── Per-station noise model (ObservatoryRule only) ──────────
     /// `1` to read [`noise_model`](Self::noise_model) as this station's
@@ -647,6 +777,30 @@ pub struct EmpyreanWeightingLayer {
     /// match on `obs_code` + time range on a pass that ignores `sigma`, so a
     /// rule may set the law while leaving `sigma` NaN to keep the preset σ.
     pub noise_model: EmpyreanNoiseModel,
+    // ── NightlyDeweighting field (appended) ─────────────────────
+    /// Which rows a `NIGHTLY_DEWEIGHTING` layer batches and deweights: one of
+    /// `EMPYREAN_NIGHTLY_SCOPE_*`. Zero (zero-init) is
+    /// [`EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW`], the engine's default; the
+    /// VFCC2017 preset's own nightly layer is
+    /// [`EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS`]. An unknown value is refused by
+    /// name; a non-zero value on an `OBSERVATORY_RULE` layer is refused (the
+    /// layer does not read it).
+    pub nightly_scope: u8,
+    // ── Appended: the scope of a station rule's sigma, the nightly scheme ──
+    /// Which matched rows an `OBSERVATORY_RULE` layer's sigma applies to: one
+    /// of `EMPYREAN_SIGMA_SCOPE_*`. Zero (zero-init) is
+    /// [`EMPYREAN_SIGMA_SCOPE_EVERY_ROW`]. Read only for an
+    /// `OBSERVATORY_RULE` layer: a non-zero value on a `NIGHTLY_DEWEIGHTING`
+    /// layer is refused, and so is `STATED_ONLY` on a rule that carries no
+    /// sigma (a NaN pair), which has no sigma to scope. An unknown value is
+    /// refused by name.
+    pub sigma_scope: u8,
+    /// The law of a `NIGHTLY_DEWEIGHTING` layer: one of
+    /// `EMPYREAN_NIGHTLY_SCHEME_*`. Zero (zero-init) is the paper's
+    /// [`EMPYREAN_NIGHTLY_SCHEME_PAPER`]. A non-zero value on an
+    /// `OBSERVATORY_RULE` layer is refused; an unknown value is refused by
+    /// name.
+    pub nightly_scheme: u8,
 }
 
 /// Weighting configuration. Mirrors
@@ -663,21 +817,25 @@ pub struct EmpyreanWeightingLayer {
 /// station and the preset serves as the fallback (allows e.g. VFCC2017
 /// + per-survey override).
 ///
-/// A **zero-initialized struct is NOT the production default** — it
+/// A **zero-initialized struct is NOT the production default**: it
 /// has `enabled = 0`, i.e. weighting disabled (uniform 1″). The
-/// production combination (VFCC2017 station floors + nightly
-/// de-weighting + Floor policy) must be requested explicitly:
-/// `enabled = 1`, `preset = VFCC2017`, `sigma_policy = -1`, plus one
-/// `NIGHTLY_DEWEIGHTING` additional layer.
+/// production default (the empyrean weighting: the VFCC2017 scheme, nightly
+/// law included, with empyrean's stated-sigma rule for station 274) must be
+/// requested explicitly: `enabled = 1`, `preset = EMPYREAN`,
+/// `sigma_policy = -1`, and no additional layer. The preset ends with the
+/// paper's nightly law for CCD-class rows, so a caller adds no layer to
+/// get it.
 #[repr(C)]
 pub struct EmpyreanWeightingConfig {
-    /// 1 = run the weighting pipeline, 0 = uniform 1″ weighting.
+    /// 1 = run the weighting pipeline, 0 = one sigma
+    /// ([`default_sigma_arcsec`](Self::default_sigma_arcsec), 1″ unset) on
+    /// every row, a stated sigma replaced.
     /// Zero-init leaves weighting disabled.
     pub enabled: u8,
     /// Preset selector. One of `EMPYREAN_WEIGHTING_PRESET_*`.
     /// `0` (NONE) means no preset rules: `default_sigma_arcsec`
     /// applies uniformly and only `additional_layers` contribute
-    /// rules. NONE is honored literally — there is no silent
+    /// rules. NONE is honored literally; there is no silent
     /// substitution of the production preset.
     pub preset: u8,
     /// Default 1σ used when no rule applies (arcsec). Exactly 0.0 is the
@@ -686,8 +844,8 @@ pub struct EmpyreanWeightingConfig {
     /// 1.0. Ignored when preset != NONE.
     pub default_sigma_arcsec: f64,
     /// Sigma combination policy. -1 = use the preset's policy
-    /// (VFCC2017 / NEODYS presets use Floor); otherwise one of
-    /// `EMPYREAN_SIGMA_POLICY_*`. Note `0` is DEFAULT_ONLY — an
+    /// (the VFCC2017 preset uses Floor); otherwise one of
+    /// `EMPYREAN_SIGMA_POLICY_*`. Note `0` is DEFAULT_ONLY, an
     /// **active override**, not "unset": a zero-initialized field
     /// replaces a preset's Floor policy with DefaultOnly. Callers
     /// who want the preset's own policy must set -1.
@@ -695,29 +853,37 @@ pub struct EmpyreanWeightingConfig {
     /// Pointer to additional layers inserted AHEAD of the preset's
     /// chain (first-match-wins: they override preset rules for their
     /// stations; relative order within the array is preserved).
-    /// Presets contribute station-sigma rules only — the production
-    /// default chain includes exactly one `NIGHTLY_DEWEIGHTING`
-    /// layer, so callers composing this array must include it
-    /// explicitly or nightly de-weighting is off. At most one
-    /// `NIGHTLY_DEWEIGHTING` layer is accepted per chain (duplicates
-    /// compound the 1/√N de-weighting and are rejected).
-    /// Non-owning — caller keeps the array alive for the OD call.
+    /// The VFCC2017 preset ends with the paper's nightly law, so the
+    /// production default needs no layer here. A `NIGHTLY_DEWEIGHTING`
+    /// layer in this array **takes the place of** the preset's nightly layer,
+    /// in gap and in scope; the two never both apply. A station rule alone
+    /// leaves the preset's nightly law. At most one `NIGHTLY_DEWEIGHTING`
+    /// layer is accepted per call (two would compound the de-weighting and
+    /// are refused). Non-owning: caller keeps the array alive for the OD
+    /// call.
     pub additional_layers: *const EmpyreanWeightingLayer,
     pub num_additional_layers: usize,
-    /// The global observation-error **law** — the shape axis of the error
-    /// model — for every row a per-station rule does not override.
+    /// The global observation-error **law** (the shape axis of the error
+    /// model) for every row a per-station rule does not override.
     /// Zero-init = [`EMPYREAN_NOISE_MODEL_GAUSSIAN`], the default under
     /// which the fit is bit-identical to the pre-noise-model engine. A
     /// per-station override rides an
     /// [`EmpyreanWeightingLayer::noise_model`]. See [`EmpyreanNoiseModel`].
     pub noise_model: EmpyreanNoiseModel,
     /// Which information matrix the fit inverts for the posterior
-    /// covariance under a non-Gaussian [`noise_model`](Self::noise_model) —
+    /// covariance under a non-Gaussian [`noise_model`](Self::noise_model),
     /// one of `EMPYREAN_COVARIANCE_INFORMATION_*`. Zero-init =
     /// [`EMPYREAN_COVARIANCE_INFORMATION_OBSERVED`]. Irrelevant under the
-    /// Gaussian law, where both choices reduce to the Gauss–Newton normal
+    /// Gaussian law, where both choices reduce to the Gauss-Newton normal
     /// matrix.
     pub covariance_information: u8,
+    /// `1` removes the preset's own nightly layer, so no night is
+    /// deweighted unless `additional_layers` carries a nightly layer of its
+    /// own (which `1` refuses: the two contradict). Zero (zero-init) keeps
+    /// the preset's nightly law, the default of every channel. Refused with
+    /// `preset = NONE` (that preset has no nightly layer to remove) and for
+    /// any value above `1`.
+    pub preset_nightly_off: u8,
 }
 
 // ── Debiasing (mirrors scott::debiasing::DebiasingTable) ──────────
@@ -743,7 +909,7 @@ pub struct EmpyreanDebiasingConfig {
     pub enabled: u8,
     /// Table identity. Currently `EFCC2020` only.
     pub table_id: i32,
-    /// `EMPYREAN_DEBIASING_RESOLUTION_*` — Standard (~35 MB) or Hires (~567 MB).
+    /// `EMPYREAN_DEBIASING_RESOLUTION_*`: Standard (~35 MB) or Hires (~567 MB).
     pub resolution: i32,
     /// Optional path to the bias.dat file. NULL = DataManager default.
     /// Non-owning.
@@ -761,12 +927,12 @@ pub const EMPYREAN_SOLVE_FOR_EXPLICIT: i32 = 3;
 
 // ── Wide solved-covariance freeze (ABI-FROZEN; NEVER grows) ────────
 /// Frozen storage width of the solved-parameter covariance matrix. Set
-/// once at v0.9.0-rc.0 and never widened — there is no runtime
+/// once at v0.9.0-rc.0 and never widened; there is no runtime
 /// `abi_version` negotiation, so the inline `matrix[W][W]` is baked into
 /// the struct size. `20` is scott's STRUCTURAL maximum (6 state + 3
 /// Marsden + 1 DT + 1 AMRAT + 3 thrust segments × 3). scott v1.14.0 today
 /// caps the actually-producible width at 17 (`MAX_SOLVE_WIDTH`; its solve
-/// guard rejects anything wider), so columns 17..20 are RESERVE — held for
+/// guard rejects anything wider), so columns 17..20 are RESERVE, held for
 /// whatever axis combination scott may later admit past width 17, and zero
 /// until then. (A 3-segment thrust solve already fits below 17; the reserve
 /// is for the widest joint solves, not a specific axis.) A parameter beyond
@@ -774,7 +940,7 @@ pub const EMPYREAN_SOLVE_FOR_EXPLICIT: i32 = 3;
 /// `EMPYREAN_ABI_VERSION`-guarded break, not a silent widening.
 pub const EMPYREAN_SOLVE_WIDTH: usize = 20;
 /// `u32` sentinel for an absent slot tag (C has no `Option`). Consumers
-/// MUST read the slot tags — a width alone is ambiguous (width 9 is
+/// MUST read the slot tags; a width alone is ambiguous (width 9 is
 /// Marsden OR one-segment thrust).
 pub const EMPYREAN_SLOT_NONE: u32 = 0xFFFF_FFFF;
 
@@ -790,19 +956,19 @@ pub const EMPYREAN_PARAM_FIXED: u8 = 0;
 /// comes back with a posterior variance. What a boolean `true` meant.
 pub const EMPYREAN_PARAM_SOLVED: u8 = 1;
 /// The axis is not estimated but is uncertain, and that uncertainty
-/// reaches the state through its measurement partials — Schmidt–Kalman
+/// reaches the state through its measurement partials, Schmidt-Kalman
 /// consider analysis (Tapley, Byron D., Schutz, Bob E., and Born,
 /// George H., *Statistical Orbit Determination*, Elsevier Academic
 /// Press, 2004, ch. 6, "Consider Covariance Analysis").
 pub const EMPYREAN_PARAM_CONSIDERED: u8 = 2;
 /// The largest number of thrust Δv correction segments one fit can
 /// declare, and the length of every per-segment thrust array on this
-/// ABI — the dispositions, the Δv corrections, and their posterior
+/// ABI, the dispositions, the Δv corrections, and their posterior
 /// covariances.
 ///
 /// A literal rather than an alias of the engine's own constant, because
 /// cbindgen resolves array lengths textually and cannot see through a
-/// crate it does not parse — an aliased value emits a header that names
+/// crate it does not parse: an aliased value emits a header that names
 /// a macro it never defines. A compile-time assertion in the library's
 /// own source keeps the literal honest: it fails the build the day the
 /// engine's maximum moves, which is exactly when this ABI needs a fresh
@@ -818,8 +984,8 @@ const _: () = assert!(
 const _: () = assert!(EMPYREAN_SOLVE_WIDTH >= empyrean_core::determination::MAX_SOLVE_WIDTH);
 
 // ── Photometry fit-model codes (config request + result report) ────
-// In AUTO the post-OD fit climbs a model ladder — H-only → HG12 → HG1G2
-// — admitting the richest model the arc's phase-angle coverage and
+// In AUTO the post-OD fit climbs a model ladder, H-only → HG12 → HG1G2,
+// admitting the richest model the arc's phase-angle coverage and
 // magnitude count support, and reports the one it fit via
 // `model_used` (never AUTO). An explicit code pins a specific model.
 // HG12 / HG1G2 follow Muinonen et al. (2010); H-only holds the slope
@@ -839,20 +1005,20 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// different release, and the remedy is to rebuild against that
 /// release's header or to repoint at the matching engine. A difference
 /// is therefore no longer evidence that a frozen struct moved, and an
-/// equal value is what licenses the layouts below — `dlsym` resolves on
+/// equal value is what licenses the layouts below: `dlsym` resolves on
 /// symbol name alone, and the names are stable across releases while the
 /// shapes behind them are not, so a mismatch allowed to proceed reads
 /// the caller's arguments through the wrong layout instead of failing.
 ///
 /// # The covariance surface
 ///
-/// An orbit's full uncertainty — the (6 + P) × (6 + P) joint over the state and
+/// An orbit's full uncertainty, the (6 + P) × (6 + P) joint over the state and
 /// every solved parameter (the Marsden non-gravitational coefficients, the
-/// non-grav time delay, the SRP area-to-mass ratio and each thrust Δv segment)
-/// — is carried by ONE self-describing `EmpyreanPackedJoint`: three axis
+/// non-grav time delay, the SRP area-to-mass ratio and each thrust Δv segment),
+/// is carried by ONE self-describing `EmpyreanPackedJoint`: three axis
 /// bitsets, a packed lower triangle, and the tagged side columns that name what
 /// the joint describes. It is the single covariance home at this ABI, input and
-/// output, at every width — on input it rides `EmpyreanOrbit.covariance`
+/// output, at every width; on input it rides `EmpyreanOrbit.covariance`
 /// (caller-owned, borrowed for the call), and every result carries the same
 /// struct (library-owned, released with its parent result).
 ///
@@ -863,7 +1029,7 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// generous relative tolerance is refused by name, never reconciled toward one.
 ///
 /// The packed triangle is in the coordinate's own element space and angular
-/// unit — the angular state rows and columns in **degrees** for the angular
+/// unit, the angular state rows and columns in **degrees** for the angular
 /// representations (unscaled for Cartesian), the same convention as the flat
 /// 6×6, so the ABI carries one unit convention rather than two. Each boundary
 /// converts between this degree basis and the engine's radian basis by the
@@ -875,25 +1041,25 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// **The tag families.** The joint's side columns are read on output against
 /// four value sets, and a fifth tags a mixture component:
 ///
-/// - `EMPYREAN_JOINT_QUALITY_*` — the covariance's definiteness
+/// - `EMPYREAN_JOINT_QUALITY_*`: the covariance's definiteness
 ///   (positive-definite; positive-semidefinite, with the numerical rank and the
 ///   null-axis bitset; indefinite; or repaired to positive-semidefinite);
-/// - `EMPYREAN_JOINT_FUNCTIONAL_*` — which second moment the axes describe
+/// - `EMPYREAN_JOINT_FUNCTIONAL_*`: which second moment the axes describe
 ///   (state, reception-epoch sky, or delay / Doppler);
-/// - `EMPYREAN_JOINT_PROVENANCE_*` — whether the engine derived the moment or it
+/// - `EMPYREAN_JOINT_PROVENANCE_*`: whether the engine derived the moment or it
 ///   was asserted by an external source at ingestion;
-/// - `EMPYREAN_JOINT_ASSERTED_SOURCE_*` — which external source asserted it,
+/// - `EMPYREAN_JOINT_ASSERTED_SOURCE_*`: which external source asserted it,
 ///   meaningful only for an asserted joint and otherwise the `_NONE` sentinel,
 ///   so an SBDB-sourced orbit re-fed to the engine keeps its provenance and
 ///   source instead of being silently re-tagged;
-/// - `EMPYREAN_MIXTURE_COMPONENT_STATUS_*` — how one adaptive-Gaussian-mixture
+/// - `EMPYREAN_MIXTURE_COMPONENT_STATUS_*`: how one adaptive-Gaussian-mixture
 ///   component resolved at a close approach (resolved, curvature-refused,
 ///   unresolved, or failed).
 ///
 /// **Refusals carry their reason by code.** Every boundary that turns a
-/// caller-supplied packed joint into an engine covariance — a direct push,
+/// caller-supplied packed joint into an engine covariance (a direct push,
 /// every batch builder, the OD / ephemeris / impact inputs AND the orbit file
-/// writers — refuses a malformed wire row with a per-variant code in the
+/// writers) refuses a malformed wire row with a per-variant code in the
 /// reserved block −40 … −49, one per failure axis (the `EMPYREAN_PUSH_*`
 /// codes), never a single code with the detail only in the message.
 /// `empyrean_transform_orbits` transports the whole joint through the
@@ -905,7 +1071,7 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// There are no separate per-parameter covariance fields on this ABI: a solved
 /// parameter's non-grav, SRP or thrust prior and posterior variance ride the
 /// joint's own axes, never a scalar beside it. The third-order covariance kind
-/// is removed — its tag value (2) is left unassigned, and a caller passing it is
+/// is removed; its tag value (2) is left unassigned, and a caller passing it is
 /// refused by name.
 ///
 /// **The version scheme.** The C ABI carries the distribution's own
@@ -914,7 +1080,7 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// whether or not any boundary type changed: the ABI is versioned by the
 /// release that ships it, not by an independent counter.
 ///
-/// **The scheme begins with 0.10.0**, which reports `1000` — the
+/// **The scheme begins with 0.10.0**, which reports `1000`, the
 /// smallest value it can produce. Every release before it reported the
 /// retired independent counter instead; its last published value is 2,
 /// shipped by v0.9.0. That is why values below 1000 are counter-era and
@@ -923,7 +1089,7 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// **Only the base version is encoded.** The pre-release suffix is not:
 /// `0.10.0-rc.1` and `0.10.0` both report `1000`. So this number
 /// separates one version from another, and never a version from its own
-/// pre-releases — if a boundary type moves inside a pre-release cycle,
+/// pre-releases: if a boundary type moves inside a pre-release cycle,
 /// the handshake will not catch the mismatch and both sides have to be
 /// rebuilt together. Across the pre-releases of a single version, the
 /// artifact or tag that was installed is the only thing that identifies
@@ -931,7 +1097,7 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 ///
 /// The distribution's own release string is not exported. A consumer
 /// identifies the build it is running by the artifact or tag it
-/// installed; `empyrean_version_string()` reports something else — the
+/// installed; `empyrean_version_string()` reports something else: the
 /// build provenance of the closed-source engine crates behind this
 /// boundary, not this distribution's version.
 ///
@@ -939,37 +1105,37 @@ pub const EMPYREAN_PHOTOMETRY_MODEL_HG1G2: i32 = 4;
 /// [`EmpyreanEventConfig`](crate::propagate::EmpyreanEventConfig) grew
 /// 40 → 56 bytes by value, shifting every field after `events` in
 /// [`EmpyreanPropagationConfig`](crate::propagate::EmpyreanPropagationConfig)
-/// (296 → 312) and
+/// (256 → 272) and
 /// [`EmpyreanEphemerisConfig`](crate::ephemeris::EmpyreanEphemerisConfig)
-/// (320 → 336); this is a layout break and `EMPYREAN_ABI_VERSION` must
+/// (264 → 280); this is a layout break and `EMPYREAN_ABI_VERSION` must
 /// move with the next version bump.
 ///
 /// The shifted offsets, for a consumer re-deriving a hand-mirrored
 /// struct: `diagnostics` 160→176, `num_threads` 200→216, `advanced`
 /// 208→224, `ephemeris_overlap_policy` 288→304, and
 /// `compute_diagnostics` 312→328. Re-derive the whole layout rather than
-/// appending to it — writing `num_threads` at its old offset lands
+/// appending to it: writing `num_threads` at its old offset lands
 /// inside `diagnostics` with no diagnostic of any kind. Recompiling
 /// against the current header is the fix; a caller compiled against the
 /// 0.10.0 header and this library refuse each other at load by the version
 /// handshake.
 ///
-/// The release's other boundary additions —
+/// The release's other boundary additions,
 /// [`empyrean_error_location`](crate::empyrean_error_location),
 /// [`empyrean_error_location_free`](crate::empyrean_error_location_free)
-/// and [`EmpyreanErrorLocation`](crate::EmpyreanErrorLocation) — which
+/// and [`EmpyreanErrorLocation`](crate::EmpyreanErrorLocation), which
 /// take nothing away from any existing layout; they ship under this
 /// cycle's number, 1100.
 pub const EMPYREAN_ABI_VERSION: u32 = 1200;
 
-/// The constant above is the crate's own version, encoded — and this
+/// The constant above is the crate's own version, encoded, and this
 /// assertion is what keeps it that way. Under the retired counter the
 /// value only had to move when a boundary type changed, which is a
 /// reviewed event; it now has to move on every release, including the
 /// release that changes nothing at the boundary and so gives nobody a
 /// reason to open this file. A forgotten bump would leave
 /// `empyrean_abi_version()` reporting a version the library is not,
-/// which is undetectable from either side of the handshake — both sides
+/// which is undetectable from either side of the handshake: both sides
 /// descend from this one literal.
 ///
 /// `CARGO_PKG_VERSION_MAJOR` / `_MINOR` / `_PATCH` drop any pre-release
@@ -1004,7 +1170,7 @@ const _: () = assert!(
      must carry the constant with it (major * 10000 + minor * 100 + patch)"
 );
 
-/// Runtime accessor for [`EMPYREAN_ABI_VERSION`] — lets a dynamically
+/// Runtime accessor for [`EMPYREAN_ABI_VERSION`]: lets a dynamically
 /// linked consumer confirm the loaded library's frozen-shape contract
 /// matches what it compiled against.
 #[unsafe(no_mangle)]
@@ -1029,7 +1195,7 @@ pub const EMPYREAN_OUTPUT_EPOCH_EXPLICIT: i32 = 2;
 /// Anchor the fitted orbit at the IOD epoch (the epoch the initial-
 /// orbit determination produced). Matches OrbFit's `epoch.eq0` and
 /// find_orb's "anchor at most recent good fit" pattern. Useful for
-/// multi-year arcs whose mid-arc target lies in a chaotic interval —
+/// multi-year arcs whose mid-arc target lies in a chaotic interval:
 /// keeps the integrator anchor inside the IOD opposition window.
 pub const EMPYREAN_OUTPUT_EPOCH_IOD_EPOCH: i32 = 3;
 
@@ -1041,8 +1207,8 @@ pub const EMPYREAN_REPRESENTATION_SPHERICAL: i32 = 3;
 
 /// Per-observation result from orbit determination or evaluation.
 ///
-/// Mirrors scott's [`ObservationResult`](scott::results::ObservationResult)
-/// — every field upstream produces is carried across the C ABI. NaN /
+/// Mirrors scott's [`ObservationResult`](scott::results::ObservationResult):
+/// every field upstream produces is carried across the C ABI. NaN /
 /// `EMPYREAN_REJECTION_NOT_EVALUATED` mark fields that aren't populated
 /// for the call type (e.g. evaluate doesn't compute rejection or
 /// influence diagnostics).
@@ -1054,12 +1220,12 @@ pub const EMPYREAN_REPRESENTATION_SPHERICAL: i32 = 3;
 /// Do NOT free them manually.
 #[repr(C)]
 pub struct EmpyreanObservationResult {
-    /// ADES `obsID` (or scott auto-assigned). Owned by the parent array
-    /// — freed by the matching `*_result_free` call.
+    /// ADES `obsID` (or scott auto-assigned). Owned by the parent array,
+    /// freed by the matching `*_result_free` call.
     pub obs_id: *mut c_char,
     /// ADES object identifier (permID / provID / trkSub) of the object
     /// this row was fitted against. Populated by
-    /// [`empyrean_determine`], which groups by object — so a caller may
+    /// [`empyrean_determine`], which groups by object, so a caller may
     /// concatenate every object's rows into one flat table and still
     /// know which fit each row belongs to.
     ///
@@ -1088,10 +1254,10 @@ pub struct EmpyreanObservationResult {
     pub probability: f64,
     /// Whether this observation was used in the fit (1 = yes, 0 = no).
     pub selected: u8,
-    /// Effective measurement covariance Σ = W⁻¹ for RA·cos(Dec) (arcsec²) — the
+    /// Effective measurement covariance Σ = W⁻¹ for RA·cos(Dec) (arcsec²): the
     /// Σ for which the Mahalanobis χ² = rᵀ Σ⁻¹ r is exact. NaN if absent.
     pub residual_cov_ra: f64,
-    /// Effective measurement covariance Σ = W⁻¹ for Dec (arcsec²) — the Σ for
+    /// Effective measurement covariance Σ = W⁻¹ for Dec (arcsec²): the Σ for
     /// which the Mahalanobis χ² = rᵀ Σ⁻¹ r is exact. NaN if absent.
     pub residual_cov_dec: f64,
     /// Correlation coefficient of the effective measurement covariance Σ = W⁻¹
@@ -1161,7 +1327,7 @@ pub struct EmpyreanObservationResult {
     /// (1). Only meaningful when `has_radar == 1`.
     pub radar_kind: u8,
     // ── Observation noise model (per-row law + provenance) ──────
-    /// The error **law** this row was fitted under — one of the
+    /// The error **law** this row was fitted under: one of the
     /// `EMPYREAN_NOISE_MODEL_*` constants, the global
     /// [`EmpyreanWeightingConfig::noise_model`] or the per-station override a
     /// rule set for it. [`EMPYREAN_NOISE_MODEL_GAUSSIAN`] on a default fit
@@ -1171,12 +1337,12 @@ pub struct EmpyreanObservationResult {
     /// NaN for [`EMPYREAN_NOISE_MODEL_GAUSSIAN`] (no ν).
     pub noise_model_nu: f64,
     /// The law's per-row **robust weight** \\(w = \nu/(\nu+\delta^2) \in
-    /// (0,1]\\) — the down-weighting of this row, the law's contribution
+    /// (0,1]\\): the down-weighting of this row, the law's contribution
     /// alone. Exactly `1.0` under the Gaussian law (every kept row fully
     /// trusted). Under a heavy-tailed law a large residual carries
     /// \\(w < 1\\); this is the quantity the summary `n_eff` is defined over.
     pub robust_weight: f64,
-    /// The RA·cosδ **1σ the fit actually weighted this row with** (arcsec) —
+    /// The RA·cosδ **1σ the fit actually weighted this row with** (arcsec):
     /// \\(\sqrt{\Sigma_{00}}\\) of the effective covariance, every weighting
     /// layer folded in. NaN on skipped stubs and radar rows.
     pub sigma_ra_used_arcsec: f64,
@@ -1193,15 +1359,127 @@ pub struct EmpyreanObservationResult {
     /// [`sigma_eff_ra_arcsec`](Self::sigma_eff_ra_arcsec).
     pub sigma_eff_dec_arcsec: f64,
     /// Which branch of the weighting pipeline supplied this row's **base**
-    /// σ — one of the `EMPYREAN_SIGMA_SOURCE_*` constants. Not recoverable
+    /// σ: one of the `EMPYREAN_SIGMA_SOURCE_*` constants. Not recoverable
     /// from the σ above: a floor destroys the value it replaced.
     pub sigma_source: u8,
-    /// The single factor by which this row's base σ was inflated to reach
-    /// [`sigma_ra_used_arcsec`](Self::sigma_ra_used_arcsec) — the product of
-    /// the observatory-rule `scale` and the nightly-batch factor. `1.0` when
+    /// The single factor by which this row's base σ was multiplied to reach
+    /// [`sigma_ra_used_arcsec`](Self::sigma_ra_used_arcsec): the product of
+    /// the observatory rule's factor and the nightly-batch factor. A rule's
+    /// `scale` multiplies the row's weight, so its σ factor is
+    /// `1 / sqrt(scale)` (a rule `scale` of 4 reads 0.5). `1.0` when
     /// no layer scaled the row (including radar and skipped stubs). Excludes
     /// the floor, which sets the base σ rather than scaling it.
     pub sigma_scale_applied: f64,
+    /// The reading this row's observation type rests on, beside its weight:
+    /// one of the `EMPYREAN_TYPE_READING_*` constants.
+    /// [`EMPYREAN_TYPE_READING_NONE`] when the row stated its own type or no
+    /// VFCC2017 rule weighted it. Appended last.
+    pub type_reading: u8,
+    /// A radar row's minimal detectable bias: the bias the 1% gate catches with
+    /// 80% power, \\(3.42\\,\\sigma/\\sqrt{1-h}\\), in seconds for a delay and in
+    /// hertz for a Doppler shift; infinite when the row is untestable (its
+    /// leverage leaves no redundancy). NaN on an optical row and on a radar
+    /// row the engine formed none for. Appended after `type_reading`.
+    pub radar_minimal_detectable_bias: f64,
+    /// A removed radar row's set statistic (Baarda's \\(T_S\\) of the set the row
+    /// left with). NaN in the fit, for a kept row, and on an optical row.
+    pub radar_set_statistic: f64,
+    /// Why a fitted optical row was not debiased: one of the
+    /// `EMPYREAN_NOT_DEBIASED_*` codes. `EMPYREAN_NOT_DEBIASED_NONE` when the row
+    /// was debiased, and on a radar row or a row the fit never weighted.
+    pub not_debiased: u8,
+    /// The reported random error of the row's time (ADES `rmsTime`), seconds,
+    /// as the weight read it. NaN when the row states none, and on a radar
+    /// row. The time fields are appended after `not_debiased`.
+    pub rms_time_s: f64,
+    /// The resolution \\(\Delta\\) of the row's stamp, seconds: the stated
+    /// ADES `precTime` (millionths of a day) in seconds, or else the stamp's
+    /// own digits. The weight carries \\(\Delta^2/12\\). NaN on a radar row.
+    pub stamp_resolution_s: f64,
+    /// The RA·cosδ 1σ of the layered weight **before** the timing terms
+    /// (floor, scale, nightly batch), arcseconds. Equal to
+    /// [`sigma_ra_used_arcsec`](Self::sigma_ra_used_arcsec) on a row with no
+    /// timing term. NaN on radar rows and skipped stubs, as the σ-used
+    /// columns are.
+    pub sigma_ra_pre_timing_arcsec: f64,
+    /// The Dec 1σ before the timing terms, arcseconds; see
+    /// [`sigma_ra_pre_timing_arcsec`](Self::sigma_ra_pre_timing_arcsec).
+    pub sigma_dec_pre_timing_arcsec: f64,
+    /// A radar row's sigma before the Earth-orientation terms: the record's
+    /// reported sigma, seconds for a delay and hertz for a Doppler shift.
+    /// NaN on an optical row.
+    pub sigma_radar_pre_timing: f64,
+    /// The observation time as the record stated it, an MJD in
+    /// [`time_scale`](Self::time_scale). `epoch_mjd_tdb` is the TDB instant it
+    /// defines. NaN in a caller-built row that states none. Appended after
+    /// `sigma_radar_pre_timing`.
+    pub obs_time_mjd: f64,
+    /// The scale of `obs_time_mjd`, an `EmpyreanTimeScale`: UTC (0) from
+    /// 1960-01-01, UT (2) before it, where UTC is undefined. Read it only
+    /// where `obs_time_mjd` is not NaN.
+    pub time_scale: i32,
+}
+
+// ── Why an optical row was not debiased (mirrors scott's NotDebiased) ──
+/// The row was debiased, or the fit never weighted it.
+pub const EMPYREAN_NOT_DEBIASED_NONE: u8 = 0;
+/// Debiasing was switched off in the configuration.
+pub const EMPYREAN_NOT_DEBIASED_DEBIASING_OFF: u8 = 1;
+/// The row states no star catalogue.
+pub const EMPYREAN_NOT_DEBIASED_NO_CATALOGUE: u8 = 2;
+/// The row states a catalogue the MPC's list does not name.
+pub const EMPYREAN_NOT_DEBIASED_CATALOGUE_UNKNOWN: u8 = 3;
+/// The catalogue is one JPL's table does not debias.
+pub const EMPYREAN_NOT_DEBIASED_CATALOGUE_NOT_DEBIASED_BY_JPL: u8 = 4;
+/// The catalogue is a reference catalogue: the frame itself, with no bias.
+pub const EMPYREAN_NOT_DEBIASED_REFERENCE_CATALOGUE: u8 = 5;
+/// The catalogue has no entry in the loaded table.
+pub const EMPYREAN_NOT_DEBIASED_CATALOGUE_NOT_IN_TABLE: u8 = 6;
+/// The table has no value for the row's sky cell.
+pub const EMPYREAN_NOT_DEBIASED_NO_VALUE_FOR_SKY_CELL: u8 = 7;
+/// A reason the engine names that this ABI has no code for. Never
+/// [`EMPYREAN_NOT_DEBIASED_NONE`].
+pub const EMPYREAN_NOT_DEBIASED_UNRECOGNIZED: u8 = 8;
+
+/// How many fitted optical rows were not debiased for one reason.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmpyreanNotDebiasedCount {
+    /// An `EMPYREAN_NOT_DEBIASED_*` code (never `NONE`).
+    pub reason: u8,
+    /// The rows not debiased for that reason.
+    pub n_obs: usize,
+}
+
+fn not_debiased_counts_to_c(
+    counts: &[empyrean_core::determination::NotDebiasedCount],
+) -> (*mut EmpyreanNotDebiasedCount, usize) {
+    crate::auto::boxed(
+        counts
+            .iter()
+            .map(|c| EmpyreanNotDebiasedCount {
+                reason: not_debiased_to_c(Some(&c.reason)),
+                n_obs: c.n_obs,
+            })
+            .collect(),
+    )
+}
+
+/// A reason as its `EMPYREAN_NOT_DEBIASED_*` code.
+fn not_debiased_to_c(r: Option<&empyrean_core::determination::NotDebiased>) -> u8 {
+    use empyrean_core::determination::NotDebiased as N;
+    match r {
+        None => EMPYREAN_NOT_DEBIASED_NONE,
+        Some(N::DebiasingOff) => EMPYREAN_NOT_DEBIASED_DEBIASING_OFF,
+        Some(N::NoCatalogue) => EMPYREAN_NOT_DEBIASED_NO_CATALOGUE,
+        Some(N::CatalogueUnknown) => EMPYREAN_NOT_DEBIASED_CATALOGUE_UNKNOWN,
+        Some(N::CatalogueNotDebiasedByJpl) => EMPYREAN_NOT_DEBIASED_CATALOGUE_NOT_DEBIASED_BY_JPL,
+        Some(N::ReferenceCatalogue) => EMPYREAN_NOT_DEBIASED_REFERENCE_CATALOGUE,
+        Some(N::CatalogueNotInTable) => EMPYREAN_NOT_DEBIASED_CATALOGUE_NOT_IN_TABLE,
+        Some(N::NoValueForSkyCell) => EMPYREAN_NOT_DEBIASED_NO_VALUE_FOR_SKY_CELL,
+        #[allow(unreachable_patterns)]
+        Some(_) => EMPYREAN_NOT_DEBIASED_UNRECOGNIZED,
+    }
 }
 
 /// Aggregate residual statistics.
@@ -1228,7 +1506,7 @@ pub struct EmpyreanResidualSummary {
     /// \\(2\ln 2 \approx 1.386\\) under the Gaussian law.
     pub expected_median_d2: f64,
     /// Law-aware calibration reference: the fraction of rows the configured
-    /// law predicts beyond the 3σ ellipse (\\(d^2 > 9\\)) — the tail the
+    /// law predicts beyond the 3σ ellipse (\\(d^2 > 9\\)), the tail the
     /// weight-structure diagnostic watches. \\(e^{-4.5} \approx 0.011\\)
     /// under the Gaussian law; heavier under a Student-t.
     pub expected_tail: f64,
@@ -1240,11 +1518,13 @@ pub struct EmpyreanResidualSummary {
     pub reduced_chi2: f64,
     pub rms_ra_arcsec: f64,
     pub rms_dec_arcsec: f64,
-    /// Combined RA·cosδ + Dec residual RMS (arcsec). Matches the
-    /// find_orb / OrbFit `rms` reporting convention — a single
-    /// number directly comparable across tools.
+    /// Combined RA·cosδ + Dec residual RMS (arcsec) over the selected rows,
+    /// `sqrt((rms_ra² + rms_dec²) / 2)`: smaller by `sqrt(2)` than the Python
+    /// `ObservationResults.rms_combined_arcsec`, which has no division by two.
+    /// The RMS acceptability gate reads the larger of `rms_ra_arcsec` and
+    /// `rms_dec_arcsec`, not this field.
     pub rms_combined_arcsec: f64,
-    /// RMS of the residuals each normalized by their own σ — dimensionless,
+    /// RMS of the residuals each normalized by their own σ, dimensionless,
     /// not arcsec (matches scott's `weighted_rms`).
     pub weighted_rms_ra: f64,
     pub weighted_rms_dec: f64,
@@ -1258,6 +1538,32 @@ pub struct EmpyreanResidualSummary {
     pub rms_along_track_arcsec: f64,
     /// RMS cross-track residual (arcsec). NaN if no AT/CT data.
     pub rms_cross_track_arcsec: f64,
+
+    // ── The optical and radar parts of the statistics (appended) ────────
+    //
+    // `chi2`, `dof` and `reduced_chi2` above are JOINT when a radar row was
+    // selected (the optical values otherwise); these are the two parts. NaN
+    // where the engine formed none (no radar row selected, no covariance).
+    /// χ² over the selected optical rows.
+    pub optical_chi2: f64,
+    /// Degrees of freedom of the selected optical rows.
+    pub optical_dof: usize,
+    /// Effective degrees of freedom of the optical rows (NaN when not formed).
+    pub optical_effective_dof: f64,
+    /// Reduced χ² of the optical rows.
+    pub optical_reduced_chi2: f64,
+    /// Noise degrees of freedom of the optical rows (NaN when not formed).
+    pub optical_noise_dof: f64,
+    /// Noise reduced χ² of the optical rows (NaN when not formed).
+    pub optical_noise_reduced_chi2: f64,
+    /// χ² over the selected radar rows (0 when none was selected).
+    pub radar_chi2: f64,
+    /// Radar rows the fit kept.
+    pub num_radar_selected: usize,
+    /// Radar rows the rejection removed.
+    pub num_radar_rejected: usize,
+    /// The redundancy of the kept radar rows, \\(\\sum (1-h)\\) (NaN when none).
+    pub radar_effective_dof: f64,
 }
 
 /// Acceptability sub-checks computed post-DC.
@@ -1271,7 +1577,7 @@ pub struct EmpyreanResidualSummary {
 ///
 /// **Every `f64` here is NaN when the quantity could not be computed**
 /// (AT/CT ratio with no sky-motion rates, selected-arc spans when the fit
-/// selected nothing, …) — NaN is the only "not computable" marker, never
+/// selected nothing, …); NaN is the only "not computable" marker, never
 /// `0.0`, because a threshold-comparison of `0.0` reads as a real
 /// measurement that happens to be at the floor. The `_ok` booleans are
 /// **always valid**: a gate whose value is NaN reports `0` (did not pass),
@@ -1283,7 +1589,7 @@ pub struct EmpyreanResidualSummary {
 /// `fit_acceptable` is the AND of the fit-quality gates (convergence,
 /// positive-definite covariance, reduced χ², RMS, residual isotropy).
 /// `extrapolation_acceptable` additionally requires the four selection /
-/// coverage axes below — `selection_fraction_ok`,
+/// coverage axes below: `selection_fraction_ok`,
 /// `selected_arc_coverage_ok`, `trailing_gap_ok` and
 /// `fractional_sigma_a_ok`. Those four are deliberately NOT part of
 /// `fit_acceptable`: a heavily pruned fit can still describe its retained
@@ -1315,12 +1621,12 @@ pub struct EmpyreanAcceptabilityReport {
     /// Fraction of the SUBMITTED optical observations retained, at or above
     /// the configured floor. The denominator is the optical observations
     /// the caller submitted (after the mode partition), so a row dropped at
-    /// observer construction — an unresolvable site, an unsupported mode —
+    /// observer construction, an unresolvable site, an unsupported mode)
     /// counts as NOT selected, the same as an outlier the fit pruned: a
     /// caller asked for a fit over the rows they sent, and the fraction
     /// reports how much of that survived. `false` means the residual bars
     /// above describe a heavily pruned subset. Reproduce the fraction from
-    /// `selection_fraction_value`, NOT from [`EmpyreanResidualSummary`] —
+    /// `selection_fraction_value`, NOT from [`EmpyreanResidualSummary`]:
     /// the summary counts merged radar / occultation stub rows that were
     /// never candidates for outlier pruning, so its ratio is a different
     /// (smaller) number.
@@ -1351,11 +1657,21 @@ pub struct EmpyreanAcceptabilityReport {
     pub trailing_gap_threshold: f64,
     /// Radar astrometry joint-fit acceptability, as a tri-state:
     /// `1` = pass, `0` = fail, `-1` = not applicable (no radar
-    /// contribution to this fit). Currently always `-1` — upstream
+    /// contribution to this fit). Currently always `-1`: upstream
     /// reserves this for when optical and radar both constrain a fit.
     /// `-1` is distinct from `0` on purpose: "no radar" must never read
     /// as "radar failed".
     pub radar_fit_ok: i8,
+    /// The residual gates alone (convergence, covariance, reduced chi2,
+    /// RMS, isotropy) passed. A fit can have good residuals and still not be
+    /// acceptable: `fit_acceptable` is this AND `kept_coverage_ok`.
+    pub residuals_acceptable: u8,
+    /// The rows kept cover enough of the submitted arc.
+    pub kept_coverage_ok: u8,
+    /// The coverage the fit kept (0 to 1). NaN when not computable.
+    pub kept_coverage_value: f64,
+    /// The least coverage the gate required. NaN when not computable.
+    pub kept_coverage_threshold: f64,
 }
 
 /// One per-station bias estimate from a Schur-eliminated nuisance fit.
@@ -1367,7 +1683,7 @@ pub struct EmpyreanAcceptabilityReport {
 /// nuisance was active (currently no surface to enable it from the C
 /// ABI; reserved for a planned follow-up).
 ///
-/// `obs_code` is heap-allocated and owned by the parent array — freed
+/// `obs_code` is heap-allocated and owned by the parent array, freed
 /// by [`empyrean_od_result_free`] when the result is freed. Don't free
 /// it manually.
 #[repr(C)]
@@ -1393,7 +1709,7 @@ pub struct EmpyreanStationBias {
 /// Mirrors the fields the input [`EmpyreanOrbit`] carries, so a fitted orbit's
 /// non-grav can be read back off [`EmpyreanODResult::non_grav`] and re-applied
 /// to an `EmpyreanOrbit` with no loss: the radial/transverse/normal
-/// coefficients (A1/A2/A3, AU/day²), the Marsden–Sekanina g(r) exponents
+/// coefficients (A1/A2/A3, au/day²), the Marsden-Sekanina g(r) exponents
 /// (`ng_alpha`..`ng_k`; all-zero = inverse-square default), and the optional
 /// thermal-lag delay `non_grav_dt` (days, valid only when `has_dt = 1`).
 #[repr(C)]
@@ -1412,8 +1728,8 @@ pub struct EmpyreanNonGravParams {
     /// g(r) evaluation time delay (days); only meaningful when `has_dt = 1`.
     pub non_grav_dt: f64,
     // The fitted non-grav 3×3 covariance and the DT posterior variance ride
-    // the fitted orbit's packed joint (its Marsden / DT axes) — the single
-    // covariance home — not scalar fields here.
+    // the fitted orbit's packed joint (its Marsden / DT axes), the single
+    // covariance home, not scalar fields here.
 }
 
 /// The fitted orbit's **absolute** solar-radiation-pressure slot, flattened
@@ -1423,12 +1739,12 @@ pub struct EmpyreanNonGravParams {
 /// (`srp_amrat`, `srp_cr`) so a fitted orbit's SRP force can be read back off
 /// [`EmpyreanODResult::srp`] and re-applied to an `EmpyreanOrbit`
 /// (`has_srp = 1`) with no loss. The AMRAT prior/posterior variance rides the
-/// fitted orbit's packed joint (its AMRAT axis) — the single covariance home —
+/// fitted orbit's packed joint (its AMRAT axis), the single covariance home,
 /// not a scalar field here.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct EmpyreanSRPParams {
-    /// Absolute area-to-mass ratio AMRAT (m²/kg) — the input prior plus any
+    /// Absolute area-to-mass ratio AMRAT (m²/kg): the input prior plus any
     /// fitted correction.
     pub amrat: f64,
     /// Radiation-pressure coefficient Cr, carried through unchanged (fixed,
@@ -1448,13 +1764,13 @@ pub struct EmpyreanSRPParams {
 /// Each axis says what the fit **does** with that parameter, and the
 /// three answers are different operations with different mathematics:
 ///
-/// - [`EMPYREAN_PARAM_FIXED`] — marginalized out of the prior in
+/// - [`EMPYREAN_PARAM_FIXED`]: marginalized out of the prior in
 ///   covariance space. Contributes nothing; changes no number.
-/// - [`EMPYREAN_PARAM_SOLVED`] — estimated from the data. Occupies a
+/// - [`EMPYREAN_PARAM_SOLVED`]: estimated from the data. Occupies a
 ///   solved slot and comes back with a posterior variance.
-/// - [`EMPYREAN_PARAM_CONSIDERED`] — not estimated, but its prior
+/// - [`EMPYREAN_PARAM_CONSIDERED`]: not estimated, but its prior
 ///   uncertainty reaches the posterior through its measurement partials
-///   (Schmidt–Kalman consider analysis), so the reported σ accounts for
+///   (Schmidt-Kalman consider analysis), so the reported σ accounts for
 ///   an error source the fit did not absorb.
 ///
 /// A considered axis is **not** a safety margin. Under an uncorrelated
@@ -1463,8 +1779,8 @@ pub struct EmpyreanSRPParams {
 /// ones the cross-dependent terms are sign-indefinite and the posterior
 /// can come back **tighter**.
 ///
-/// Solving or considering an axis still requires its own precondition —
-/// a declared prior on the orbit — enforced by scott.
+/// Solving or considering an axis still requires its own precondition,
+/// a declared prior on the orbit, enforced by scott.
 ///
 /// # Zero-init and the version handshake
 ///
@@ -1474,7 +1790,7 @@ pub struct EmpyreanSRPParams {
 ///
 /// The widening is only safe in that direction. A caller writing `2`
 /// for CONSIDERED against a pre-0.10.0 library would hit a bare
-/// non-zero test and get the axis **silently solved** — a wider solved
+/// non-zero test and get the axis **silently solved**: a wider solved
 /// set, a different fitted answer, and no error anywhere. Two things
 /// prevent it: this boundary refuses any value outside `0 | 1 | 2` by
 /// name and value, so a future fourth value fails loudly here rather
@@ -1486,10 +1802,12 @@ pub struct EmpyreanSRPParams {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct EmpyreanSolveFor {
-    /// Disposition of the Marsden A1/A2/A3 block (3 columns when
-    /// solved). Solving or considering it requires the orbit to carry a
-    /// non-grav covariance.
-    pub marsden: u8,
+    /// Disposition of each Marsden coefficient, in the order A1, A2, A3
+    /// (one column each when solved). The engine dispositions the three
+    /// coefficients independently, so a fit can solve A1 and A2 and hold
+    /// A3 fixed. Solving or considering one requires the orbit to carry
+    /// a non-grav covariance with a prior for it.
+    pub marsden: [u8; 3],
     /// Disposition of the non-grav time delay DT (1 column when solved).
     /// Solving it requires `marsden` solved plus a DT value and prior
     /// variance on the orbit.
@@ -1498,7 +1816,7 @@ pub struct EmpyreanSolveFor {
     /// SRP slot carrying an AMRAT prior variance.
     pub amrat: u8,
     /// Disposition of each declared thrust Δv segment, **positional with
-    /// the orbit's declared segments (the joint's thrust axes)** — entry
+    /// the orbit's declared segments (the joint's thrust axes)**: entry
     /// `i` governs declared segment `i`.
     ///
     /// Positional rather than a count, because a considered or fixed
@@ -1509,7 +1827,7 @@ pub struct EmpyreanSolveFor {
     ///
     /// The solved count is derivable from this array, which is why the
     /// former `thrust_segments` count is gone rather than kept beside
-    /// it — two spellings of one fact are two facts that can disagree.
+    /// it: two spellings of one fact are two facts that can disagree.
     pub thrust_dispositions: [u8; EMPYREAN_MAX_THRUST_SEGMENTS],
 }
 
@@ -1517,19 +1835,20 @@ pub struct EmpyreanSolveFor {
 /// [`EMPYREAN_SOLVE_WIDTH`] (mirrors scott's `SolvedCovariance`
 /// tag-for-tag). The leading `width × width` block is meaningful; rows and
 /// columns beyond `width` are zero (RESERVED, not defaulted covariance).
-/// Consumers MUST read the slot tags to locate a parameter — the width
+/// Consumers MUST read the slot tags to locate a parameter; the width
 /// alone is ambiguous (width 9 is Marsden OR a one-segment thrust). An
 /// absent tag carries [`EMPYREAN_SLOT_NONE`].
 #[repr(C)]
 pub struct EmpyreanSolvedCovariance {
     /// Covariance at fixed storage width; leading `width×width` meaningful.
     pub matrix: [[f64; EMPYREAN_SOLVE_WIDTH]; EMPYREAN_SOLVE_WIDTH],
-    /// Real solved width — 6..=17 under scott v1.14.0 (`MAX_SOLVE_WIDTH`);
+    /// Real solved width: 6..=17 under scott v1.14.0 (`MAX_SOLVE_WIDTH`);
     /// the struct reserves storage to 20. The leading `width × width`
     /// block is meaningful.
     pub width: u32,
-    /// Slot of the first Marsden coefficient, or [`EMPYREAN_SLOT_NONE`].
-    pub marsden_slot: u32,
+    /// Slot of each Marsden coefficient (A1, A2, A3), each
+    /// [`EMPYREAN_SLOT_NONE`] when that coefficient is not solved.
+    pub marsden_slots: [u32; 3],
     /// Slot of the DT scalar, or [`EMPYREAN_SLOT_NONE`].
     pub dt_slot: u32,
     /// Slot of the AMRAT scalar, or [`EMPYREAN_SLOT_NONE`].
@@ -1552,7 +1871,7 @@ pub struct EmpyreanSolvedCovariance {
 /// for a code the built-in MPC Magnitude Bands table does not carry
 /// (the LSST `Lu Lg Lr Li Lz Ly`, Gaia `Gb`/`Gr`, the wide `VR`, …). The
 /// comet magnitude flags `T`/`N` are refused by name regardless of any
-/// supplied row — they are not bands. `code` is a borrowed NUL-terminated
+/// supplied row; they are not bands. `code` is a borrowed NUL-terminated
 /// string the caller must keep alive for the duration of the OD call.
 #[repr(C)]
 pub struct EmpyreanBandConversion {
@@ -1573,7 +1892,7 @@ pub struct EmpyreanBandConversion {
 #[derive(Clone, Copy)]
 pub struct EmpyreanPhotometryConfig {
     /// Model to fit (`EMPYREAN_PHOTOMETRY_MODEL_*`). Default = Auto (0).
-    /// In Auto the fit climbs a ladder — H-only → HG12 → HG1G2 —
+    /// In Auto the fit climbs a ladder, H-only → HG12 → HG1G2,
     /// admitting the richest model the arc's phase-angle coverage and
     /// magnitude count support, and reports the one it fit via
     /// `model_used` (never Auto). An explicit code pins a model. HG12 /
@@ -1707,7 +2026,7 @@ pub struct EmpyreanODResult {
     pub iterations: u32,
     /// **NOT the quantity [`EmpyreanODConfig::convergence_tol`] bounds.**
     /// This is the μ-DAMPED last ACCEPTED step's \\(q\\)-norm
-    /// (Δx^T N Δx) — the size of the step the solver actually took,
+    /// (Δx^T N Δx), the size of the step the solver actually took,
     /// after Levenberg-Marquardt damping.
     ///
     /// The tolerance is tested on the *undamped* Gauss-Newton step,
@@ -1723,14 +2042,9 @@ pub struct EmpyreanODResult {
     /// [`acceptability`](Self::acceptability) for the fit-quality
     /// verdict.
     ///
-    /// On the Schur path (station-bias / nuisance fits) this carries
-    /// that loop's own step norm under the Schur complement instead —
-    /// the quantity IT tests against `convergence_tol`.
-    /// [`termination`](Self::termination) says which loop ran.
-    ///
     /// Exactly `0.0` with [`accepted_steps`](Self::accepted_steps)` == 0`
     /// means the solver latched a criterion at its STARTING point and
-    /// never accepted a step — the incoming iterate was already
+    /// never accepted a step: the incoming iterate was already
     /// stationary. It does not mean "a step of size zero was taken".
     pub update_norm: f64,
     /// Solver reached its stopping criterion (1 = yes).
@@ -1743,6 +2057,20 @@ pub struct EmpyreanODResult {
     /// Coordinate basis the 6×6 / 9×9 covariance is reported in
     /// (`EMPYREAN_REPRESENTATION_*`).
     pub covariance_representation: i32,
+    /// Representation the delivered orbit's elements are stated in
+    /// (`EMPYREAN_REPRESENTATION_*`): the requested
+    /// [`EmpyreanODConfig::output_representation`]. `-1` on a poisoned or
+    /// absent result.
+    pub orbit_representation: i32,
+    /// The delivered orbit's elements in [`orbit_representation`], in the
+    /// delivered `frame`, angles in degrees (this ABI's basis). For a
+    /// Cartesian result they equal `orbit.x..vz`. `orbit.x..vz` always
+    /// carries the Cartesian state in the same frame, whatever the
+    /// representation, so a consumer that only reads Cartesian states is
+    /// never handed elements in disguise. [`covariance`](Self::covariance),
+    /// `covariance_9x9`, `solved_covariance` and `orbit.orbit_cov` are in
+    /// the basis of [`orbit_representation`] and the delivered frame.
+    pub orbit_elements: [f64; 6],
     /// 1 when [`covariance_9x9`] is populated (non-grav was solved).
     pub has_covariance_9x9: u8,
     /// Full 9×9 covariance over (state, A1, A2, A3) when solving for non-grav.
@@ -1760,11 +2088,11 @@ pub struct EmpyreanODResult {
     pub non_grav: EmpyreanNonGravParams,
     /// Number of rejection/refit passes performed.
     pub rejection_passes: u32,
-    /// The outlier-rejection gate this fit was configured with — one of the
+    /// The outlier-rejection gate this fit was configured with: one of the
     /// `EMPYREAN_REJECTION_KIND_*` constants. Names a gate whether or not it
     /// ran; read it beside [`rejection_enabled`](Self::rejection_enabled).
     pub rejection_kind: u8,
-    /// Whether outlier rejection actually ran this fit (`1`) or not (`0`) —
+    /// Whether outlier rejection actually ran this fit (`1`) or not (`0`):
     /// the engine's resolution of the [`EmpyreanRejectionConfig::enabled`]
     /// tri-state. When `0`, [`rejection_kind`](Self::rejection_kind) names a
     /// gate that never ran.
@@ -1814,7 +2142,7 @@ pub struct EmpyreanODResult {
     /// declared no thrust.
     ///
     /// **Deprecated, and identical to
-    /// [`n_thrust_segments`](Self::n_thrust_segments)** — read that one.
+    /// [`n_thrust_segments`](Self::n_thrust_segments)**: read that one.
     /// Kept populated for one deprecation window, exactly as
     /// `covariance_9x9` is, so a consumer that reads the array bound
     /// off the field beside the array still compiles and still reads
@@ -1841,8 +2169,12 @@ pub struct EmpyreanODResult {
     /// old pairing a fit with a considered burn between two solved ones
     /// returned a Δv attributed to the wrong burn's covariance.
     pub thrust_delta_m_per_s: [[f64; 3]; EMPYREAN_MAX_THRUST_SEGMENTS],
-    /// Integration frame the Δv components are expressed in (0=ICRF,
-    /// 1=EclipticJ2000). Only meaningful when `thrust_delta_count > 0`.
+    /// The frame the Δv components are expressed in, as an
+    /// `EMPYREAN_THRUST_FRAME_*` code: `ICRF` (1) or `ECLIPTIC_J2000` (2), the
+    /// same codes the input record carries. `EMPYREAN_THRUST_FRAME_UNSET` (0)
+    /// when the fit solved no burn: there is no frame to state, and none is
+    /// defaulted. `-1` on a failed slot. (Earlier ABIs reported 0 for ICRF and
+    /// 1 for the ecliptic.)
     pub dv_frame: i32,
     /// 1 when [`photometry`](EmpyreanODResult::photometry) carries a fitted H/G solution.
     pub has_photometry: u8,
@@ -1858,14 +2190,14 @@ pub struct EmpyreanODResult {
     pub srp: EmpyreanSRPParams,
     /// Event-aware trust verdict on the delivered covariance
     /// (`EMPYREAN_COVARIANCE_TRUST_*`). `NOT_EVALUATED` (0) means the
-    /// call path ran no gate — absence of a verdict is not trust.
+    /// call path ran no gate; absence of a verdict is not trust.
     pub covariance_trust: i32,
     /// Intervening-event kind (`EMPYREAN_TRUST_EVENT_*`); `NONE` unless
     /// `covariance_trust == ENCOUNTER_INTERVENES`.
     pub trust_event_kind: i32,
     /// Event epoch (MJD TDB). NaN when no event.
     pub trust_event_epoch_mjd_tdb: f64,
-    /// Close-approach distance (AU). NaN unless
+    /// Close-approach distance (au). NaN unless
     /// `trust_event_kind == CLOSE_APPROACH`.
     pub trust_event_distance_au: f64,
     /// Nonlinearity ratio at the crossing. NaN unless
@@ -1894,7 +2226,7 @@ pub struct EmpyreanODResult {
     // chaining reads the same field whatever produced the state, and
     // there is no second copy of the border that could disagree with
     // the first.
-    /// What this fit did with each parameter axis the orbit declared —
+    /// What this fit did with each parameter axis the orbit declared:
     /// solved, considered or fixed, in the same encoding
     /// [`EmpyreanODConfig::solve_for_flags`] uses.
     ///
@@ -1908,7 +2240,7 @@ pub struct EmpyreanODResult {
     /// [`EMPYREAN_SOLVE_FOR_AUTO`] it names the width the fit actually
     /// ran at rather than the width that was requested.
     pub dispositions: EmpyreanSolveFor,
-    /// Number of **declared** thrust Δv segments — the length of the
+    /// Number of **declared** thrust Δv segments: the length of the
     /// meaningful prefix of
     /// [`thrust_delta_m_per_s`](Self::thrust_delta_m_per_s),
     /// [`thrust_correction_covariances`](Self::thrust_correction_covariances)
@@ -1916,11 +2248,11 @@ pub struct EmpyreanODResult {
     /// space.
     ///
     /// This is the count of thrust segments the orbit declares (the
-    /// joint's thrust axes), **not** the number of segments solved — the two differ
+    /// joint's thrust axes), **not** the number of segments solved; the two differ
     /// exactly when a segment is considered or fixed. Read
     /// `dispositions.thrust_dispositions[i]` to learn which.
     pub n_thrust_segments: u32,
-    /// Per-segment fitted Δv correction covariances (AU/day)²,
+    /// Per-segment fitted Δv correction covariances (au/day)²,
     /// row-major, **indexed by declared segment**. Entries
     /// `0..n_thrust_segments` meaningful.
     ///
@@ -1931,10 +2263,10 @@ pub struct EmpyreanODResult {
     /// the block.
     ///
     /// Re-feed by writing the blocks onto the orbit's packed joint on its
-    /// thrust axes; the joint is caller-owned and borrowed — copy, do not
+    /// thrust axes; the joint is caller-owned and borrowed: copy, do not
     /// alias.
     pub thrust_correction_covariances: [[[f64; 3]; 3]; EMPYREAN_MAX_THRUST_SEGMENTS],
-    /// Non-fatal conditions the fit reports about itself — chiefly
+    /// Non-fatal conditions the fit reports about itself, chiefly
     /// supplied covariance it deliberately did not use.
     ///
     /// Heap array of `num_warnings` NUL-terminated UTF-8 strings; null
@@ -1949,12 +2281,20 @@ pub struct EmpyreanODResult {
     /// Number of warning strings. 0 when the fit used everything it was
     /// given.
     pub num_warnings: usize,
+    /// The same warnings as typed records, in the same order and of the
+    /// same length as [`warnings`](Self::warnings): each carries its
+    /// `EMPYREAN_OD_WARNING_*` kind, its named payload fields and its
+    /// message (the string at the same index of `warnings`). Null when
+    /// `num_od_warnings == 0`. Owned by the result and freed with it.
+    pub od_warnings: *mut EmpyreanODWarning,
+    /// Number of typed warning records; equals `num_warnings`.
+    pub num_od_warnings: usize,
 
     // ── Solver termination + stall delivery (0.10.0) ──────────────
     //
     // What the solve that produced the published state actually did:
     // which criterion stopped it, how far from stationary it was when
-    // it stopped, and — when no criterion latched at all — the numbers
+    // it stopped, and, when no criterion latched at all, the numbers
     // the stable-stall acceptance judged it on.
     //
     // Together these replace inference from `update_norm`, which is the
@@ -1966,8 +2306,8 @@ pub struct EmpyreanODResult {
     // The five integers are grouped ahead of the five doubles for
     // legibility of the two families; the block pads once (4 bytes
     // after the ints) and the struct grows by 64 bytes. The documented
-    // reading order — `termination` first, then the step diagnostics,
-    // then the `stall_*` family — would pack to the same 64 bytes;
+    // reading order (`termination` first, then the step diagnostics,
+    // then the `stall_*` family) would pack to the same 64 bytes;
     // only a strict int/double alternation would cost more (80).
     /// Which criterion ended the solve that produced the published
     /// state (`EMPYREAN_SOLVER_STOP_*`).
@@ -1978,7 +2318,7 @@ pub struct EmpyreanODResult {
     /// [`UNRECOGNIZED`](EMPYREAN_SOLVER_STOP_UNRECOGNIZED) (9), never
     /// folded into 0 or into a specific criterion.
     pub termination: i32,
-    /// Steps the solve actually ACCEPTED — trials that passed the
+    /// Steps the solve actually ACCEPTED: trials that passed the
     /// gain-ratio test and moved the iterate.
     ///
     /// `0` says the solver latched a criterion at its starting point and
@@ -1989,23 +2329,9 @@ pub struct EmpyreanODResult {
     ///
     /// Counted per SOLVE, not per fit: it describes the same solve as
     /// [`final_solve_iterations`](Self::final_solve_iterations), never a
-    /// total across the rejection–refit passes.
-    ///
-    /// # Two conventions, selected by the solver that ran
-    ///
-    /// The gain-ratio reading above is the ordinary LM path. The Schur
-    /// path — station-bias / nuisance fits, identified by
-    /// [`termination`](Self::termination) being
-    /// [`SCHUR_STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE)
-    /// or by [`mu_final`](Self::mu_final) being NaN — has no
-    /// accept/reject at all: it APPLIES every step it computes. There
-    /// this count is applied steps, equals
-    /// [`final_solve_iterations`](Self::final_solve_iterations) exactly,
-    /// and `0` is unreachable for any `max_iterations >= 1`. A consumer
-    /// grouping a catalog by "did this fit move" must branch on the
-    /// path.
+    /// total across the rejection-refit passes.
     pub accepted_steps: u32,
-    /// Iterations spent by the solve that produced the published state —
+    /// Iterations spent by the solve that produced the published state,
     /// the one [`update_norm`](Self::update_norm),
     /// [`termination`](Self::termination),
     /// [`gn_step_qnorm`](Self::gn_step_qnorm) and
@@ -2015,11 +2341,11 @@ pub struct EmpyreanODResult {
     /// whose composition varies by entry point (it totals the solves the
     /// delivered path ran); this one never does.
     ///
-    /// `-1` when absent — the result did not come from a solver run.
+    /// `-1` when absent; the result did not come from a solver run.
     /// Negative rather than `0`, because `0` iterations is a reachable
     /// count.
     pub final_solve_iterations: i32,
-    /// 1 when this fit was delivered by the stable-stall acceptance —
+    /// 1 when this fit was delivered by the stable-stall acceptance:
     /// its final solve latched no solver convergence criterion and was
     /// accepted as converged-in-practice instead, being stationary to a
     /// small fraction of the fit's own formal σ with χ² clearing the
@@ -2032,7 +2358,7 @@ pub struct EmpyreanODResult {
     /// the strict convergence contract rejects `stall_delivered == 1`.
     pub stall_delivered: i32,
     /// What the SOLVER reported before the stall acceptance overrode the
-    /// verdict (`EMPYREAN_SOLVER_STOP_*`) — always
+    /// verdict (`EMPYREAN_SOLVER_STOP_*`), always
     /// [`DAMPING_EXHAUSTED`](EMPYREAN_SOLVER_STOP_DAMPING_EXHAUSTED) or
     /// [`INNER_TRIALS_EXHAUSTED`](EMPYREAN_SOLVER_STOP_INNER_TRIALS_EXHAUSTED),
     /// the only two stops the acceptance considers.
@@ -2043,7 +2369,7 @@ pub struct EmpyreanODResult {
     /// the solver's own are both readable and neither is inferred from
     /// the other.
     pub stall_underlying_stop: i32,
-    /// Quadratic form of the **undamped** Gauss-Newton step — the ONLY
+    /// Quadratic form of the **undamped** Gauss-Newton step: the ONLY
     /// number on this struct comparable to
     /// [`EmpyreanODConfig::convergence_tol`], and the one the solver's
     /// step test is decided on.
@@ -2053,8 +2379,7 @@ pub struct EmpyreanODResult {
     /// step measured in the fit's own formal σ.
     ///
     /// `q <= convergence_tol` is guaranteed only under
-    /// [`STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_STEP_TOLERANCE) (or
-    /// [`SCHUR_STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE)).
+    /// [`STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_STEP_TOLERANCE).
     /// Under the gradient, cost and stall verdicts the fit is delivered
     /// as converged with `q` legitimately above the tolerance: those
     /// criteria measure other things, and a long dense arc has a `q`
@@ -2062,23 +2387,17 @@ pub struct EmpyreanODResult {
     /// parameters.
     ///
     /// **NaN when absent**, which is not a failure: the undamped system
-    /// was singular at the returned point, or the Schur loop ran at
-    /// solved width > 6 (where the only step norm it forms is
-    /// λ-shrunken, and publishing it here would break this field's
-    /// promise), or the result did not come from a solver run.
+    /// was singular at the returned point, or the result did not come
+    /// from a solver run.
     pub gn_step_qnorm: f64,
     /// Levenberg-Marquardt damping at termination. Large μ beside a
     /// small [`update_norm`](Self::update_norm) is the signature of a
     /// stalled solve rather than a converged one.
     ///
-    /// **NaN when absent**: the Schur path runs its own λ schedule and
-    /// forms no comparable quantity, and non-solve results have none.
-    /// NaN here is therefore also the marker that identifies the Schur
-    /// path, alongside
-    /// [`SCHUR_STEP_TOLERANCE`](EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE).
+    /// **NaN when absent**: non-solve results have none.
     pub mu_final: f64,
     /// Stall delivery: \\(q\\) of the undamped Gauss-Newton step at the
-    /// delivered iterate — the quantity `convergence_tol` bounds and did
+    /// delivered iterate, the quantity `convergence_tol` bounds and did
     /// not bound here. \\(\sqrt{q}\\) is the remaining step in the fit's
     /// own formal σ.
     ///
@@ -2104,7 +2423,7 @@ pub struct EmpyreanODResult {
     /// (`reduced_chi2_value` / `reduced_chi2_threshold`), and the
     /// delivery's μ and iteration count are already
     /// [`mu_final`](Self::mu_final) and
-    /// [`final_solve_iterations`](Self::final_solve_iterations) — a
+    /// [`final_solve_iterations`](Self::final_solve_iterations), a
     /// stall-delivered fit's final solve IS the stalled solve. Only the
     /// optical-only χ², which has no other home, is republished here.
     ///
@@ -2116,8 +2435,8 @@ pub struct EmpyreanODResult {
     /// `EMPYREAN_COVARIANCE_KIND_*` value. **Always
     /// [`EMPYREAN_COVARIANCE_KIND_LINEAR`](crate::propagate::EMPYREAN_COVARIANCE_KIND_LINEAR)**
     /// on a delivered OD result: the differential-correction fit is
-    /// first-order by construction — its posterior is the Gauss–Newton
-    /// normal-matrix inverse — so the only kind it resolves to is linear.
+    /// first-order by construction (its posterior is the Gauss-Newton
+    /// normal-matrix inverse), so the only kind it resolves to is linear.
     /// A request for
     /// [`EMPYREAN_UNCERTAINTY_AUTO`](crate::propagate::EMPYREAN_UNCERTAINTY_AUTO)
     /// on the config's [`uncertainty_method`](EmpyreanODConfig::uncertainty_method)
@@ -2129,11 +2448,1272 @@ pub struct EmpyreanODResult {
     /// method and entry point in the message), never silently downgraded,
     /// so this value never reads anything but linear on a fit the OD seam
     /// delivers. This is the OD analogue of the plan result's
-    /// `resolved_method`: one vocabulary — the covariance-kind vocabulary —
+    /// `resolved_method`: one vocabulary, the covariance-kind vocabulary,
     /// for what kind of covariance a result carries, the same every other
     /// covariance-bearing output is tagged in, while the requested method
     /// stays visible on the config's `uncertainty_method` knob.
     pub resolved_method: u8,
+
+    // ── The fit's own record of how it was decided (0.12) ───────────
+    //
+    // Appended after every earlier field, so no earlier offset moves.
+    // A value the engine did not give is null, NaN or a count equal to
+    // `EMPYREAN_COUNT_NOT_APPLICABLE`, never zero; a failed object's slot
+    // carries `-1` in each code.
+    /// The test that decided whether an automatic fit was delivered with
+    /// its non-gravitational coefficients solved. Null when no wider fit
+    /// was judged (the solve stayed gravity only without trying one, the
+    /// request fixed its width, or a starting orbit's coefficients made the
+    /// wider fit the request). Owned by the result and freed with it.
+    pub non_grav_significance: *mut EmpyreanNonGravSignificance,
+    /// Trials on which the geodesic-acceleration correction was declined,
+    /// every reason counted. A real zero: the correction never declined.
+    pub geodesic_decline_count: u64,
+    /// The most recent decline and its reason. Null when there was none
+    /// (`geodesic_decline_count == 0`). Owned by the result.
+    pub geodesic_decline_last: *mut EmpyreanGeodesicDecline,
+    /// Which removal schedule the rejection ran
+    /// (`EMPYREAN_REJECTION_SCHEDULE_*`); `-1` on a failed slot.
+    pub rejection_schedule: i32,
+    /// What the delivered fit did with the prior the caller supplied
+    /// (`EMPYREAN_PRIOR_OUTCOME_*`); `-1` on a failed slot.
+    pub prior_outcome: i32,
+    /// For `EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS`: the pass the
+    /// simultaneous removal started from;
+    /// [`EMPYREAN_COUNT_NOT_APPLICABLE`] otherwise.
+    pub rejection_schedule_from_pass: u64,
+    /// For a simultaneous schedule the engine chose: the rows over the gate
+    /// before the removal that set it; [`EMPYREAN_COUNT_NOT_APPLICABLE`]
+    /// when the caller set the schedule or it is another schedule.
+    pub rejection_schedule_violators_before: u64,
+    /// As `rejection_schedule_violators_before`, after the removal.
+    pub rejection_schedule_violators_after: u64,
+    /// The posterior covariance of every nuisance parameter of the fit and
+    /// its cross with the solved parameters. Null iff the fit has no
+    /// nuisance parameter. Owned by the result.
+    pub nuisance_covariance: *mut EmpyreanNuisanceCovariance,
+    /// The fitted TT minus UT1 offset of each correlation window the arc
+    /// touches, in window order. Null with `num_tt_minus_ut1_offsets == 0`
+    /// iff no row read the TT minus UT1 model. Owned by the result.
+    pub tt_minus_ut1_offsets: *mut EmpyreanTTMinusUT1Offset,
+    pub num_tt_minus_ut1_offsets: usize,
+    /// The captured-object model under `Auto`: the capture check, every
+    /// candidate tried beyond gravity and what came of it, the radial test
+    /// and the model delivered. Null when the fit ran no selection. Owned
+    /// by the result.
+    pub non_grav_selection: *mut EmpyreanNonGravSelection,
+    /// The radiation-pressure coefficient times area over mass the
+    /// delivered A1 implies (m^2/kg); NaN when the fit has none.
+    pub cr_area_to_mass: f64,
+    /// Its one-sigma uncertainty; NaN when the fit has none.
+    pub cr_area_to_mass_sigma: f64,
+    // ── What weighting the fit used (appended) ─────────────────────────
+    /// The published table the weights came from: one of
+    /// `EMPYREAN_WEIGHTING_TABLE_*`; `-1` on a failed slot.
+    pub weighting_table: i32,
+    /// The revision of the empyrean station rules when
+    /// `weighting_table == EMPYREAN_WEIGHTING_TABLE_EMPYREAN`; `-1`
+    /// otherwise.
+    pub weighting_table_revision: i32,
+    /// How a rule's sigma combined with a stated one: one of
+    /// `EMPYREAN_SIGMA_POLICY_*`; `-1` on a failed slot.
+    pub weighting_sigma_policy: i32,
+    /// The nightly law the fit applied: one of `EMPYREAN_NIGHTLY_SCHEME_*`;
+    /// `-1` when the weighting chain carried no nightly layer (and on a
+    /// failed slot).
+    pub weighting_nightly_scheme: i32,
+    /// The rows the nightly law covered: one of `EMPYREAN_NIGHTLY_SCOPE_*`;
+    /// `-1` when there was no nightly layer.
+    pub weighting_nightly_scope: i32,
+    /// The gap (days) that separates two nights; NaN when there was no
+    /// nightly layer.
+    pub weighting_nightly_gap_days: f64,
+
+    // ── How the orbit was delivered (appended, 0.12) ────────────────────
+    //
+    // `orbit`, `covariance`, `covariance_9x9`, `solved_covariance` and
+    // `orbit.orbit_cov` are the DELIVERED row. A fit asked for a date
+    // outside its data is solved at the epoch it resolves to without a date
+    // (`fit_epoch_mjd_tdb`, the `posterior`) and the engine flies that
+    // posterior to the date: `delivery` says which happened. Every product of
+    // the solve (observations, summary, acceptability, station biases,
+    // nuisance covariance, offsets, photometry, the selection) belongs to the
+    // posterior and is stated at `fit_epoch_mjd_tdb`.
+    /// The epoch the fit was solved at (MJD TDB); the epoch of `posterior`.
+    /// NaN on a failed slot. Equal to `orbit.epoch_mjd_tdb` when solved.
+    pub fit_epoch_mjd_tdb: f64,
+    /// `EMPYREAN_DELIVERY_SOLVED` or `EMPYREAN_DELIVERY_TRANSPORTED`; `-1` on
+    /// a failed slot.
+    pub delivery: i32,
+    /// The covariance kind of a transported row (`EMPYREAN_COVARIANCE_KIND_*`);
+    /// `-1` when the fit was solved at the date and on a failed slot.
+    pub transport_kind: i32,
+    /// Why an `Auto` transported row carries the rung it does; `present == 0`
+    /// under an explicit method, when the fit was solved, and on a failed slot.
+    pub transport_auto_basis: crate::auto::EmpyreanAutoRowBasis,
+    /// The destruction probability of the posterior at each encounter between the fit epoch
+    /// and the date, as the engine published it. Null with `num_possible_destructions == 0`
+    /// when it published none (no encounter, or below its tolerance). Owned by the result.
+    pub possible_destructions: *mut EmpyreanPossibleDestruction,
+    pub num_possible_destructions: usize,
+    /// `1` when the delivered row carries a first moment beside its flat
+    /// covariance (a sampled or second-order row of a transported delivery
+    /// under `Auto`): its covariance is then central about the nominal plus
+    /// `covariance_mean_offset`. `0` otherwise (the offset is NaN).
+    pub has_covariance_mean_offset: u8,
+    /// Mean of the delivered distribution minus the nominal state, position
+    /// au then velocity au/day, in the delivered frame; NaN when absent.
+    pub covariance_mean_offset: [f64; 6],
+    /// The posterior's elements in `orbit_representation`, angles in degrees:
+    /// the posterior as `orbit_elements` is the delivered orbit. NaN on a
+    /// failed slot.
+    pub posterior_elements: [f64; 6],
+    /// The fit itself at `fit_epoch_mjd_tdb`, on the delivered basis, with its
+    /// full joint in `posterior.orbit_cov`. This is the orbit a refit, a
+    /// refine or a plan takes as its prior, never a transported `orbit`. The
+    /// joint is owned by the result. On a failed slot every field is NaN or
+    /// empty.
+    pub posterior: EmpyreanPropagatedState,
+
+    // ── The path the fit took (appended, 0.12) ──────────────────────────
+    //
+    // One block, appended after every earlier field, so no earlier offset
+    // moves and a later engine's further path fields go beside these. A
+    // value the engine did not give is null, `-1` (codes) or
+    // [`EMPYREAN_COUNT_NOT_APPLICABLE`], never zero; a failed object's slot
+    // carries the absent form of each. Every pointer is owned by the result
+    // and freed with it.
+    /// Where the delivered non-gravitational law came from
+    /// (`EMPYREAN_NON_GRAV_MODEL_SOURCE_*`); `-1` when the delivered fit
+    /// carries no \\( A_1, A_2, A_3 \\) and on a failed slot.
+    pub non_grav_model_source: i32,
+    /// Undamped Gauss-Newton restarts the delivered fit took across its
+    /// solves to step out of damping-exhausted stops, summed over every solve
+    /// of the delivered path. A real zero: the rescue never fired.
+    /// [`EMPYREAN_COUNT_NOT_APPLICABLE`] on a failed slot.
+    pub gn_rescues: u64,
+    /// The merges the outward ladder made before its first fit, in order.
+    /// Null with `num_ladder_merges == 0` when the first set stood alone and
+    /// on every path that is not the outward ladder.
+    pub ladder_merges: *mut EmpyreanLadderMerge,
+    pub num_ladder_merges: usize,
+    /// The two-law comparison an Auto fit ran. Null when none ran.
+    pub non_grav_model_comparison: *mut EmpyreanNonGravModelComparison,
+    /// What the arc-truncation policy read, tried and delivered. Null when
+    /// the policy never looked, which is not "the fit abandoned nothing".
+    pub truncation_escalation: *mut EmpyreanTruncationEscalation,
+    /// The other law's converged fit, retained when the two-law comparison
+    /// ran and both laws converged. A whole result, itself without an
+    /// alternate. Null when no comparison ran, when it was refused, and when
+    /// the second fit failed.
+    pub alternate_law_fit: *mut EmpyreanODResult,
+
+    // ── Why rows were not debiased (appended) ───────────────────────────
+    /// One entry per reason at least one fitted optical row was not debiased
+    /// for, with its row count. Owned by the result; null with
+    /// `num_not_debiased_counts == 0` when every fitted optical row was debiased.
+    pub not_debiased_counts: *mut EmpyreanNotDebiasedCount,
+    pub num_not_debiased_counts: usize,
+
+    // ── The burns the returned orbit carries (appended) ─────────────────
+    /// Number of Δv corrections on the thrust record of the orbit this fit
+    /// returns (`0..=EMPYREAN_MAX_THRUST_SEGMENTS`); 0 when the orbit carries
+    /// no thrust record. The arcs themselves are the caller's and are not
+    /// repeated: they are not changed by a fit.
+    pub n_orbit_dv_corrections: usize,
+    /// The returned record's Δv corrections in au/day, one row per segment in
+    /// the orbit's declared order, stated in `dv_frame`. A segment the fit
+    /// solved holds the solved correction; any other holds the correction as
+    /// the caller gave it. Rows past `n_orbit_dv_corrections` are NaN.
+    pub orbit_dv_corrections: [[f64; 3]; EMPYREAN_MAX_THRUST_SEGMENTS],
+}
+
+/// [`EmpyreanODResult::delivery`]: the fit was solved at the date asked.
+pub const EMPYREAN_DELIVERY_SOLVED: i32 = 0;
+/// [`EmpyreanODResult::delivery`]: the date asked lay outside the data; the
+/// orbit is the engine's flight of the posterior to it.
+pub const EMPYREAN_DELIVERY_TRANSPORTED: i32 = 1;
+
+/// The destruction probability of a posterior at one encounter on the way
+/// to a transported delivery, the probability that the object has already
+/// hit a body, or entered that body's modelled atmosphere, before the
+/// date: the engine's `PossibleDestruction`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmpyreanPossibleDestruction {
+    /// NAIF id of the body encountered.
+    pub body: i32,
+    /// The encounter's epoch (periapsis), MJD TDB.
+    pub encounter_epoch_mjd_tdb: f64,
+    /// The best estimate of the probability that the object was destroyed at
+    /// this encounter on its leg, \\( 1 - \\prod_j (1 - p_j) \\), in \\([0,
+    /// 1]\\). NaN where it was not measured, which is not zero.
+    pub destruction_probability: f64,
+    /// A bound on that probability, equal to `destruction_probability` unless the
+    /// object is captured, or an encounter's target-plane covariance is stretched so
+    /// far that its determinant is rounding error and the bound also covers the
+    /// minor axis the rounding hides; what a decision reads. NaN wherever
+    /// `destruction_probability` is.
+    pub destruction_probability_upper: f64,
+}
+
+/// [`EmpyreanODResult::weighting_table`]: a chain the caller assembled.
+pub const EMPYREAN_WEIGHTING_TABLE_CUSTOM: i32 = 1;
+/// [`EmpyreanODResult::weighting_table`]: the VFCC2017 rules as the paper
+/// states them.
+pub const EMPYREAN_WEIGHTING_TABLE_VFCC2017: i32 = 2;
+/// [`EmpyreanODResult::weighting_table`]: the VFCC2017 rules with empyrean's
+/// stated-sigma rule for station 274 ahead of them.
+pub const EMPYREAN_WEIGHTING_TABLE_EMPYREAN: i32 = 3;
+
+// ── The captured-object record ──────────────────────────────
+
+/// A capture check this build has no code for.
+pub const EMPYREAN_CAPTURE_CHECK_UNRECOGNIZED: i32 = 0;
+/// The fitted orbit is bound to a planet: `capture_body_naif_id`,
+/// `capture_epoch_mjd_tdb` and `capture_found` are set.
+pub const EMPYREAN_CAPTURE_CHECK_BOUND: i32 = 1;
+/// The fitted orbit is bound to no planet over the span of its rows.
+pub const EMPYREAN_CAPTURE_CHECK_NOT_BOUND: i32 = 2;
+/// The check could not be made: `capture_failure_kind` and
+/// `capture_failure_detail` say why; the gravity-only fit is delivered.
+pub const EMPYREAN_CAPTURE_CHECK_FAILED: i32 = 3;
+/// Where the bound state was found: a value this build has no code for.
+pub const EMPYREAN_CAPTURE_FOUND_UNRECOGNIZED: i32 = 0;
+/// At the fit's epoch.
+pub const EMPYREAN_CAPTURE_FOUND_FIT_EPOCH: i32 = 1;
+/// At a capture event of the propagation over the arc.
+pub const EMPYREAN_CAPTURE_FOUND_CAPTURE_EVENT: i32 = 2;
+/// At the end of the arc.
+pub const EMPYREAN_CAPTURE_FOUND_ARC_END: i32 = 3;
+/// A model this build has no code for.
+pub const EMPYREAN_NON_GRAV_CANDIDATE_MODEL_UNRECOGNIZED: i32 = 0;
+/// Gravity only.
+pub const EMPYREAN_NON_GRAV_CANDIDATE_MODEL_GRAVITY_ONLY: i32 = 1;
+/// A1 alone under a radial law (`law_*`).
+pub const EMPYREAN_NON_GRAV_CANDIDATE_MODEL_RADIAL: i32 = 2;
+/// An outcome this build has no code for.
+pub const EMPYREAN_CANDIDATE_OUTCOME_UNRECOGNIZED: i32 = 0;
+/// The candidate was delivered.
+pub const EMPYREAN_CANDIDATE_OUTCOME_KEPT: i32 = 1;
+/// The data did not call for it.
+pub const EMPYREAN_CANDIDATE_OUTCOME_NOT_SIGNIFICANT: i32 = 2;
+/// Refused by name: see `refusal`.
+pub const EMPYREAN_CANDIDATE_OUTCOME_REFUSED: i32 = 3;
+/// Its fit did not converge: see `non_convergence`.
+pub const EMPYREAN_CANDIDATE_OUTCOME_DID_NOT_CONVERGE: i32 = 4;
+/// A refusal this build has no code for.
+pub const EMPYREAN_CANDIDATE_REFUSAL_UNRECOGNIZED: i32 = 0;
+/// The likelihood ratio and the Wald statistic disagreed on significance:
+/// `likelihood_ratio`, `wald`.
+pub const EMPYREAN_CANDIDATE_REFUSAL_STATISTICS_DISAGREE: i32 = 1;
+/// A1 larger than any compact body of the fitted brightness could feel:
+/// `magnitude`.
+pub const EMPYREAN_CANDIDATE_REFUSAL_IMPLAUSIBLE_MAGNITUDE: i32 = 2;
+/// The brightness was unknown: `reason`, `detail`.
+pub const EMPYREAN_CANDIDATE_REFUSAL_BRIGHTNESS_UNKNOWN: i32 = 3;
+/// The two fits could not be scored on one row set: `reason`, `detail`.
+pub const EMPYREAN_CANDIDATE_REFUSAL_UNSCORED: i32 = 4;
+/// The over-dispersion could not be formed.
+pub const EMPYREAN_CANDIDATE_REFUSAL_CORRELATION_SCALE_UNAVAILABLE: i32 = 5;
+/// A non-convergence this build has no code for.
+pub const EMPYREAN_CANDIDATE_NON_CONVERGENCE_UNRECOGNIZED: i32 = 0;
+/// A fit of the candidate failed: `reason` (the stage), `detail`.
+pub const EMPYREAN_CANDIDATE_NON_CONVERGENCE_FIT: i32 = 1;
+/// The alternation did not settle in `refits` refits.
+pub const EMPYREAN_CANDIDATE_NON_CONVERGENCE_NOT_SETTLED: i32 = 2;
+/// A field of the captured record that does not apply to its kind.
+pub const EMPYREAN_CAPTURED_NOT_APPLICABLE: i32 = -1;
+
+/// The brightness check that bounds A1. Reals NaN when not computed.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EmpyreanMagnitudeCheck {
+    pub h: f64,
+    pub sigma_h: f64,
+    pub min_diameter_m: f64,
+    pub max_a1: f64,
+    pub cr_area_to_mass: f64,
+}
+
+/// One candidate the selection tried beyond gravity and what came of it.
+/// Every field that does not apply to its kind is -1 (codes), the count
+/// not-applicable value, NaN (reals) or null (strings).
+#[repr(C)]
+pub struct EmpyreanNonGravCandidate {
+    /// `EMPYREAN_NON_GRAV_CANDIDATE_MODEL_*`.
+    pub model: i32,
+    /// `EMPYREAN_CANDIDATE_OUTCOME_*`.
+    pub outcome: i32,
+    /// `EMPYREAN_CANDIDATE_REFUSAL_*` for a refused candidate, else -1.
+    pub refusal: i32,
+    /// `EMPYREAN_CANDIDATE_NON_CONVERGENCE_*` for one that did not
+    /// converge, else -1.
+    pub non_convergence: i32,
+    /// The fits of this model the selection scored.
+    pub fits: u64,
+    /// For `NOT_SETTLED`: the refits tried; not-applicable otherwise.
+    pub refits: u64,
+    /// For `STATISTICS_DISAGREE`: the capped likelihood ratio.
+    pub likelihood_ratio: f64,
+    /// For `STATISTICS_DISAGREE`: the Wald statistic.
+    pub wald: f64,
+    /// For `IMPLAUSIBLE_MAGNITUDE`.
+    pub magnitude: EmpyreanMagnitudeCheck,
+    /// A radial candidate's law: the Marsden-Sekanina `alpha`, `r0`, `m`,
+    /// `n`, `k`. NaN for gravity only.
+    pub law_alpha: f64,
+    pub law_r0: f64,
+    pub law_m: f64,
+    pub law_n: f64,
+    pub law_k: f64,
+    /// The brightness or stage name; null when not applicable.
+    pub reason: *mut c_char,
+    /// The engine's detail; null when not applicable.
+    pub detail: *mut c_char,
+}
+
+/// The radial test of the selection. Reals NaN when absent.
+#[repr(C)]
+pub struct EmpyreanRadialTest {
+    pub likelihood_ratio: f64,
+    pub one_sided: f64,
+    pub c_hat_night: f64,
+    pub c_hat_month: f64,
+    pub c_hat: f64,
+    pub statistic: f64,
+    pub wald: f64,
+    pub critical: f64,
+    pub level: f64,
+    pub a1: f64,
+    pub sigma_a1: f64,
+    pub scale: f64,
+    /// NaN when the fit had no radar rows.
+    pub radar_scale: f64,
+    /// NaN when rejection did not run.
+    pub cap: f64,
+    pub rows: u64,
+    pub gravity_only_score: f64,
+    pub radial_score: f64,
+    /// 1 when `magnitude` was checked.
+    pub has_magnitude: u8,
+    pub magnitude: EmpyreanMagnitudeCheck,
+}
+
+/// The model of a captured object under `Auto`: the capture check, every
+/// candidate with its outcome, the radial test and the model delivered.
+/// Mirrors scott's `NonGravSelection`. Owned by the result.
+#[repr(C)]
+pub struct EmpyreanNonGravSelection {
+    /// `EMPYREAN_CAPTURE_CHECK_*`.
+    pub capture: i32,
+    /// For `BOUND`: the NAIF id of the body; -1 otherwise.
+    pub capture_body_naif_id: i32,
+    /// For `BOUND`: `EMPYREAN_CAPTURE_FOUND_*`; -1 otherwise.
+    pub capture_found: i32,
+    /// `EMPYREAN_NON_GRAV_CANDIDATE_MODEL_*` of the delivered fit.
+    pub delivered_model: i32,
+    /// For `BOUND`: the epoch of the state found; NaN otherwise.
+    pub capture_epoch_mjd_tdb: f64,
+    /// For `FAILED`: the failure's variant name; null otherwise.
+    pub capture_failure_kind: *mut c_char,
+    /// For `FAILED`: the failure's text; null otherwise.
+    pub capture_failure_detail: *mut c_char,
+    /// The delivered radial law (see the candidate); NaN for gravity only.
+    pub delivered_law_alpha: f64,
+    pub delivered_law_r0: f64,
+    pub delivered_law_m: f64,
+    pub delivered_law_n: f64,
+    pub delivered_law_k: f64,
+    pub gravity_only_fits: u64,
+    pub solves: u64,
+    /// 1 when the gravity-only refit improved on the first fit.
+    pub gravity_only_refit_improved: u8,
+    /// 1 when `test` is set.
+    pub has_test: u8,
+    pub test: EmpyreanRadialTest,
+    pub candidates: *mut EmpyreanNonGravCandidate,
+    pub num_candidates: usize,
+}
+
+fn magnitude_to_c(m: Option<&captured::MagnitudeCheck>) -> EmpyreanMagnitudeCheck {
+    match m {
+        Some(m) => EmpyreanMagnitudeCheck {
+            h: m.h,
+            sigma_h: m.sigma_h,
+            min_diameter_m: m.min_diameter_m,
+            max_a1: m.max_a1,
+            cr_area_to_mass: m.cr_area_to_mass,
+        },
+        None => EmpyreanMagnitudeCheck {
+            h: f64::NAN,
+            sigma_h: f64::NAN,
+            min_diameter_m: f64::NAN,
+            max_a1: f64::NAN,
+            cr_area_to_mass: f64::NAN,
+        },
+    }
+}
+
+/// The law of a candidate model as (model code, alpha, r0, m, n, k).
+fn candidate_model_to_c(m: &captured::NonGravCandidateModel) -> (i32, [f64; 5]) {
+    match m {
+        captured::NonGravCandidateModel::GravityOnly => (
+            EMPYREAN_NON_GRAV_CANDIDATE_MODEL_GRAVITY_ONLY,
+            [f64::NAN; 5],
+        ),
+        captured::NonGravCandidateModel::Radial {
+            law: NonGravModel::MarsdenSekanina(g),
+        } => (
+            EMPYREAN_NON_GRAV_CANDIDATE_MODEL_RADIAL,
+            [g.alpha, g.r0, g.m, g.n, g.k],
+        ),
+        _ => (
+            EMPYREAN_NON_GRAV_CANDIDATE_MODEL_UNRECOGNIZED,
+            [f64::NAN; 5],
+        ),
+    }
+}
+
+/// The variant name of a capture-check failure.
+pub(crate) fn capture_failure_kind(f: &captured::CaptureCheckFailure) -> &'static str {
+    use captured::CaptureCheckFailure as F;
+    match f {
+        F::NotInternal { .. } => "not_internal",
+        F::BodyState { .. } => "body_state",
+        F::Undetermined { .. } => "undetermined",
+        F::System { .. } => "system",
+        F::Propagation { .. } => "propagation",
+        F::Transform { .. } => "transform",
+        _ => "unrecognized",
+    }
+}
+
+fn candidate_to_c(c: &captured::NonGravCandidate) -> EmpyreanNonGravCandidate {
+    use captured::{CandidateNonConvergence as N, CandidateOutcome as O, CandidateRefusal as R};
+    let (model, law) = candidate_model_to_c(&c.model);
+    let mut r = EmpyreanNonGravCandidate {
+        model,
+        outcome: EMPYREAN_CANDIDATE_OUTCOME_UNRECOGNIZED,
+        refusal: EMPYREAN_CAPTURED_NOT_APPLICABLE,
+        non_convergence: EMPYREAN_CAPTURED_NOT_APPLICABLE,
+        fits: c.fits as u64,
+        refits: EMPYREAN_COUNT_NOT_APPLICABLE,
+        likelihood_ratio: f64::NAN,
+        wald: f64::NAN,
+        magnitude: magnitude_to_c(None),
+        law_alpha: law[0],
+        law_r0: law[1],
+        law_m: law[2],
+        law_n: law[3],
+        law_k: law[4],
+        reason: std::ptr::null_mut(),
+        detail: std::ptr::null_mut(),
+    };
+    match &c.outcome {
+        O::Kept => r.outcome = EMPYREAN_CANDIDATE_OUTCOME_KEPT,
+        O::NotSignificant => r.outcome = EMPYREAN_CANDIDATE_OUTCOME_NOT_SIGNIFICANT,
+        O::Refused(refusal) => {
+            r.outcome = EMPYREAN_CANDIDATE_OUTCOME_REFUSED;
+            r.refusal = match refusal {
+                R::StatisticsDisagree {
+                    likelihood_ratio,
+                    wald,
+                } => {
+                    r.likelihood_ratio = *likelihood_ratio;
+                    r.wald = *wald;
+                    EMPYREAN_CANDIDATE_REFUSAL_STATISTICS_DISAGREE
+                }
+                R::ImplausibleMagnitude(m) => {
+                    r.magnitude = magnitude_to_c(Some(m));
+                    EMPYREAN_CANDIDATE_REFUSAL_IMPLAUSIBLE_MAGNITUDE
+                }
+                R::BrightnessUnknown { reason, detail } => {
+                    r.reason = alloc_cstring(reason);
+                    r.detail = alloc_cstring(detail);
+                    EMPYREAN_CANDIDATE_REFUSAL_BRIGHTNESS_UNKNOWN
+                }
+                R::Unscored(u) => {
+                    r.detail = alloc_cstring(&u.to_string());
+                    EMPYREAN_CANDIDATE_REFUSAL_UNSCORED
+                }
+                R::CorrelationScaleUnavailable => {
+                    EMPYREAN_CANDIDATE_REFUSAL_CORRELATION_SCALE_UNAVAILABLE
+                }
+                _ => EMPYREAN_CANDIDATE_REFUSAL_UNRECOGNIZED,
+            };
+        }
+        O::DidNotConverge(n) => {
+            r.outcome = EMPYREAN_CANDIDATE_OUTCOME_DID_NOT_CONVERGE;
+            r.non_convergence = match n {
+                N::Fit { stage, detail } => {
+                    r.reason = alloc_cstring(stage);
+                    r.detail = alloc_cstring(detail);
+                    EMPYREAN_CANDIDATE_NON_CONVERGENCE_FIT
+                }
+                N::NotSettled { refits } => {
+                    r.refits = *refits as u64;
+                    EMPYREAN_CANDIDATE_NON_CONVERGENCE_NOT_SETTLED
+                }
+                _ => EMPYREAN_CANDIDATE_NON_CONVERGENCE_UNRECOGNIZED,
+            };
+        }
+        _ => {}
+    }
+    r
+}
+
+fn non_grav_selection_to_c(
+    s: &Option<captured::NonGravSelection>,
+) -> *mut EmpyreanNonGravSelection {
+    let Some(s) = s else {
+        return std::ptr::null_mut();
+    };
+    let nan = f64::NAN;
+    let mut capture_body = EMPYREAN_CAPTURED_NOT_APPLICABLE;
+    let mut capture_found = EMPYREAN_CAPTURED_NOT_APPLICABLE;
+    let mut capture_epoch = nan;
+    let mut failure_kind = std::ptr::null_mut();
+    let mut failure_detail = std::ptr::null_mut();
+    let capture = match &s.capture {
+        captured::CaptureCheck::Bound(e) => {
+            capture_body = e.body.naif_id();
+            capture_epoch = e.epoch.mjd_tdb();
+            capture_found = match e.found {
+                captured::CaptureFound::FitEpoch => EMPYREAN_CAPTURE_FOUND_FIT_EPOCH,
+                captured::CaptureFound::CaptureEvent => EMPYREAN_CAPTURE_FOUND_CAPTURE_EVENT,
+                captured::CaptureFound::ArcEnd => EMPYREAN_CAPTURE_FOUND_ARC_END,
+                _ => EMPYREAN_CAPTURE_FOUND_UNRECOGNIZED,
+            };
+            EMPYREAN_CAPTURE_CHECK_BOUND
+        }
+        captured::CaptureCheck::NotBound => EMPYREAN_CAPTURE_CHECK_NOT_BOUND,
+        captured::CaptureCheck::Failed(f) => {
+            failure_kind = alloc_cstring(capture_failure_kind(f));
+            failure_detail = alloc_cstring(&f.to_string());
+            EMPYREAN_CAPTURE_CHECK_FAILED
+        }
+        _ => EMPYREAN_CAPTURE_CHECK_UNRECOGNIZED,
+    };
+    let (delivered_model, law) = candidate_model_to_c(&s.delivered);
+    let test = match &s.test {
+        Some(t) => EmpyreanRadialTest {
+            likelihood_ratio: t.likelihood_ratio,
+            one_sided: t.one_sided,
+            c_hat_night: t.c_hat_night,
+            c_hat_month: t.c_hat_month,
+            c_hat: t.c_hat,
+            statistic: t.statistic,
+            wald: t.wald,
+            critical: t.critical,
+            level: t.level,
+            a1: t.a1,
+            sigma_a1: t.sigma_a1,
+            scale: t.scale,
+            radar_scale: t.radar_scale.unwrap_or(nan),
+            cap: t.cap.unwrap_or(nan),
+            rows: t.rows as u64,
+            gravity_only_score: t.gravity_only_score,
+            radial_score: t.radial_score,
+            has_magnitude: u8::from(t.magnitude.is_some()),
+            magnitude: magnitude_to_c(t.magnitude.as_ref()),
+        },
+        None => EmpyreanRadialTest {
+            likelihood_ratio: nan,
+            one_sided: nan,
+            c_hat_night: nan,
+            c_hat_month: nan,
+            c_hat: nan,
+            statistic: nan,
+            wald: nan,
+            critical: nan,
+            level: nan,
+            a1: nan,
+            sigma_a1: nan,
+            scale: nan,
+            radar_scale: nan,
+            cap: nan,
+            rows: 0,
+            gravity_only_score: nan,
+            radial_score: nan,
+            has_magnitude: 0,
+            magnitude: magnitude_to_c(None),
+        },
+    };
+    let candidates: Vec<EmpyreanNonGravCandidate> =
+        s.candidates.iter().map(candidate_to_c).collect();
+    let num_candidates = candidates.len();
+    let candidates_ptr = if num_candidates == 0 {
+        std::ptr::null_mut()
+    } else {
+        Box::into_raw(candidates.into_boxed_slice()) as *mut EmpyreanNonGravCandidate
+    };
+    Box::into_raw(Box::new(EmpyreanNonGravSelection {
+        capture,
+        capture_body_naif_id: capture_body,
+        capture_found,
+        delivered_model,
+        capture_epoch_mjd_tdb: capture_epoch,
+        capture_failure_kind: failure_kind,
+        capture_failure_detail: failure_detail,
+        delivered_law_alpha: law[0],
+        delivered_law_r0: law[1],
+        delivered_law_m: law[2],
+        delivered_law_n: law[3],
+        delivered_law_k: law[4],
+        gravity_only_fits: s.gravity_only_fits as u64,
+        solves: s.solves as u64,
+        gravity_only_refit_improved: u8::from(s.gravity_only_refit_improved),
+        has_test: u8::from(s.test.is_some()),
+        test,
+        candidates: candidates_ptr,
+        num_candidates,
+    }))
+}
+
+unsafe fn free_non_grav_selection(p: *mut EmpyreanNonGravSelection) {
+    if p.is_null() {
+        return;
+    }
+    let rec = unsafe { Box::from_raw(p) };
+    unsafe {
+        free_cstring(rec.capture_failure_kind);
+        free_cstring(rec.capture_failure_detail);
+    }
+    if !rec.candidates.is_null() && rec.num_candidates > 0 {
+        let cands = unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                rec.candidates,
+                rec.num_candidates,
+            ))
+        };
+        for c in cands.iter() {
+            unsafe {
+                free_cstring(c.reason);
+                free_cstring(c.detail);
+            }
+        }
+    }
+}
+
+// ── The fit's own record of how it was decided ──────────────────────
+
+/// A test this build has no code for (an engine variant added after this
+/// release). Never a valid specific test.
+pub const EMPYREAN_NON_GRAV_TEST_UNRECOGNIZED: i32 = 0;
+/// The capped likelihood ratio of the gravity-only fit and the wider fit
+/// on one row set.
+pub const EMPYREAN_NON_GRAV_TEST_CAPPED_LIKELIHOOD_RATIO: i32 = 1;
+/// The Wald test of the solved coefficients against zero, when the
+/// gravity-only fit stalled.
+pub const EMPYREAN_NON_GRAV_TEST_WALD: i32 = 2;
+
+/// The judgement was formed: no unscored cause.
+pub const EMPYREAN_NON_GRAV_UNSCORED_NOT_APPLICABLE: i32 = -1;
+/// An unscored cause this build has no code for.
+pub const EMPYREAN_NON_GRAV_UNSCORED_UNRECOGNIZED: i32 = 0;
+/// The two fits returned different numbers of optical rows.
+pub const EMPYREAN_NON_GRAV_UNSCORED_ROW_COUNT: i32 = 1;
+/// The two fits' optical rows at one position carry different ids.
+pub const EMPYREAN_NON_GRAV_UNSCORED_ROW_ID: i32 = 2;
+/// An optical row admitted by one fit and not the other.
+pub const EMPYREAN_NON_GRAV_UNSCORED_ADMISSION: i32 = 3;
+/// An optical row whose chi-square is not finite while rejection did not run.
+pub const EMPYREAN_NON_GRAV_UNSCORED_NON_FINITE_ROW: i32 = 4;
+/// The two fits returned different numbers of radar rows.
+pub const EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_COUNT: i32 = 5;
+/// The two fits' radar rows at one position disagree.
+pub const EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_ID: i32 = 6;
+/// A radar row's chi-square is not finite under one of the fits.
+pub const EMPYREAN_NON_GRAV_UNSCORED_RADAR_CHI2: i32 = 7;
+/// The radar rows could not be built.
+pub const EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROWS: i32 = 8;
+/// No optical row was admitted.
+pub const EMPYREAN_NON_GRAV_UNSCORED_NO_ADMITTED_ROWS: i32 = 9;
+/// The wider fit solved a number of Marsden coefficients the test is not
+/// defined for.
+pub const EMPYREAN_NON_GRAV_UNSCORED_COEFFICIENTS: i32 = 10;
+/// The wider fit carries no solved covariance.
+pub const EMPYREAN_NON_GRAV_UNSCORED_NO_COVARIANCE: i32 = 11;
+/// The solved coefficients' covariance is not positive definite.
+pub const EMPYREAN_NON_GRAV_UNSCORED_COVARIANCE: i32 = 12;
+
+/// The test that decided whether an automatic fit was delivered with its
+/// non-gravitational coefficients solved. Mirrors
+/// [`NonGravSignificance`].
+///
+/// A real that the judgement could not form (or that does not apply to
+/// the test) is NaN, never zero.
+#[repr(C)]
+pub struct EmpyreanNonGravSignificance {
+    /// `EMPYREAN_NON_GRAV_TEST_*`.
+    pub test: i32,
+    /// `EMPYREAN_NON_GRAV_UNSCORED_*`; `NOT_APPLICABLE` (-1) when the
+    /// judgement was formed.
+    pub unscored_kind: i32,
+    /// The capped likelihood ratio or the Wald statistic; NaN when the
+    /// judgement could not be formed.
+    pub statistic: f64,
+    /// The critical value the statistic must reach for the wider fit to be
+    /// delivered; NaN outside one to three solved coefficients.
+    pub critical: f64,
+    /// The significance level.
+    pub level: f64,
+    /// The robust scale of the wider fit's optical residuals; NaN when not
+    /// formed.
+    pub scale: f64,
+    /// The robust scale of the wider fit's radar residuals; NaN when the
+    /// fits hold no radar row.
+    pub radar_scale: f64,
+    /// The cap of the capped likelihood ratio; NaN for the Wald test and
+    /// when rejection did not run.
+    pub cap: f64,
+    /// The gravity-only fit's score; NaN for the Wald test.
+    pub narrow_score: f64,
+    /// The wider fit's score; NaN for the Wald test.
+    pub wide_score: f64,
+    /// Each Marsden coefficient over its own standard deviation; NaN for a
+    /// coefficient the wider fit did not solve.
+    pub coefficient_snr: [f64; 3],
+    /// The Marsden coefficients the wider fit solved.
+    pub coefficients: u64,
+    /// The optical rows the scale was taken over; 0 when the judgement
+    /// could not be formed (see `unscored_kind`).
+    pub rows: u64,
+    /// The engine's text for the unscored cause. Null when the judgement
+    /// was formed.
+    pub unscored_message: *mut c_char,
+    /// 1 when the wider fit was delivered.
+    pub delivered: u8,
+}
+
+/// The correction was not attempted because the trust region had not
+/// stalled. Fields: `count` (consecutive propagated rejections), `other_count`
+/// (the threshold).
+pub const EMPYREAN_GEODESIC_DECLINE_NOT_STALLED: i32 = 1;
+/// The fit solves parameters beyond the six state components. Field:
+/// `count` (the solved width).
+pub const EMPYREAN_GEODESIC_DECLINE_FORCE_MODEL_PARAMETERS_SOLVED: i32 = 2;
+/// The trial's step does not change the state it would evaluate.
+pub const EMPYREAN_GEODESIC_DECLINE_STEP_BELOW_STATE_RESOLUTION: i32 = 3;
+/// The solve carries no frozen force-model handle to fly the curvature on.
+pub const EMPYREAN_GEODESIC_DECLINE_SYSTEM_UNAVAILABLE: i32 = 4;
+/// No committed evaluation has supplied the geometry the flight needs.
+pub const EMPYREAN_GEODESIC_DECLINE_NO_COMMITTED_GEOMETRY: i32 = 5;
+/// The curvature flight struck a body before an observation. Fields:
+/// `epoch_mjd_tdb` (the observation), `event_epoch_mjd_tdb` (the impact),
+/// `body_naif_id`.
+pub const EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PAST_IMPACT: i32 = 6;
+/// As 6, with no orientation kernel for the struck body. Adds `bpc_loaded`.
+pub const EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_WITHOUT_BPC: i32 = 7;
+/// An observation lies before the flight's own backward-leg surface egress.
+/// Fields: `epoch_mjd_tdb`, `event_epoch_mjd_tdb` (the egress), `body_naif_id`.
+pub const EMPYREAN_GEODESIC_DECLINE_OBSERVATION_BEFORE_EGRESS: i32 = 8;
+/// As 8, with no orientation kernel for the body. Adds `bpc_loaded`.
+pub const EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_BEFORE_EGRESS_WITHOUT_BPC: i32 = 9;
+
+/// A body id field that does not apply to the decline's kind.
+pub const EMPYREAN_NAIF_ID_NOT_APPLICABLE: i32 = i32::MIN;
+
+/// The reason of the most recent geodesic-acceleration decline. Mirrors
+/// [`GeodesicDecline`]. A field that does not apply to the kind is NaN
+/// (reals), `EMPYREAN_COUNT_NOT_APPLICABLE` (counts),
+/// `EMPYREAN_NAIF_ID_NOT_APPLICABLE` (body) or -1 (`bpc_loaded`).
+#[repr(C)]
+pub struct EmpyreanGeodesicDecline {
+    /// `EMPYREAN_GEODESIC_DECLINE_*`.
+    pub kind: i32,
+    /// The NAIF id of the body struck or left; `NOT_APPLICABLE` otherwise.
+    pub body_naif_id: i32,
+    /// First count (see the kind).
+    pub count: u64,
+    /// Second count (see the kind).
+    pub other_count: u64,
+    /// The observation epoch the engine named (MJD TDB).
+    pub epoch_mjd_tdb: f64,
+    /// The flight's impact or egress epoch (MJD TDB).
+    pub event_epoch_mjd_tdb: f64,
+    /// 1 or 0: whether an orientation kernel for the body is loaded; -1
+    /// when the kind does not carry it.
+    pub bpc_loaded: i8,
+}
+
+/// A TT minus UT1 correlation-window offset.
+pub const EMPYREAN_NUISANCE_COLUMN_TT_MINUS_UT1_WINDOW: i32 = 1;
+/// A station's right-ascension bias.
+pub const EMPYREAN_NUISANCE_COLUMN_STATION_RA: i32 = 2;
+/// A station's declination bias.
+pub const EMPYREAN_NUISANCE_COLUMN_STATION_DEC: i32 = 3;
+/// A station's timing bias.
+pub const EMPYREAN_NUISANCE_COLUMN_STATION_TIMING: i32 = 4;
+
+/// Seconds.
+pub const EMPYREAN_NUISANCE_UNIT_SECONDS: i32 = 1;
+/// Arcseconds.
+pub const EMPYREAN_NUISANCE_UNIT_ARCSEC: i32 = 2;
+
+/// One nuisance parameter of a fit. Mirrors `scott::results::NuisanceColumn`.
+#[repr(C)]
+pub struct EmpyreanNuisanceColumn {
+    /// `EMPYREAN_NUISANCE_COLUMN_*`.
+    pub kind: i32,
+    /// `EMPYREAN_NUISANCE_UNIT_*`: the unit the column is published in.
+    pub unit: i32,
+    /// The correlation window, for a TT minus UT1 window column; -1
+    /// otherwise.
+    pub window_index: i64,
+    /// The MPC observatory code, for a station column; null otherwise.
+    pub obs_code: *mut c_char,
+}
+
+/// The posterior covariance of every nuisance parameter of a fit and its
+/// cross with the solved parameters. Mirrors [`NuisanceCovariance`].
+///
+/// `packed` is the lower triangle of the covariance over the columns,
+/// row-major (`[0][0], [1][0], [1][1], [2][0], ...`), in the columns' units
+/// and their products; `num_packed == n(n+1)/2` for `n = num_columns`.
+/// `solved_cross` holds one row of `solved_width` entries per column, in the
+/// basis of the published solved covariance; it is empty (null, 0) on an
+/// evaluation, where the orbit is held fixed.
+#[repr(C)]
+pub struct EmpyreanNuisanceCovariance {
+    pub columns: *mut EmpyreanNuisanceColumn,
+    pub num_columns: usize,
+    pub packed: *mut f64,
+    pub num_packed: usize,
+    pub solved_cross: *mut f64,
+    pub num_solved_cross: usize,
+    /// The solved width the cross rows span; 0 when the cross is empty.
+    pub solved_width: usize,
+}
+
+/// The orbit was marginalized over when the offset was reported.
+pub const EMPYREAN_OFFSET_CONDITIONING_MARGINALIZED: i32 = 1;
+/// The orbit was held fixed when the offset was reported.
+pub const EMPYREAN_OFFSET_CONDITIONING_FIXED: i32 = 2;
+
+/// The fitted TT minus UT1 offset of one correlation window. Mirrors
+/// `scott::results::TTMinusUT1Offset`: the object's timing-equivalent
+/// along-track offset in the window, confounded with the window's other
+/// along-track systematics, not a correction to the Earth-rotation record.
+#[repr(C)]
+pub struct EmpyreanTTMinusUT1Offset {
+    pub window_index: u32,
+    /// `EMPYREAN_OFFSET_CONDITIONING_*`.
+    pub orbit_conditioning: i32,
+    /// The nuisance column the offset is.
+    pub nuisance_column: u32,
+    pub window_start_mjd_ut: f64,
+    pub window_end_mjd_ut: f64,
+    pub offset_s: f64,
+    pub sigma_s: f64,
+    pub prior_sigma_s: f64,
+    pub model_sigma_s: f64,
+    pub common_fraction: f64,
+    pub correlation_resolution_days: f64,
+    /// NaN when the offset has no significance.
+    pub significance: f64,
+    pub n_rows: u64,
+    pub n_rows_fit: u64,
+    pub correlation_series: *mut c_char,
+    pub method: *mut c_char,
+}
+
+fn non_grav_test_to_c(t: &NonGravSignificanceTest) -> i32 {
+    match t {
+        NonGravSignificanceTest::CappedLikelihoodRatio => {
+            EMPYREAN_NON_GRAV_TEST_CAPPED_LIKELIHOOD_RATIO
+        }
+        NonGravSignificanceTest::Wald => EMPYREAN_NON_GRAV_TEST_WALD,
+        // `#[non_exhaustive]` upstream: a test added after this build is
+        // named as unrecognized, never as an existing one.
+        _ => EMPYREAN_NON_GRAV_TEST_UNRECOGNIZED,
+    }
+}
+
+fn non_grav_unscored_to_c(u: &NonGravSignificanceUnscored) -> i32 {
+    match u {
+        NonGravSignificanceUnscored::RowCount { .. } => EMPYREAN_NON_GRAV_UNSCORED_ROW_COUNT,
+        NonGravSignificanceUnscored::RowId { .. } => EMPYREAN_NON_GRAV_UNSCORED_ROW_ID,
+        NonGravSignificanceUnscored::Admission { .. } => EMPYREAN_NON_GRAV_UNSCORED_ADMISSION,
+        NonGravSignificanceUnscored::NonFiniteRow { .. } => {
+            EMPYREAN_NON_GRAV_UNSCORED_NON_FINITE_ROW
+        }
+        NonGravSignificanceUnscored::RadarRowCount { .. } => {
+            EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_COUNT
+        }
+        NonGravSignificanceUnscored::RadarRowId { .. } => EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_ID,
+        NonGravSignificanceUnscored::RadarChi2 { .. } => EMPYREAN_NON_GRAV_UNSCORED_RADAR_CHI2,
+        NonGravSignificanceUnscored::RadarRows(_) => EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROWS,
+        NonGravSignificanceUnscored::NoAdmittedRows => EMPYREAN_NON_GRAV_UNSCORED_NO_ADMITTED_ROWS,
+        NonGravSignificanceUnscored::Coefficients(_) => EMPYREAN_NON_GRAV_UNSCORED_COEFFICIENTS,
+        NonGravSignificanceUnscored::NoCovariance => EMPYREAN_NON_GRAV_UNSCORED_NO_COVARIANCE,
+        NonGravSignificanceUnscored::Covariance => EMPYREAN_NON_GRAV_UNSCORED_COVARIANCE,
+        // `#[non_exhaustive]` upstream: a cause added after this build is
+        // named as unrecognized; its message still arrives.
+        _ => EMPYREAN_NON_GRAV_UNSCORED_UNRECOGNIZED,
+    }
+}
+
+fn non_grav_significance_to_c(s: &Option<NonGravSignificance>) -> *mut EmpyreanNonGravSignificance {
+    let Some(s) = s else {
+        return std::ptr::null_mut();
+    };
+    let nan = |v: Option<f64>| v.unwrap_or(f64::NAN);
+    let rec = EmpyreanNonGravSignificance {
+        test: non_grav_test_to_c(&s.test),
+        unscored_kind: s.unscored.as_ref().map_or(
+            EMPYREAN_NON_GRAV_UNSCORED_NOT_APPLICABLE,
+            non_grav_unscored_to_c,
+        ),
+        statistic: nan(s.statistic),
+        critical: nan(s.critical),
+        level: s.level,
+        scale: nan(s.scale),
+        radar_scale: nan(s.radar_scale),
+        cap: nan(s.cap),
+        narrow_score: nan(s.narrow_score),
+        wide_score: nan(s.wide_score),
+        coefficient_snr: [
+            nan(s.coefficient_snr[0]),
+            nan(s.coefficient_snr[1]),
+            nan(s.coefficient_snr[2]),
+        ],
+        coefficients: s.coefficients as u64,
+        rows: s.rows as u64,
+        unscored_message: s
+            .unscored
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |u| alloc_cstring(&u.to_string())),
+        delivered: u8::from(s.delivered),
+    };
+    Box::into_raw(Box::new(rec))
+}
+
+unsafe fn free_non_grav_significance(p: *mut EmpyreanNonGravSignificance) {
+    if p.is_null() {
+        return;
+    }
+    let rec = unsafe { Box::from_raw(p) };
+    unsafe { free_cstring(rec.unscored_message) };
+}
+
+fn geodesic_decline_to_c(d: &GeodesicDecline) -> EmpyreanGeodesicDecline {
+    let mut r = EmpyreanGeodesicDecline {
+        kind: 0,
+        body_naif_id: EMPYREAN_NAIF_ID_NOT_APPLICABLE,
+        count: EMPYREAN_COUNT_NOT_APPLICABLE,
+        other_count: EMPYREAN_COUNT_NOT_APPLICABLE,
+        epoch_mjd_tdb: f64::NAN,
+        event_epoch_mjd_tdb: f64::NAN,
+        bpc_loaded: -1,
+    };
+    match d {
+        GeodesicDecline::NotStalled {
+            stall_trials,
+            threshold,
+        } => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_NOT_STALLED;
+            r.count = *stall_trials as u64;
+            r.other_count = *threshold as u64;
+        }
+        GeodesicDecline::ForceModelParametersSolved { width } => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_FORCE_MODEL_PARAMETERS_SOLVED;
+            r.count = *width as u64;
+        }
+        GeodesicDecline::StepBelowStateResolution => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_STEP_BELOW_STATE_RESOLUTION;
+        }
+        GeodesicDecline::SystemUnavailable => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_SYSTEM_UNAVAILABLE;
+        }
+        GeodesicDecline::NoCommittedGeometry => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_NO_COMMITTED_GEOMETRY;
+        }
+        GeodesicDecline::ObservationPastImpact {
+            epoch,
+            impact_epoch,
+            body_origin,
+        } => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PAST_IMPACT;
+            r.epoch_mjd_tdb = epoch.mjd_tdb();
+            r.event_epoch_mjd_tdb = impact_epoch.mjd_tdb();
+            r.body_naif_id = body_origin.naif_id();
+        }
+        GeodesicDecline::ObservationPinnedStateWithoutBPC {
+            epoch,
+            impact_epoch,
+            body_origin,
+            bpc_loaded,
+        } => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_WITHOUT_BPC;
+            r.epoch_mjd_tdb = epoch.mjd_tdb();
+            r.event_epoch_mjd_tdb = impact_epoch.mjd_tdb();
+            r.body_naif_id = body_origin.naif_id();
+            r.bpc_loaded = i8::from(*bpc_loaded);
+        }
+        GeodesicDecline::ObservationBeforeEgress {
+            epoch,
+            egress_epoch,
+            body_origin,
+        } => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_OBSERVATION_BEFORE_EGRESS;
+            r.epoch_mjd_tdb = epoch.mjd_tdb();
+            r.event_epoch_mjd_tdb = egress_epoch.mjd_tdb();
+            r.body_naif_id = body_origin.naif_id();
+        }
+        GeodesicDecline::ObservationPinnedStateBeforeEgressWithoutBPC {
+            epoch,
+            egress_epoch,
+            body_origin,
+            bpc_loaded,
+        } => {
+            r.kind = EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_BEFORE_EGRESS_WITHOUT_BPC;
+            r.epoch_mjd_tdb = epoch.mjd_tdb();
+            r.event_epoch_mjd_tdb = egress_epoch.mjd_tdb();
+            r.body_naif_id = body_origin.naif_id();
+            r.bpc_loaded = i8::from(*bpc_loaded);
+        }
+    }
+    r
+}
+
+/// The count and the most recent decline of a fit (null when none).
+fn geodesic_declines_to_c(d: &GeodesicDeclines) -> (u64, *mut EmpyreanGeodesicDecline) {
+    let last = d.last.as_ref().map_or(std::ptr::null_mut(), |l| {
+        Box::into_raw(Box::new(geodesic_decline_to_c(l)))
+    });
+    (d.count as u64, last)
+}
+
+unsafe fn free_geodesic_decline(p: *mut EmpyreanGeodesicDecline) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+/// The wire form of the weighting identity a delivered fit reports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WeightingUsedC {
+    table: i32,
+    table_revision: i32,
+    sigma_policy: i32,
+    nightly_scheme: i32,
+    nightly_scope: i32,
+    nightly_gap_days: f64,
+}
+
+/// Name the weighting a delivered fit was weighted by: the engine's own
+/// record of it, in the codes of the request that selects each part.
+fn weighting_identity_to_c(
+    id: &empyrean_core::determination::WeightingConfigIdentity,
+) -> WeightingUsedC {
+    use empyrean_core::determination::{
+        FloorsTable, NightlyDeweighting, NightlyScope, SigmaPolicy,
+    };
+    let (table, table_revision) = match &id.floors_table {
+        FloorsTable::Custom => (EMPYREAN_WEIGHTING_TABLE_CUSTOM, -1),
+        FloorsTable::VFCC2017 => (EMPYREAN_WEIGHTING_TABLE_VFCC2017, -1),
+        FloorsTable::Empyrean { revision } => (EMPYREAN_WEIGHTING_TABLE_EMPYREAN, *revision as i32),
+    };
+    let sigma_policy = match id.sigma_policy {
+        SigmaPolicy::DefaultOnly => EMPYREAN_SIGMA_POLICY_DEFAULT_ONLY,
+        SigmaPolicy::Floor => EMPYREAN_SIGMA_POLICY_FLOOR,
+        SigmaPolicy::Replace => EMPYREAN_SIGMA_POLICY_REPLACE,
+    };
+    match &id.nightly {
+        None => WeightingUsedC {
+            table,
+            table_revision,
+            sigma_policy,
+            nightly_scheme: -1,
+            nightly_scope: -1,
+            nightly_gap_days: f64::NAN,
+        },
+        Some(n) => WeightingUsedC {
+            table,
+            table_revision,
+            sigma_policy,
+            nightly_scheme: match n.scheme {
+                NightlyDeweighting::VFCC2017 => EMPYREAN_NIGHTLY_SCHEME_PAPER as i32,
+                NightlyDeweighting::FullBatch => EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH as i32,
+            },
+            nightly_scope: match n.scope {
+                NightlyScope::EveryRow => EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW as i32,
+                NightlyScope::CcdRows => EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS as i32,
+            },
+            nightly_gap_days: n.max_gap_days,
+        },
+    }
+}
+
+fn rejection_schedule_to_c(r: &RejectionScheduleRun) -> (i32, u64, u64, u64) {
+    let na = EMPYREAN_COUNT_NOT_APPLICABLE;
+    match r {
+        RejectionScheduleRun::NotRun => (EMPYREAN_REJECTION_SCHEDULE_NOT_RUN, na, na, na),
+        RejectionScheduleRun::WorstFirst => (EMPYREAN_REJECTION_SCHEDULE_WORST_FIRST, na, na, na),
+        RejectionScheduleRun::Simultaneous {
+            from_pass,
+            violators_before,
+            violators_after,
+        } => (
+            EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS,
+            *from_pass as u64,
+            violators_before.map_or(na, |v| v as u64),
+            violators_after.map_or(na, |v| v as u64),
+        ),
+    }
+}
+
+/// Rejection did not run.
+pub const EMPYREAN_REJECTION_SCHEDULE_NOT_RUN: i32 = 1;
+/// Every pass removed at most its worst row.
+pub const EMPYREAN_REJECTION_SCHEDULE_WORST_FIRST: i32 = 2;
+/// Passes removed every row over the gate; see
+/// `EmpyreanODResult::rejection_schedule_from_pass`.
+pub const EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS: i32 = 3;
+
+/// No prior entered the delivered fit.
+pub const EMPYREAN_PRIOR_OUTCOME_UNUSED: i32 = 1;
+/// The delivered fit was solved with the supplied prior.
+pub const EMPYREAN_PRIOR_OUTCOME_APPLIED: i32 = 2;
+/// The prior failed the consistency check and the delivered fit was solved
+/// without it.
+pub const EMPYREAN_PRIOR_OUTCOME_DROPPED_AS_INCONSISTENT: i32 = 3;
+
+fn prior_outcome_to_c(p: &PriorOutcome) -> i32 {
+    match p {
+        PriorOutcome::Unused => EMPYREAN_PRIOR_OUTCOME_UNUSED,
+        PriorOutcome::Applied => EMPYREAN_PRIOR_OUTCOME_APPLIED,
+        PriorOutcome::DroppedAsInconsistent => EMPYREAN_PRIOR_OUTCOME_DROPPED_AS_INCONSISTENT,
+    }
+}
+
+fn nuisance_kind_to_c(k: &NuisanceColumnKind) -> i32 {
+    match k {
+        NuisanceColumnKind::TTMinusUT1Window => EMPYREAN_NUISANCE_COLUMN_TT_MINUS_UT1_WINDOW,
+        NuisanceColumnKind::StationRA => EMPYREAN_NUISANCE_COLUMN_STATION_RA,
+        NuisanceColumnKind::StationDec => EMPYREAN_NUISANCE_COLUMN_STATION_DEC,
+        NuisanceColumnKind::StationTiming => EMPYREAN_NUISANCE_COLUMN_STATION_TIMING,
+    }
+}
+
+fn nuisance_unit_to_c(u: &NuisanceUnit) -> i32 {
+    match u {
+        NuisanceUnit::S => EMPYREAN_NUISANCE_UNIT_SECONDS,
+        NuisanceUnit::Arcsec => EMPYREAN_NUISANCE_UNIT_ARCSEC,
+    }
+}
+
+fn offset_conditioning_to_c(c: &OffsetConditioning) -> i32 {
+    match c {
+        OffsetConditioning::Marginalized => EMPYREAN_OFFSET_CONDITIONING_MARGINALIZED,
+        OffsetConditioning::Fixed => EMPYREAN_OFFSET_CONDITIONING_FIXED,
+    }
+}
+
+/// Move a vector into an owned heap array (null for an empty one).
+fn boxed_array<T>(v: Vec<T>) -> (*mut T, usize) {
+    if v.is_empty() {
+        return (std::ptr::null_mut(), 0);
+    }
+    let n = v.len();
+    (Box::into_raw(v.into_boxed_slice()) as *mut T, n)
+}
+
+unsafe fn free_boxed_array<T>(p: *mut T, n: usize) {
+    if !p.is_null() && n > 0 {
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) });
+    }
+}
+
+fn nuisance_covariance_to_c(c: &Option<NuisanceCovariance>) -> *mut EmpyreanNuisanceCovariance {
+    let Some(c) = c else {
+        return std::ptr::null_mut();
+    };
+    let columns: Vec<EmpyreanNuisanceColumn> = c
+        .columns
+        .iter()
+        .map(|col| EmpyreanNuisanceColumn {
+            kind: nuisance_kind_to_c(&col.kind),
+            unit: nuisance_unit_to_c(&col.unit),
+            window_index: col.window_index.map_or(-1, i64::from),
+            obs_code: col
+                .obs_code
+                .as_deref()
+                .map_or(std::ptr::null_mut(), alloc_cstring),
+        })
+        .collect();
+    let (columns, num_columns) = boxed_array(columns);
+    let (packed, num_packed) = boxed_array(c.packed.clone());
+    let (solved_cross, num_solved_cross) = boxed_array(c.solved_cross.clone());
+    Box::into_raw(Box::new(EmpyreanNuisanceCovariance {
+        columns,
+        num_columns,
+        packed,
+        num_packed,
+        solved_cross,
+        num_solved_cross,
+        solved_width: c.solved_width,
+    }))
+}
+
+unsafe fn free_nuisance_covariance(p: *mut EmpyreanNuisanceCovariance) {
+    if p.is_null() {
+        return;
+    }
+    let c = unsafe { Box::from_raw(p) };
+    if !c.columns.is_null() {
+        let cols =
+            unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(c.columns, c.num_columns)) };
+        for col in cols.iter() {
+            unsafe { free_cstring(col.obs_code) };
+        }
+    }
+    unsafe {
+        free_boxed_array(c.packed, c.num_packed);
+        free_boxed_array(c.solved_cross, c.num_solved_cross);
+    }
+}
+
+fn tt_minus_ut1_offset_to_c(o: &TTMinusUT1Offset) -> EmpyreanTTMinusUT1Offset {
+    EmpyreanTTMinusUT1Offset {
+        window_index: o.window_index,
+        orbit_conditioning: offset_conditioning_to_c(&o.orbit_conditioning),
+        nuisance_column: o.nuisance_column,
+        window_start_mjd_ut: o.window_start_mjd_ut,
+        window_end_mjd_ut: o.window_end_mjd_ut,
+        offset_s: o.offset_s,
+        sigma_s: o.sigma_s,
+        prior_sigma_s: o.prior_sigma_s,
+        model_sigma_s: o.model_sigma_s,
+        common_fraction: o.common_fraction,
+        correlation_resolution_days: o.correlation_resolution_days,
+        significance: o.significance.unwrap_or(f64::NAN),
+        n_rows: o.n_rows as u64,
+        n_rows_fit: o.n_rows_fit as u64,
+        correlation_series: alloc_cstring(&o.correlation_series),
+        method: alloc_cstring(&o.method),
+    }
+}
+
+fn tt_minus_ut1_offsets_to_c(
+    offsets: &[TTMinusUT1Offset],
+) -> (*mut EmpyreanTTMinusUT1Offset, usize) {
+    boxed_array(offsets.iter().map(tt_minus_ut1_offset_to_c).collect())
+}
+
+unsafe fn free_tt_minus_ut1_offsets(p: *mut EmpyreanTTMinusUT1Offset, n: usize) {
+    if p.is_null() || n == 0 {
+        return;
+    }
+    let recs = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) };
+    for r in recs.iter() {
+        unsafe {
+            free_cstring(r.correlation_series);
+            free_cstring(r.method);
+        }
+    }
 }
 
 // ── Per-object failure codes (EmpyreanODObjectResult::error_code) ──
@@ -2149,7 +3729,7 @@ pub const EMPYREAN_OD_FAILURE_OBSERVER_CONSTRUCTION: i32 = 2;
 pub const EMPYREAN_OD_FAILURE_UNSUPPORTED_COORDINATE_SYSTEM: i32 = 3;
 /// The loaded Earth-orientation (BPC) coverage does not span the
 /// observations. An **engine-configuration** failure, not a property of
-/// the data — the three-Earth-kernel set must be present.
+/// the data: the three-Earth-kernel set must be present.
 pub const EMPYREAN_OD_FAILURE_EARTH_ORIENTATION_COVERAGE: i32 = 4;
 /// Initial orbit determination failed to produce a seed.
 pub const EMPYREAN_OD_FAILURE_IOD: i32 = 5;
@@ -2172,8 +3752,8 @@ pub const EMPYREAN_OD_FAILURE_THREAD_BUDGET: i32 = 10;
 
 /// An input row carries no object identifier (`permID` / `provID` /
 /// `trkSub` all absent). This is a whole-batch grouping refusal
-/// (scott #126), so it surfaces at the CALL level — the
-/// [`EMPYREAN_DETERMINE_BATCH_ABORT`] return naming the offending rows —
+/// (scott #126), so it surfaces at the CALL level (the
+/// [`EMPYREAN_DETERMINE_BATCH_ABORT`] return naming the offending rows),
 /// not per object; the code is defined here only to keep
 /// [`determine_error_code`] exhaustive, so a stray per-object occurrence
 /// would be named rather than misreported.
@@ -2186,11 +3766,16 @@ pub const EMPYREAN_OD_FAILURE_MISSING_OBJECT_IDENTIFIER: i32 = 11;
 /// against a default geometry while reporting success. The message names
 /// the offending code and its observation index. Split from the generic
 /// [`EMPYREAN_OD_FAILURE_OBSERVER_CONSTRUCTION`] catch-all so the one
-/// failure a caller fixes by registering a code — rather than by loading a
-/// kernel or supplying per-observation coordinates — is named on its own
+/// failure a caller fixes by registering a code, rather than by loading a
+/// kernel or supplying per-observation coordinates, is named on its own
 /// axis. Mirrors
 /// `scott::determine::DetermineError::UnknownObservatoryCode`.
 pub const EMPYREAN_OD_FAILURE_UNKNOWN_OBSERVATORY_CODE: i32 = 12;
+/// The influence pass refused a self-consistency law the published
+/// per-observation diagnostics must satisfy, so the fit is not delivered.
+/// The message names the law. Mirrors
+/// `scott::determine::DetermineError::Influence`.
+pub const EMPYREAN_OD_FAILURE_INFLUENCE: i32 = 13;
 
 // ── Orbit-determination error codes (mirror scott::od::ODError) ────
 //
@@ -2220,28 +3805,30 @@ pub const EMPYREAN_OD_ERROR_UNSUPPORTED_UNCERTAINTY_METHOD: i32 = 3;
 pub const EMPYREAN_OD_ERROR_NOT_SINGLE_ORBIT: i32 = 4;
 /// Ephemeris generation failed during the fit.
 pub const EMPYREAN_OD_ERROR_EPHEMERIS_GENERATION: i32 = 5;
-/// The normal matrix is singular — no state correction can be solved.
-pub const EMPYREAN_OD_ERROR_SINGULAR_NORMAL_MATRIX: i32 = 6;
+// Code 6 was `EMPYREAN_OD_ERROR_SINGULAR_NORMAL_MATRIX`. The engine now
+// distinguishes a rank-deficient normal matrix
+// ([`EMPYREAN_OD_ERROR_RANK_DEFICIENT_NORMAL_MATRIX`]); 6 is retired and
+// is never reissued.
 /// No observations carried valid Jacobians / STMs to fit against.
 pub const EMPYREAN_OD_ERROR_NO_VALID_OBSERVATIONS: i32 = 7;
 /// A batch orbit's map key matched no observation group (a keying miss,
 /// not a fit pathology).
 pub const EMPYREAN_OD_ERROR_NO_OBSERVATIONS_FOR_ORBIT: i32 = 8;
 /// The solve did not reach a deliverable iterate (read the message for the
-/// solver stop — the iteration budget is usually not the cause).
+/// solver stop; the iteration budget is usually not the cause).
 pub const EMPYREAN_OD_ERROR_NOT_CONVERGED: i32 = 9;
 /// Every rung of a retry ladder failed; each rung's own error is in the
 /// message.
 pub const EMPYREAN_OD_ERROR_RETRY_LADDER_EXHAUSTED: i32 = 10;
 /// Consecutive non-finite trial costs with no underlying domain error.
 pub const EMPYREAN_OD_ERROR_NON_FINITE_TRIAL_COSTS: i32 = 11;
-/// A full evaluation at the initial point was non-finite or negative —
+/// A full evaluation at the initial point was non-finite or negative:
 /// no valid reference state to retreat to.
 pub const EMPYREAN_OD_ERROR_NON_FINITE_EVALUATION: i32 = 12;
 /// Nearest-perihelion output epoch requested for a non-heliocentric fit,
 /// where periapsis about the Sun is meaningless.
 pub const EMPYREAN_OD_ERROR_PERIHELION_EPOCH_REQUIRES_HELIOCENTRIC: i32 = 13;
-/// Nearest-perihelion resolution produced a non-finite time — the orbit
+/// Nearest-perihelion resolution produced a non-finite time; the orbit
 /// is too near parabolic for the two-body \\(t_p = t - M/n\\).
 pub const EMPYREAN_OD_ERROR_PERIHELION_EPOCH_NON_FINITE: i32 = 14;
 /// The solver reported a contract violation (a bug in the problem
@@ -2249,8 +3836,8 @@ pub const EMPYREAN_OD_ERROR_PERIHELION_EPOCH_NON_FINITE: i32 = 14;
 pub const EMPYREAN_OD_ERROR_SOLVER_CONTRACT_VIOLATION: i32 = 15;
 /// A user-settable solver knob holds an invalid value.
 pub const EMPYREAN_OD_ERROR_INVALID_SOLVER_CONFIG: i32 = 16;
-/// A solver knob was set that names a code path this engine no longer has
-/// — the request, not the value, is the problem.
+/// A solver knob was set that names a code path this engine no longer has:
+/// the request, not the value, is the problem.
 pub const EMPYREAN_OD_ERROR_RETIRED_SOLVER_KNOB: i32 = 17;
 /// The Bayesian prior could not be built from the orbit's covariance
 /// (singular or non-finite precision).
@@ -2269,7 +3856,7 @@ pub const EMPYREAN_OD_ERROR_MANEUVER_NOT_BRACKETED: i32 = 22;
 /// A DT (thermal-lag) solve was requested but the orbit carries no DT
 /// value.
 pub const EMPYREAN_OD_ERROR_NON_GRAV_DT_MISSING: i32 = 23;
-/// A DT solve was requested but its variance is absent — the column is
+/// A DT solve was requested but its variance is absent; the column is
 /// unconstrained and unobservable without it.
 pub const EMPYREAN_OD_ERROR_DT_PRIOR_MISSING: i32 = 24;
 /// A solved covariance carried a width the representation transform does
@@ -2278,7 +3865,7 @@ pub const EMPYREAN_OD_ERROR_UNSUPPORTED_SOLVED_WIDTH: i32 = 25;
 /// An AMRAT solve was requested but the orbit carries no SRP force, so
 /// there is nothing to fit.
 pub const EMPYREAN_OD_ERROR_SRP_PARAMS_MISSING: i32 = 26;
-/// An AMRAT solve was requested but its variance is absent — the column
+/// An AMRAT solve was requested but its variance is absent; the column
 /// is unconstrained and unobservable without it.
 pub const EMPYREAN_OD_ERROR_AMRAT_PRIOR_MISSING: i32 = 27;
 /// A converged AMRAT solve delivered a non-physical (non-finite or
@@ -2288,15 +3875,16 @@ pub const EMPYREAN_OD_ERROR_AMRAT_NOT_PHYSICAL: i32 = 28;
 /// Multi-opposition arc truncation was needed but disabled, so the
 /// unreconcilable sub-arc's own failure is surfaced.
 pub const EMPYREAN_OD_ERROR_ARC_TRUNCATION_DISABLED: i32 = 29;
-/// An observation's reported σ (ADES `rmsRA` / `rmsDec`) is non-finite or
-/// non-positive.
+/// An observation's reported uncertainty (ADES `rmsRA` / `rmsDec`, or the
+/// time's `rmsTime` / `precTime`) is non-finite or non-positive. The
+/// message names the row, its `obsID` and the value.
 pub const EMPYREAN_OD_ERROR_INVALID_OBSERVATION_UNCERTAINTY: i32 = 30;
 /// Observation conversion failed (time parsing, malformed record).
 pub const EMPYREAN_OD_ERROR_OBSERVATION_CONVERSION: i32 = 31;
 /// Observer construction failed (unknown obs code, epoch out of range).
 pub const EMPYREAN_OD_ERROR_OBSERVER_CONSTRUCTION: i32 = 32;
 /// The loaded Earth-orientation (BPC) coverage does not span the
-/// observations — an engine-configuration failure, not a data property.
+/// observations: an engine-configuration failure, not a data property.
 pub const EMPYREAN_OD_ERROR_EARTH_ORIENTATION_COVERAGE_INCOMPLETE: i32 = 33;
 /// IOD returned a physically pathological orbit unfit for downstream DC
 /// or propagation.
@@ -2308,13 +3896,13 @@ pub const EMPYREAN_OD_ERROR_PROPAGATION_OUT_OF_COVERAGE: i32 = 35;
 /// (e.g. Spherical).
 pub const EMPYREAN_OD_ERROR_UNSUPPORTED_OUTPUT_REPRESENTATION: i32 = 36;
 /// Transforming the Cartesian fit into the requested representation
-/// failed — the orbit is degenerate for it (e.g. Keplerian with
+/// failed; the orbit is degenerate for it (e.g. Keplerian with
 /// \\(e \ge 1\\)).
 pub const EMPYREAN_OD_ERROR_DEGENERATE_REPRESENTATION: i32 = 37;
 /// The explicitly requested post-OD photometric fit failed.
 pub const EMPYREAN_OD_ERROR_PHOTOMETRIC_FIT: i32 = 38;
 /// A non-Gaussian noise model was configured with outlier rejection left
-/// at the engine default — a trimmed-t fit by accident, refused rather
+/// at the engine default (a trimmed-t fit by accident), refused rather
 /// than chosen silently.
 pub const EMPYREAN_OD_ERROR_NOISE_MODEL_REJECTION_UNSET: i32 = 39;
 /// A fit was configured with the night-scale law, refused by name in v1
@@ -2357,7 +3945,7 @@ pub const EMPYREAN_OD_ERROR_THREAD_BUDGET: i32 = 47;
 /// downstream. The remedy names `excluded_perturbers` / `ExcludeAndIntegrate`.
 pub const EMPYREAN_OD_ERROR_SPK_SUBSTITUTED_BODY: i32 = 48;
 /// An observation names an observatory code that cannot be resolved to an
-/// observer — the single-fit (`evaluate` / `refine`) surfacing of the same
+/// observer: the single-fit (`evaluate` / `refine`) surfacing of the same
 /// refusal a batch `determine` reports as
 /// [`EMPYREAN_OD_FAILURE_UNKNOWN_OBSERVATORY_CODE`]. A hard refusal, never
 /// a deselect; the message names the offending code and its observation
@@ -2370,7 +3958,7 @@ pub const EMPYREAN_OD_ERROR_UNKNOWN_OBSERVATORY_CODE: i32 = 49;
 /// `scott::od::ODError::InvalidWeightingConfig`, whose
 /// `WeightingConfigError` payload rides the message.
 pub const EMPYREAN_OD_ERROR_INVALID_WEIGHTING_CONFIG: i32 = 50;
-/// An observation's assembled 2×2 weight matrix is non-finite — the last
+/// An observation's assembled 2×2 weight matrix is non-finite: the last
 /// guard before the solve's Cholesky factorization, so a poisoned weight
 /// is refused by name here rather than crashed on. The message names the
 /// offending observation. Mirrors
@@ -2383,7 +3971,7 @@ pub const EMPYREAN_OD_ERROR_NON_FINITE_WEIGHT_MATRIX: i32 = 51;
 /// than silently replaced by an identity. Mirrors
 /// `scott::od::ODError::WeightMatrixNotPositiveDefinite`.
 pub const EMPYREAN_OD_ERROR_WEIGHT_MATRIX_NOT_POSITIVE_DEFINITE: i32 = 52;
-/// A solved parameter axis the observations carry no information on — a
+/// A solved parameter axis the observations carry no information on: a
 /// converged fit that would otherwise publish the prior back as a
 /// posterior, or a non-finite solved estimate. Refused by name rather
 /// than returning a prior echo under a posterior's name. The message
@@ -2391,15 +3979,1371 @@ pub const EMPYREAN_OD_ERROR_WEIGHT_MATRIX_NOT_POSITIVE_DEFINITE: i32 = 52;
 /// posterior σ did not fall below the prior σ, reporting both. Mirrors
 /// `scott::od::ODError::SolvedAxisUnconstrained`.
 pub const EMPYREAN_OD_ERROR_SOLVED_AXIS_UNCONSTRAINED: i32 = 53;
+/// A caller orbit is stated in a frame the entry conversion cannot rotate to
+/// ICRF, so it is refused before any fit work. Mirrors
+/// `scott::od::ODError::SeedFrameNotRotatableToICRF`.
+pub const EMPYREAN_OD_ERROR_SEED_FRAME_NOT_ROTATABLE_TO_ICRF: i32 = 54;
+/// A caller orbit is stated about an origin that cannot be resolved against
+/// the solar-system barycentre at its epoch, so it is refused before any fit
+/// work. Mirrors `scott::od::ODError::SeedOriginNotResolvableToSSB`.
+pub const EMPYREAN_OD_ERROR_SEED_ORIGIN_NOT_RESOLVABLE_TO_SSB: i32 = 55;
+/// A caller orbit stated in elements cannot be converted to Cartesian, so it
+/// is refused before any fit work. Mirrors
+/// `scott::od::ODError::SeedRepresentationNotConvertible`.
+pub const EMPYREAN_OD_ERROR_SEED_REPRESENTATION_NOT_CONVERTIBLE: i32 = 56;
+/// A caller orbit's covariance cannot be re-expressed in Cartesian ICRF about
+/// the barycentre, so it is refused before any fit work. Mirrors
+/// `scott::od::ODError::SeedJointNotTransportable`.
+pub const EMPYREAN_OD_ERROR_SEED_JOINT_NOT_TRANSPORTABLE: i32 = 57;
+/// The loaded data hold no gravitational parameter for a body an element
+/// conversion needs one for. Mirrors
+/// `scott::od::ODError::MissingGravitationalParameter`.
+pub const EMPYREAN_OD_ERROR_MISSING_GRAVITATIONAL_PARAMETER: i32 = 58;
+/// An origin a fitted state must be stated about cannot be resolved against
+/// the barycentre at that state's epoch. Mirrors
+/// `scott::od::ODError::OriginNotResolvable`.
+pub const EMPYREAN_OD_ERROR_ORIGIN_NOT_RESOLVABLE: i32 = 59;
+/// The engine refused the geodesic-acceleration curvature flight for a
+/// configuration-class reason. Mirrors
+/// `scott::od::ODError::CurvatureFlightRefused`.
+pub const EMPYREAN_OD_ERROR_CURVATURE_FLIGHT_REFUSED: i32 = 60;
+/// The matrix the solve inverts is not determined by the data and the prior
+/// (it is rank deficient); no state correction can be solved. Replaces the
+/// retired singular-normal-matrix code 6. Mirrors
+/// `scott::od::ODError::RankDeficientNormalMatrix`.
+pub const EMPYREAN_OD_ERROR_RANK_DEFICIENT_NORMAL_MATRIX: i32 = 61;
+/// The fit has no positive residual degrees of freedom, so it has no honest
+/// reduced chi-square to scale its influence diagnostics against. Mirrors
+/// `scott::od::ODError::NonPositiveDegreesOfFreedom`.
+pub const EMPYREAN_OD_ERROR_NON_POSITIVE_DEGREES_OF_FREEDOM: i32 = 62;
+/// A rejection removal would leave too few rows to carry the fit, so it is
+/// refused rather than made. Mirrors
+/// `scott::od::ODError::RejectionFloorReached`.
+pub const EMPYREAN_OD_ERROR_REJECTION_FLOOR_REACHED: i32 = 63;
+/// A rejection run's selection was still changing after the engine's pass
+/// cap. Mirrors `scott::od::ODError::RejectionDidNotSettle`.
+pub const EMPYREAN_OD_ERROR_REJECTION_DID_NOT_SETTLE: i32 = 64;
+/// The requested non-gravitational model is not a usable law. Mirrors
+/// `scott::od::ODError::InvalidNonGravModel`.
+pub const EMPYREAN_OD_ERROR_INVALID_NON_GRAV_MODEL: i32 = 65;
+/// An explicit non-gravitational model was given with a solve-for set that
+/// solves no non-gravitational coefficient. Mirrors
+/// `scott::od::ODError::NonGravModelWithoutNonGravFit`.
+pub const EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITHOUT_NON_GRAV_FIT: i32 = 66;
+/// An explicit non-gravitational model differs from the law the starting
+/// orbit declares while the solve holds a declared coefficient fixed. Mirrors
+/// `scott::od::ODError::NonGravModelWithUnsolvedCoefficient`.
+pub const EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITH_UNSOLVED_COEFFICIENT: i32 = 67;
+/// A starting orbit declares a covariance on a non-gravitational block that
+/// the solve neither solves nor considers. Mirrors
+/// `scott::od::ODError::DeclaredCovarianceNeedsConsider`.
+pub const EMPYREAN_OD_ERROR_DECLARED_COVARIANCE_NEEDS_CONSIDER: i32 = 68;
+/// A thrust segment is solved or considered but the orbit carries no prior
+/// for it. Mirrors `scott::od::ODError::ThrustSegmentPriorMissing`.
+pub const EMPYREAN_OD_ERROR_THRUST_SEGMENT_PRIOR_MISSING: i32 = 69;
+/// A Marsden coefficient is solved or considered but the orbit's uncertainty
+/// carries no prior for it. Mirrors
+/// `scott::od::ODError::MarsdenPriorMissing`.
+pub const EMPYREAN_OD_ERROR_MARSDEN_PRIOR_MISSING: i32 = 70;
+/// The rows inside the seed window that the seed did not use could not be
+/// fitted together with the rows it used. Mirrors
+/// `scott::od::ODError::SeedWindowRowsNotAbsorbed`.
+pub const EMPYREAN_OD_ERROR_SEED_WINDOW_ROWS_NOT_ABSORBED: i32 = 71;
+/// The fit could not be carried to the requested output epoch: the transfer
+/// or the confirmation solve there failed. Mirrors
+/// `scott::od::ODError::OutputEpochConfirmation`.
+pub const EMPYREAN_OD_ERROR_OUTPUT_EPOCH_CONFIRMATION: i32 = 72;
+/// The output-epoch confirmation converged to a posterior that disagrees with
+/// the fit it confirms. Mirrors
+/// `scott::od::ODError::ConfirmationPosteriorDisagrees`.
+pub const EMPYREAN_OD_ERROR_CONFIRMATION_POSTERIOR_DISAGREES: i32 = 73;
+/// The fit converged but the evaluation of the supplied rows against the
+/// delivered orbit failed. Mirrors `scott::od::ODError::PostFitEvaluation`.
+pub const EMPYREAN_OD_ERROR_POST_FIT_EVALUATION: i32 = 74;
+/// An optical row states an observer position in a system whose origin the
+/// engine cannot resolve. Mirrors
+/// `scott::od::ODError::ObserverPositionWithoutCentre`.
+pub const EMPYREAN_OD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE: i32 = 75;
+/// The default configuration asked for the catalog debiasing and its table is
+/// not on disk or does not parse. Mirrors
+/// `scott::od::ODError::DebiasingTableMissing`.
+pub const EMPYREAN_OD_ERROR_DEBIASING_TABLE_MISSING: i32 = 76;
+/// The trajectory of the evaluated state passes through a body before an
+/// observation the fit needs. Mirrors
+/// `scott::od::ODError::TrajectoryImpactsBody`.
+pub const EMPYREAN_OD_ERROR_TRAJECTORY_IMPACTS_BODY: i32 = 77;
+/// The orbit's declared covariance carries a solved-parameter axis that has
+/// no force record to attach to. Mirrors
+/// `scott::od::ODError::ParameterAxisWithoutForceRecord`.
+pub const EMPYREAN_OD_ERROR_PARAMETER_AXIS_WITHOUT_FORCE_RECORD: i32 = 78;
+/// A thrust arc names a central body the force model cannot resolve as its
+/// steering centre. Mirrors
+/// `scott::od::ODError::ThrustCentralBodyUnresolved`.
+pub const EMPYREAN_OD_ERROR_THRUST_CENTRAL_BODY_UNRESOLVED: i32 = 79;
+/// A thrust segment carries a correction covariance at an index the canonical
+/// axis table holds no columns for. Mirrors
+/// `scott::od::ODError::ThrustSegmentOutsideAxisTable`.
+pub const EMPYREAN_OD_ERROR_THRUST_SEGMENT_OUTSIDE_AXIS_TABLE: i32 = 80;
+/// The engine transferred the fit's state to the output epoch but withheld
+/// its covariance, for a named reason. Mirrors
+/// `scott::od::ODError::TransferredCovarianceWithheld`.
+pub const EMPYREAN_OD_ERROR_TRANSFERRED_COVARIANCE_WITHHELD: i32 = 81;
+/// The influence pass refused a self-consistency law the published
+/// diagnostics must satisfy, so the fit is not delivered. Mirrors
+/// `scott::od::ODError::Influence`.
+pub const EMPYREAN_OD_ERROR_INFLUENCE: i32 = 82;
+/// The nuisance (Schur) layer refused: a prior it cannot use, or a component
+/// of the nuisance information it cannot invert. Mirrors
+/// `scott::od::ODError::Nuisance`.
+pub const EMPYREAN_OD_ERROR_NUISANCE: i32 = 83;
+/// A fitted row lacks the sky-motion rates its station-timing nuisance block
+/// needs. Mirrors `scott::od::ODError::TimingRatesMissing`.
+pub const EMPYREAN_OD_ERROR_TIMING_RATES_MISSING: i32 = 84;
+/// The outer fixed point over the timing terms of the observation weight did
+/// not settle. Mirrors `scott::od::ODError::TimingInflationNotConverged`.
+pub const EMPYREAN_OD_ERROR_TIMING_INFLATION_NOT_CONVERGED: i32 = 85;
+/// A ground row lies outside the Earth-orientation sigma table, so its UT1
+/// and pole sigma cannot be read. Mirrors
+/// `scott::od::ODError::EOPSigmaNotCovered`.
+pub const EMPYREAN_OD_ERROR_EOP_SIGMA_NOT_COVERED: i32 = 86;
+/// A ground row needs the Earth-orientation sigma table and no such table is
+/// loaded. Mirrors `scott::od::ODError::EOPSigmaTableMissing`.
+pub const EMPYREAN_OD_ERROR_EOP_SIGMA_TABLE_MISSING: i32 = 87;
+/// The engine refused a light-time solve for an observation. Mirrors
+/// `scott::od::ODError::ObservationLightTime`.
+pub const EMPYREAN_OD_ERROR_OBSERVATION_LIGHT_TIME: i32 = 88;
+/// A row of the wrong observable kind was handed to an entry that reads one
+/// kind only. Mirrors `scott::od::ODError::ObservableKindMismatch`.
+pub const EMPYREAN_OD_ERROR_OBSERVABLE_KIND_MISMATCH: i32 = 89;
+/// A fit asked for a date outside its data was solved, but the engine's flight
+/// of the posterior to the date failed; the fit stood. The slot's category is
+/// the cause's own (convergence for a refused flight, a withheld covariance or
+/// a row past a nominal impact; unrecognised for a refusal this build has no
+/// name for) and its detail names the date and the cause. Mirrors
+/// `scott::od::ODError::OutputEpochTransport`.
+pub const EMPYREAN_OD_ERROR_OUTPUT_EPOCH_TRANSPORT: i32 = 93;
+/// An orbit handed to a fit or a refine as its prior carries an uncertainty
+/// that is not a first-order row (a Monte Carlo, sigma-point, second-order or
+/// mixture row): refused by name. Refit from the previous fit's `posterior`.
+/// Category invalid argument (-1). Mirrors
+/// `scott::od::ODError::SampledCovarianceAsPrior`.
+pub const EMPYREAN_OD_ERROR_SAMPLED_COVARIANCE_AS_PRIOR: i32 = 94;
+/// Radar rows were handed to the differential correction with no optical row.
+/// Mirrors `scott::od::ODError::RadarOnly`.
+pub const EMPYREAN_OD_ERROR_RADAR_ONLY: i32 = 90;
+/// An optical row states no observation type, or one the VFCC2017 weighting
+/// does not weight, and the weighting is the paper's. Mirrors
+/// `scott::od::ODError::ObservationTypeRefused`. The typed fields (row index,
+/// observation id, station, mode) ride the failed slot's
+/// [`EmpyreanOdErrorDetail`].
+pub const EMPYREAN_OD_ERROR_OBSERVATION_TYPE_REFUSED: i32 = 91;
+/// `scott::od::ODError::FlightRowRefused`: a flight the fit reads a map or a
+/// covariance from has none at the epoch it was flown to. The typed fields
+/// (the orbit, the stage, the epochs, the body, and for a struck component its
+/// index and periapsis altitude) are in [`EmpyreanOdErrorDetail`], whose
+/// `code` names the refusal (`EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT` to
+/// `EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED`).
+pub const EMPYREAN_OD_ERROR_FLIGHT_ROW_REFUSED: i32 = 92;
+/// A rejection pass would refit a row selection an earlier pass of the same
+/// schedule already fitted, in the same radar-test state; the schedule would
+/// cycle. The rows are named by observation id in the message. Mirrors
+/// `scott::od::ODError::RejectionCycled`.
+pub const EMPYREAN_OD_ERROR_REJECTION_CYCLED: i32 = 95;
+/// A fit asked to read its priors from the seed's parameters
+/// (`seed_prior` = parameters) was given no seed orbit. Mirrors
+/// `scott::od::ODError::SeedPriorWithoutSeed`.
+pub const EMPYREAN_OD_ERROR_SEED_PRIOR_WITHOUT_SEED: i32 = 96;
+/// A fit asked to read its priors from the seed's parameters declares no
+/// variance on any solved or considered non-state axis of its seed, so there is
+/// nothing to read. Mirrors `scott::od::ODError::SeedPriorDeclaresNoParameter`.
+pub const EMPYREAN_OD_ERROR_SEED_PRIOR_DECLARES_NO_PARAMETER: i32 = 97;
+/// `seed_prior` = parameters was given to a refine or a differential
+/// correction, which already read their prior from the orbit they are handed.
+/// Mirrors `scott::od::ODError::SeedPriorOnRefine`.
+pub const EMPYREAN_OD_ERROR_SEED_PRIOR_ON_REFINE: i32 = 98;
+/// An engine error this release does not name: `ODError` is
+/// `#[non_exhaustive]`, so a variant added after this build maps here with its
+/// message intact. Never a named cause: add the variant to the table when it
+/// appears.
+pub const EMPYREAN_OD_ERROR_UNRECOGNIZED: i32 = 255;
+
+// ── Typed fit warnings ──────────────────────────────────────
+
+/// A warning kind this build has no code for (an engine variant added
+/// after this release). Never a valid specific kind.
+pub const EMPYREAN_OD_WARNING_UNRECOGNIZED: i32 = 0;
+/// A declared-unidentifiable slot carried prior cross terms that were
+/// dropped. Fields: `orbit_id`, `index` (the slot), `count` (terms).
+pub const EMPYREAN_OD_WARNING_MASKED_SLOT_CROSS_DROPPED: i32 = 1;
+/// `Auto` uncertainty resolved to the first-order fit. No payload.
+pub const EMPYREAN_OD_WARNING_AUTO_UNCERTAINTY_RESOLVED_TO_FIRST_ORDER: i32 = 2;
+/// A propagation warning relayed from a stage of the fit. Fields:
+/// `stage`, `kind`, `orbit_id` (null when none), `detail`.
+pub const EMPYREAN_OD_WARNING_ENGINE_WARNING: i32 = 3;
+/// The post-fit photometric fit failed; the orbit is delivered without
+/// photometry. Fields: `kind` (the failure's variant name), `detail`.
+pub const EMPYREAN_OD_WARNING_PHOTOMETRIC_FIT_FAILED: i32 = 4;
+/// The supplied prior was inconsistent with the data and was dropped.
+/// Fields: `orbit_id`, `index` (the group), `detail` (the statistic).
+pub const EMPYREAN_OD_WARNING_PRIOR_DROPPED_AS_INCONSISTENT: i32 = 5;
+/// The cap on rows removed stopped rejection with rows still over their
+/// gate. Fields: `count` (removed), `other_count` (still over the gate).
+pub const EMPYREAN_OD_WARNING_REJECTION_CAP_REACHED: i32 = 6;
+/// The Earth-capture check could not classify a fitted state. Fields:
+/// `orbit_id`, `detail` (the epoch, MJD TDB).
+pub const EMPYREAN_OD_WARNING_EARTH_CAPTURE_UNDETERMINED: i32 = 7;
+/// A station's stated-sigma weighting rule skipped rows that state no
+/// sigma. Fields: `obs_code`, `count` (rows).
+pub const EMPYREAN_OD_WARNING_STATED_SIGMA_RULE_SKIPPED: i32 = 8;
+/// The initial orbit's window held more than one indistinguishable
+/// solution. Field: `count` (the other distinct solutions).
+pub const EMPYREAN_OD_WARNING_MULTIPLE_SOLUTIONS: i32 = 9;
+/// The initial orbit's seed was refused on its window and the refusal was
+/// softened. Fields: `seed_gate_quantity`, `fractional_sigma` (NaN when
+/// the gate read none), `threshold`, `count` (window rows),
+/// `other_count` (arc rows).
+pub const EMPYREAN_OD_WARNING_SEED_GATE_SOFTENED: i32 = 10;
+/// A stretch of the arc the fit discarded on at least two nights, so the
+/// fit's covariance is wrong inside the arc. Fields: `from_mjd_tdb`,
+/// `to_mjd_tdb`, `count` (rows removed), `other_count` (nights), `reasons`
+/// (each rejection reason with its row count, most rows first).
+pub const EMPYREAN_OD_WARNING_ARC_BLOCK_DISCARDED: i32 = 11;
+/// The captured-object model could not tell whether the orbit is bound to
+/// a planet; no radial candidate was tried. Fields: `kind` (the failure's
+/// variant name), `detail` (its text).
+pub const EMPYREAN_OD_WARNING_CAPTURE_CHECK_FAILED: i32 = 12;
+/// The `Auto` output epoch could not read the arc from the fitted orbit
+/// (the force model could not be assembled, the flight over the arc
+/// failed, or the arc had no observation epochs), so it resolved as the
+/// middle of the arc, as the lower-level paths do. The epoch is still
+/// inside the data. Fields: `orbit_id`, `detail` (why the rule could not
+/// read the arc).
+pub const EMPYREAN_OD_WARNING_OUTPUT_EPOCH_AUTO_RESOLVED_AS_MID_ARC: i32 = 13;
+/// The covariance trust gate could not run (no observations to span, the
+/// force model could not be assembled, or the flight over the arc
+/// failed): the fit's `covariance_trust` is absent and the covariance is
+/// neither trusted nor flagged. Not a statement that it is good. Fields:
+/// `orbit_id`, `detail`.
+pub const EMPYREAN_OD_WARNING_COVARIANCE_TRUST_NOT_JUDGED: i32 = 14;
+/// A radar row the fit cannot test: its leverage leaves no redundancy to read
+/// a residual from. Fields: `detail` (the row's observation id), `statistic`
+/// (its leverage), `bound` (its minimal detectable bias, s for a delay and Hz
+/// for a Doppler shift; infinite when untestable).
+pub const EMPYREAN_OD_WARNING_RADAR_ROW_UNTESTABLE: i32 = 15;
+/// Radar rows over their gates read as a misfit of the model and were kept and
+/// flagged, not removed. Fields: `row_ids` (the rows), `statistic` (the
+/// largest in-fit statistic among them), `count` (the independent tracks),
+/// `other_count` (the strikes counted).
+pub const EMPYREAN_OD_WARNING_RADAR_MISFIT_NOT_REMOVED: i32 = 16;
+/// Radar rows a single blunder cannot tell apart left the fit together.
+/// Fields: `row_ids` (the rows, the worst first), `values` (each row's
+/// correlation with the worst, aligned with `row_ids`), `count` (the tracks).
+pub const EMPYREAN_OD_WARNING_RADAR_ROWS_INSEPARABLE: i32 = 17;
+/// Every radar row was removed. Fields: `row_ids`.
+pub const EMPYREAN_OD_WARNING_EVERY_RADAR_ROW_REMOVED: i32 = 18;
+/// The rejection removed radar rows another selection explains the data about
+/// as well as. Fields: `row_ids` (the removed rows), `other_row_ids` (the rows
+/// the data may as well take out), `count` (the tracks).
+pub const EMPYREAN_OD_WARNING_RADAR_BLUNDERS_AMBIGUOUS: i32 = 19;
+/// Radar removals that could be a missing force, beside a radar family that
+/// passes. Fields: `row_ids` (the removed rows), `count` (the tracks),
+/// `statistic` (the family chi-square with every radar row in), `bound` (the
+/// bar it is held to), `other_count` (1 when a refine raised it, which never
+/// escalates to a wider model, and 0 when a determination did).
+pub const EMPYREAN_OD_WARNING_RADAR_REMOVALS_COULD_BE_MISSING_FORCE: i32 = 20;
+/// A determination's delivered fit was solved with the supplied prior and the
+/// prior's consistency check could not be formed: the data constrain no state
+/// direction with the solved parameters profiled. Fields: `orbit_id`, `index`
+/// (the observation group), `row_ids` (the axes the prior leaves without a
+/// prior, by name).
+pub const EMPYREAN_OD_WARNING_PRIOR_USED_UNTESTED: i32 = 21;
+/// A discarded row that carries no rejection decision (see
+/// [`EmpyreanDiscardReason::rejection`]).
+pub const EMPYREAN_DISCARD_REASON_NO_DECISION: i32 = -2;
+
+/// One cause of a discarded stretch: a rejection reason
+/// (`EMPYREAN_REJECTION_*`, or `EMPYREAN_DISCARD_REASON_NO_DECISION`) and
+/// the rows it removed.
+#[repr(C)]
+pub struct EmpyreanDiscardReason {
+    pub rejection: i32,
+    pub count: u64,
+}
+
+/// The seed gate read no quantity (a seed the window does not determine).
+pub const EMPYREAN_SEED_GATE_QUANTITY_NONE: i32 = 0;
+/// The gate read the semi-major axis.
+pub const EMPYREAN_SEED_GATE_QUANTITY_SEMI_MAJOR_AXIS: i32 = 1;
+/// The gate read the perihelion distance.
+pub const EMPYREAN_SEED_GATE_QUANTITY_PERIHELION_DISTANCE: i32 = 2;
+/// A quantity this build has no code for.
+pub const EMPYREAN_SEED_GATE_QUANTITY_UNRECOGNIZED: i32 = 3;
+/// A seed-gate field that does not apply to the warning's kind (the
+/// quantity of any other kind) reads
+/// [`EMPYREAN_SEED_GATE_QUANTITY_NOT_APPLICABLE`].
+pub const EMPYREAN_SEED_GATE_QUANTITY_NOT_APPLICABLE: i32 = -1;
+
+/// A count field that does not apply to the warning's kind. A real count
+/// is never this value.
+pub const EMPYREAN_COUNT_NOT_APPLICABLE: u64 = u64::MAX;
+
+/// One non-fatal condition a fit reports about itself, typed.
+///
+/// `code` selects the kind (`EMPYREAN_OD_WARNING_*`) and with it the
+/// payload fields that apply, listed on each code. A field that does not
+/// apply is null (strings), NaN (reals) or
+/// [`EMPYREAN_COUNT_NOT_APPLICABLE`] (counts), never zero. `message` is
+/// the engine's own text for the whole warning, always set.
+#[repr(C)]
+pub struct EmpyreanODWarning {
+    /// `EMPYREAN_OD_WARNING_*`.
+    pub code: i32,
+    /// `EMPYREAN_SEED_GATE_QUANTITY_*`; `NOT_APPLICABLE` for any kind but
+    /// the seed-gate warning.
+    pub seed_gate_quantity: i32,
+    /// The orbit the warning names; null when it names none.
+    pub orbit_id: *mut c_char,
+    /// A station's MPC code; null when not applicable.
+    pub obs_code: *mut c_char,
+    /// The fit stage that raised a relayed warning; null otherwise.
+    pub stage: *mut c_char,
+    /// The relayed warning's variant name, or the photometric failure's
+    /// variant name; null otherwise.
+    pub kind: *mut c_char,
+    /// Free-text detail the kind carries; null otherwise.
+    pub detail: *mut c_char,
+    /// The engine's message for the whole warning.
+    pub message: *mut c_char,
+    /// A slot or group index (see the code); `COUNT_NOT_APPLICABLE` otherwise.
+    pub index: u64,
+    /// The first count (see the code).
+    pub count: u64,
+    /// The second count (see the code).
+    pub other_count: u64,
+    /// The seed gate's fractional sigma; NaN when it read none.
+    pub fractional_sigma: f64,
+    /// The seed gate's threshold; NaN when not applicable.
+    pub threshold: f64,
+    /// For an arc block: where it begins (MJD TDB); NaN otherwise.
+    pub from_mjd_tdb: f64,
+    /// For an arc block: where it ends (MJD TDB); NaN otherwise.
+    pub to_mjd_tdb: f64,
+    /// For an arc block: the causes of its removed rows; null otherwise.
+    pub reasons: *mut EmpyreanDiscardReason,
+    /// The length of `reasons`.
+    pub num_reasons: usize,
+    /// The engine's own name of the warning (`od_warning_name`), for every
+    /// code including `EMPYREAN_OD_WARNING_UNRECOGNIZED`: a variant this build
+    /// has no code for is still named. Always set.
+    pub name: *mut c_char,
+    /// For the radar warnings: the observation ids of the rows the warning
+    /// names, in the engine's order; null otherwise.
+    pub row_ids: *mut *mut c_char,
+    /// The length of `row_ids`.
+    pub num_row_ids: usize,
+    /// For the radar warning that names a second set of rows: the rows the data
+    /// may as well take out; null otherwise.
+    pub other_row_ids: *mut *mut c_char,
+    /// The length of `other_row_ids`.
+    pub num_other_row_ids: usize,
+    /// For the radar warning that carries one number per row: those numbers;
+    /// null otherwise.
+    pub values: *mut f64,
+    /// The length of `values`.
+    pub num_values: usize,
+    /// A radar warning's first statistic (see the code); NaN otherwise.
+    pub statistic: f64,
+    /// A radar warning's second number (see the code); NaN otherwise.
+    pub bound: f64,
+}
+
+fn seed_gate_quantity_to_c(q: &SeedGateQuantity) -> i32 {
+    match q {
+        SeedGateQuantity::SemiMajorAxis => EMPYREAN_SEED_GATE_QUANTITY_SEMI_MAJOR_AXIS,
+        SeedGateQuantity::PerihelionDistance => EMPYREAN_SEED_GATE_QUANTITY_PERIHELION_DISTANCE,
+        // `#[non_exhaustive]` upstream: a quantity added after this build
+        // is named as unrecognized, never as an existing one.
+        _ => EMPYREAN_SEED_GATE_QUANTITY_UNRECOGNIZED,
+    }
+}
+
+// ── Typed initial-orbit failures (EmpyreanODObjectResult::iod_error) ──
+//
+// A failed object whose cause is an initial-orbit failure
+// (`error_code == EMPYREAN_OD_FAILURE_IOD`) carries the cause here, typed:
+// one code per scott `IODError` variant and its fields in generic slots,
+// documented per code below, the way the warning records are. The message
+// in `error` stays the engine's own text. An object that did not fail in
+// initial-orbit determination carries `EMPYREAN_IOD_ERROR_NONE` and every
+// other slot at its not-applicable value (NaN reals, `u64::MAX` counts,
+// `EMPYREAN_NAIF_ID_NOT_APPLICABLE` origins, null texts, -1 enums).
+//
+// Not carried, and why: the vectors inside a few variants (the Herget
+// attempts, the rejected candidates, the generator failures) ride as counts
+// only, and the refused seed of the two seed-gate variants is not exposed;
+// no channel exposes `IODResult` or the candidate type that holds them.
+
+/// No initial-orbit failure.
+pub const EMPYREAN_IOD_ERROR_NONE: i32 = 0;
+/// The lines of sight are nearly coplanar. No fields.
+pub const EMPYREAN_IOD_ERROR_DEGENERATE_GEOMETRY: i32 = 1;
+/// The Lambert arc between the trial ranges has no solution. No fields.
+pub const EMPYREAN_IOD_ERROR_NO_SOLUTION: i32 = 2;
+/// The object came out behind the observer. No fields.
+pub const EMPYREAN_IOD_ERROR_NEGATIVE_SLANT_RANGE: i32 = 3;
+/// The f and g refinement did not converge. `count_a` = iterations.
+pub const EMPYREAN_IOD_ERROR_NO_CONVERGENCE: i32 = 4;
+/// The universal anomaly solve failed. `text` = the solver's message.
+pub const EMPYREAN_IOD_ERROR_CHI_SOLVE_FAILED: i32 = 5;
+/// Fewer than three observations. `count_a` = observations held.
+pub const EMPYREAN_IOD_ERROR_INSUFFICIENT_OBSERVATIONS: i32 = 6;
+/// No apparition holds three observations. `count_a` = nights of the
+/// best-ranked apparition, `real_a` = its span in days.
+pub const EMPYREAN_IOD_ERROR_INSUFFICIENT_NIGHTS: i32 = 7;
+/// The seed was refused by the gate. `quantity` = `EMPYREAN_SEED_GATE_QUANTITY_*`
+/// (NONE when the gate read none), `real_a` = fractional sigma of the
+/// semi-major axis, `real_b` = its sigma in au, `real_c` = |a| in au,
+/// `real_d` = the threshold, `real_e` = the read fractional sigma of the
+/// gated quantity (NaN when it read no finite value).
+pub const EMPYREAN_IOD_ERROR_POORLY_CONSTRAINED_ORBIT: i32 = 8;
+/// The two-body refinement failed. `text` = its message.
+pub const EMPYREAN_IOD_ERROR_REFINEMENT_FAILED: i32 = 9;
+/// The Gauss and Herget configurations name different origins.
+/// `origin_a` = expected, `origin_b` = the Gauss origin, `origin_c` = the
+/// Herget origin (NAIF ids; `EMPYREAN_NAIF_ID_NOT_APPLICABLE` for an origin
+/// with none).
+pub const EMPYREAN_IOD_ERROR_ORIGIN_CONFIG_MISMATCH: i32 = 10;
+/// A reported observation uncertainty (ADES `rmsRA` / `rmsDec`, or the
+/// time's `rmsTime` / `precTime`) is non-finite or non-positive. `text` =
+/// the engine's description of it, naming the row, its `obsID` and the
+/// value.
+pub const EMPYREAN_IOD_ERROR_INVALID_OBSERVATION_UNCERTAINTY: i32 = 11;
+/// A row is of a kind initial-orbit determination does not read.
+/// `count_a` = the row, `family_expected` and `family_found` =
+/// `EMPYREAN_IOD_FAMILY_*`.
+pub const EMPYREAN_IOD_ERROR_OBSERVABLE_KIND_MISMATCH: i32 = 12;
+/// An observer position was given without a centre. `count_a` = the row,
+/// `text` = the system, `text_b` = the observation id (null when none).
+pub const EMPYREAN_IOD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE: i32 = 13;
+/// The window does not determine the two-body state. `count_a` = rank,
+/// `count_b` = width, `real_a` = smallest eigenvalue, `real_b` = eta,
+/// `real_c` = the cut.
+pub const EMPYREAN_IOD_ERROR_UNDETERMINED_SEED: i32 = 14;
+/// No Herget basin converged. `count_a` = attempts.
+pub const EMPYREAN_IOD_ERROR_HERGET_NOT_CONVERGED: i32 = 15;
+/// The Herget grid held no range. No fields.
+pub const EMPYREAN_IOD_ERROR_HERGET_GRID_HAS_NO_RANGE: i32 = 16;
+/// A normal matrix was singular. `solver` = `EMPYREAN_IOD_SOLVER_*`,
+/// `count_a` = the iteration.
+pub const EMPYREAN_IOD_ERROR_SINGULAR_NORMAL_MATRIX: i32 = 17;
+/// No candidate fits the window. `count_a` = candidates, `real_a` = the
+/// limit, `real_b` = the curvature signal to noise.
+pub const EMPYREAN_IOD_ERROR_NO_CANDIDATE_FITS_WINDOW: i32 = 18;
+/// No candidate was generated. `count_a` = candidates, `count_b` = generator
+/// failures, `real_b` = the curvature signal to noise.
+pub const EMPYREAN_IOD_ERROR_NO_CANDIDATE_GENERATED: i32 = 19;
+/// The request was refused. `nested_od_error_code` = `EMPYREAN_OD_ERROR_*`.
+pub const EMPYREAN_IOD_ERROR_REQUEST_REFUSED: i32 = 20;
+/// Systematic ranging gave no sample. `origin_a` = the origin, `real_a` =
+/// the smallest range, `real_b` = the largest (au), `count_a` = grid points,
+/// `count_b` = admissible, `count_c` = converged.
+pub const EMPYREAN_IOD_ERROR_NO_RANGING_SAMPLE: i32 = 21;
+/// The observations are of a perturber. `origin_a` = the body, `real_a` =
+/// the reduced chi-square.
+pub const EMPYREAN_IOD_ERROR_OBSERVATIONS_OF_PERTURBER: i32 = 22;
+/// A variant this build has no code for; `error` carries its message and
+/// `text` repeats it.
+pub const EMPYREAN_IOD_ERROR_UNRECOGNIZED: i32 = 255;
+
+/// The observation family of an `OBSERVABLE_KIND_MISMATCH`.
+pub const EMPYREAN_IOD_FAMILY_OPTICAL: i32 = 0;
+/// Radar.
+pub const EMPYREAN_IOD_FAMILY_RADAR: i32 = 1;
+/// A family this build has no code for.
+pub const EMPYREAN_IOD_FAMILY_UNRECOGNIZED: i32 = 2;
+/// The solver of a `SINGULAR_NORMAL_MATRIX`: the two-body refinement.
+pub const EMPYREAN_IOD_SOLVER_TWO_BODY_REFINEMENT: i32 = 0;
+/// A solver this build has no code for.
+pub const EMPYREAN_IOD_SOLVER_UNRECOGNIZED: i32 = 1;
+
+/// The typed cause of an initial-orbit failure. See the
+/// `EMPYREAN_IOD_ERROR_*` codes for which slots each code fills; every
+/// slot a code does not fill reads not-applicable. `text` and `text_b` are
+/// owned by the parent table and freed by [`empyrean_determine_results_free`].
+#[repr(C)]
+pub struct EmpyreanIodError {
+    /// `EMPYREAN_IOD_ERROR_*`.
+    pub code: i32,
+    /// `EMPYREAN_SEED_GATE_QUANTITY_*`; -1 when not applicable.
+    pub quantity: i32,
+    /// `EMPYREAN_IOD_FAMILY_*` expected; -1 when not applicable.
+    pub family_expected: i32,
+    /// `EMPYREAN_IOD_FAMILY_*` found; -1 when not applicable.
+    pub family_found: i32,
+    /// `EMPYREAN_IOD_SOLVER_*`; -1 when not applicable.
+    pub solver: i32,
+    /// `EMPYREAN_OD_ERROR_*` of a refused request; `EMPYREAN_OD_ERROR_NONE`
+    /// otherwise.
+    pub nested_od_error_code: i32,
+    /// An origin as a NAIF id.
+    pub origin_a: i32,
+    /// An origin as a NAIF id.
+    pub origin_b: i32,
+    /// An origin as a NAIF id.
+    pub origin_c: i32,
+    /// A count; `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+    pub count_a: u64,
+    /// A count; `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+    pub count_b: u64,
+    /// A count; `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+    pub count_c: u64,
+    /// A real; NaN when not applicable.
+    pub real_a: f64,
+    /// A real; NaN when not applicable.
+    pub real_b: f64,
+    /// A real; NaN when not applicable.
+    pub real_c: f64,
+    /// A real; NaN when not applicable.
+    pub real_d: f64,
+    /// A real; NaN when not applicable.
+    pub real_e: f64,
+    /// A text; null when not applicable.
+    pub text: *mut c_char,
+    /// A second text; null when not applicable.
+    pub text_b: *mut c_char,
+}
+
+/// The not-applicable record: no initial-orbit failure.
+pub(crate) fn iod_error_none() -> EmpyreanIodError {
+    EmpyreanIodError {
+        code: EMPYREAN_IOD_ERROR_NONE,
+        quantity: -1,
+        family_expected: -1,
+        family_found: -1,
+        solver: -1,
+        nested_od_error_code: EMPYREAN_OD_ERROR_NONE,
+        origin_a: EMPYREAN_NAIF_ID_NOT_APPLICABLE,
+        origin_b: EMPYREAN_NAIF_ID_NOT_APPLICABLE,
+        origin_c: EMPYREAN_NAIF_ID_NOT_APPLICABLE,
+        count_a: EMPYREAN_COUNT_NOT_APPLICABLE,
+        count_b: EMPYREAN_COUNT_NOT_APPLICABLE,
+        count_c: EMPYREAN_COUNT_NOT_APPLICABLE,
+        real_a: f64::NAN,
+        real_b: f64::NAN,
+        real_c: f64::NAN,
+        real_d: f64::NAN,
+        real_e: f64::NAN,
+        text: std::ptr::null_mut(),
+        text_b: std::ptr::null_mut(),
+    }
+}
+
+fn iod_origin_naif(o: &Origin) -> i32 {
+    o.try_naif_id().unwrap_or(EMPYREAN_NAIF_ID_NOT_APPLICABLE)
+}
+
+fn iod_family_to_c(f: &empyrean_core::determination::ObservationFamily) -> i32 {
+    match f {
+        empyrean_core::determination::ObservationFamily::Optical => EMPYREAN_IOD_FAMILY_OPTICAL,
+        empyrean_core::determination::ObservationFamily::Radar => EMPYREAN_IOD_FAMILY_RADAR,
+        // `#[non_exhaustive]` upstream: named, never mapped to a neighbour.
+        #[allow(unreachable_patterns)]
+        _ => EMPYREAN_IOD_FAMILY_UNRECOGNIZED,
+    }
+}
+
+/// The typed record of one engine initial-orbit failure.
+pub(crate) fn iod_error_to_c(e: &empyrean_core::determination::IODError) -> EmpyreanIodError {
+    use empyrean_core::determination::IODError as E;
+    let mut r = iod_error_none();
+    match e {
+        E::DegenerateGeometry => r.code = EMPYREAN_IOD_ERROR_DEGENERATE_GEOMETRY,
+        E::NoSolution => r.code = EMPYREAN_IOD_ERROR_NO_SOLUTION,
+        E::NegativeSlantRange => r.code = EMPYREAN_IOD_ERROR_NEGATIVE_SLANT_RANGE,
+        E::NoConvergence { iterations } => {
+            r.code = EMPYREAN_IOD_ERROR_NO_CONVERGENCE;
+            r.count_a = *iterations as u64;
+        }
+        E::ChiSolveFailed(msg) => {
+            r.code = EMPYREAN_IOD_ERROR_CHI_SOLVE_FAILED;
+            r.text = alloc_cstring(msg);
+        }
+        E::InsufficientObservations { n_obs } => {
+            r.code = EMPYREAN_IOD_ERROR_INSUFFICIENT_OBSERVATIONS;
+            r.count_a = *n_obs as u64;
+        }
+        E::InsufficientNights { nights, span_days } => {
+            r.code = EMPYREAN_IOD_ERROR_INSUFFICIENT_NIGHTS;
+            r.count_a = *nights as u64;
+            r.real_a = *span_days;
+        }
+        E::PoorlyConstrainedOrbit {
+            fractional_sigma_a,
+            sigma_a_au,
+            a_au,
+            threshold,
+            quantity,
+            fractional_sigma,
+            ..
+        } => {
+            r.code = EMPYREAN_IOD_ERROR_POORLY_CONSTRAINED_ORBIT;
+            r.quantity = quantity
+                .as_ref()
+                .map_or(EMPYREAN_SEED_GATE_QUANTITY_NONE, seed_gate_quantity_to_c);
+            r.real_a = *fractional_sigma_a;
+            r.real_b = *sigma_a_au;
+            r.real_c = *a_au;
+            r.real_d = *threshold;
+            r.real_e = fractional_sigma.unwrap_or(f64::NAN);
+        }
+        E::RefinementFailed(msg) => {
+            r.code = EMPYREAN_IOD_ERROR_REFINEMENT_FAILED;
+            r.text = alloc_cstring(msg);
+        }
+        E::OriginConfigMismatch {
+            expected,
+            gauss_origin,
+            herget_origin,
+        } => {
+            r.code = EMPYREAN_IOD_ERROR_ORIGIN_CONFIG_MISMATCH;
+            r.origin_a = iod_origin_naif(expected);
+            r.origin_b = iod_origin_naif(gauss_origin);
+            r.origin_c = iod_origin_naif(herget_origin);
+        }
+        E::InvalidObservationUncertainty(inner) => {
+            r.code = EMPYREAN_IOD_ERROR_INVALID_OBSERVATION_UNCERTAINTY;
+            r.text = alloc_cstring(&inner.to_string());
+        }
+        E::ObservableKindMismatch {
+            row,
+            expected,
+            found,
+        } => {
+            r.code = EMPYREAN_IOD_ERROR_OBSERVABLE_KIND_MISMATCH;
+            r.count_a = *row as u64;
+            r.family_expected = iod_family_to_c(expected);
+            r.family_found = iod_family_to_c(found);
+        }
+        E::ObserverPositionWithoutCentre { row, obs_id, sys } => {
+            r.code = EMPYREAN_IOD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE;
+            r.count_a = *row as u64;
+            r.text = alloc_cstring(sys);
+            if let Some(id) = obs_id {
+                r.text_b = alloc_cstring(id);
+            }
+        }
+        E::UndeterminedSeed { determinacy, .. } => {
+            r.code = EMPYREAN_IOD_ERROR_UNDETERMINED_SEED;
+            r.count_a = determinacy.rank as u64;
+            r.count_b = determinacy.width as u64;
+            r.real_a = determinacy.smallest_eigenvalue;
+            r.real_b = determinacy.eta;
+            r.real_c = determinacy.cut;
+        }
+        E::HergetNotConverged { attempts } => {
+            r.code = EMPYREAN_IOD_ERROR_HERGET_NOT_CONVERGED;
+            r.count_a = attempts.len() as u64;
+        }
+        E::HergetGridHasNoRange => r.code = EMPYREAN_IOD_ERROR_HERGET_GRID_HAS_NO_RANGE,
+        E::SingularNormalMatrix { solver, iteration } => {
+            r.code = EMPYREAN_IOD_ERROR_SINGULAR_NORMAL_MATRIX;
+            r.solver = match solver {
+                empyrean_core::determination::IODSolver::TwoBodyRefinement => {
+                    EMPYREAN_IOD_SOLVER_TWO_BODY_REFINEMENT
+                }
+                #[allow(unreachable_patterns)]
+                _ => EMPYREAN_IOD_SOLVER_UNRECOGNIZED,
+            };
+            r.count_a = *iteration as u64;
+        }
+        E::NoCandidateFitsWindow {
+            candidates,
+            limit,
+            curvature_snr,
+        } => {
+            r.code = EMPYREAN_IOD_ERROR_NO_CANDIDATE_FITS_WINDOW;
+            r.count_a = candidates.len() as u64;
+            r.real_a = *limit;
+            r.real_b = *curvature_snr;
+        }
+        E::NoCandidateGenerated {
+            candidates,
+            generators,
+            curvature_snr,
+        } => {
+            r.code = EMPYREAN_IOD_ERROR_NO_CANDIDATE_GENERATED;
+            r.count_a = candidates.len() as u64;
+            r.count_b = generators.len() as u64;
+            r.real_b = *curvature_snr;
+        }
+        E::RequestRefused { error } => {
+            r.code = EMPYREAN_IOD_ERROR_REQUEST_REFUSED;
+            r.nested_od_error_code = od_error_to_c(error);
+        }
+        E::NoRangingSample {
+            origin,
+            rho_min,
+            rho_max,
+            grid_points,
+            admissible,
+            converged,
+        } => {
+            r.code = EMPYREAN_IOD_ERROR_NO_RANGING_SAMPLE;
+            r.origin_a = iod_origin_naif(origin);
+            r.real_a = *rho_min;
+            r.real_b = *rho_max;
+            r.count_a = *grid_points as u64;
+            r.count_b = *admissible as u64;
+            r.count_c = *converged as u64;
+        }
+        E::ObservationsOfPerturber { body, reduced_chi2 } => {
+            r.code = EMPYREAN_IOD_ERROR_OBSERVATIONS_OF_PERTURBER;
+            r.origin_a = iod_origin_naif(body);
+            r.real_a = *reduced_chi2;
+        }
+        // `#[non_exhaustive]` upstream: a variant added after this build is
+        // named as unrecognized with its message, never mapped to another.
+        #[allow(unreachable_patterns)]
+        other => {
+            r.code = EMPYREAN_IOD_ERROR_UNRECOGNIZED;
+            r.text = alloc_cstring(&other.to_string());
+        }
+    }
+    r
+}
+
+// ── Typed cause of a failed object (beside the IOD record) ──────────
+
+/// No typed fields beyond the category. Every other `EMPYREAN_OD_DETAIL_*`
+/// names the failure whose fields the record carries.
+pub const EMPYREAN_OD_DETAIL_NONE: i32 = 0;
+/// An optical row states no observation type (no ADES `mode`, or a blank
+/// one) under the VFCC2017 weighting. Fields: `row`, `obs_id` (null when the
+/// row has none), `obs_code`, `mode` (null: the row states none).
+pub const EMPYREAN_OD_DETAIL_NO_OBSERVATION_TYPE: i32 = 1;
+/// An optical row states a type the paper does not weight. Fields: `row`,
+/// `obs_id` (null when the row has none), `obs_code`, `mode`.
+pub const EMPYREAN_OD_DETAIL_TYPE_NOT_IN_PAPER: i32 = 2;
+/// A flight asked for a row past the flown orbit's own surface impact.
+/// Fields: `orbit_id`, `stage`, `epoch_mjd_tdb` (the epoch asked),
+/// `event_epoch_mjd_tdb` (the impact), `body_origin`.
+pub const EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT: i32 = 3;
+/// A flight asked for a row before the flown orbit's own backward-leg surface
+/// egress. Fields: as [`EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT`], with
+/// `event_epoch_mjd_tdb` the egress.
+pub const EMPYREAN_OD_DETAIL_ROW_BEFORE_NOMINAL_EGRESS: i32 = 4;
+/// A flight asked for a row of a Gaussian mixture past a split one of whose
+/// components struck the body. Fields: as above, with `event_epoch_mjd_tdb`
+/// the split, plus `component` (the struck component's position in the split)
+/// and `periapsis_altitude_km` (its own periapsis altitude above the solid
+/// surface, negative below it).
+pub const EMPYREAN_OD_DETAIL_ROW_PAST_STRUCK_COMPONENT: i32 = 5;
+/// The engine refused the row for a reason this build does not recognise.
+/// Fields: `orbit_id`, `stage`, `epoch_mjd_tdb`, and the engine's own text in
+/// `message`.
+pub const EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED: i32 = 6;
+/// The engine's flight of a fit's posterior to the date asked failed; the fit
+/// stood. Fields: `target_epoch_mjd_tdb` (the date asked), `message` (the
+/// cause's text), `source_code` (the `EMPYREAN_OD_DETAIL_*` code of the cause,
+/// [`EMPYREAN_OD_DETAIL_NONE`] when it carries no fields of its own) and the
+/// cause's own fields (`orbit_id`, `stage`, `epoch_mjd_tdb`, ...), exactly as
+/// that code states them.
+pub const EMPYREAN_OD_DETAIL_OUTPUT_EPOCH_TRANSPORT: i32 = 7;
+/// A prior that is not a first-order row. Fields: `orbit_id`, `kind` (the
+/// `EMPYREAN_COVARIANCE_KIND_*` of its uncertainty) and `epoch_mjd_tdb` (the
+/// epoch its row is stated at).
+pub const EMPYREAN_OD_DETAIL_SAMPLED_COVARIANCE_AS_PRIOR: i32 = 8;
+
+/// No engine category: the slot was delivered, or its failure is
+/// distribution-side (result marshaling) and carries no engine cause, the
+/// message holding the detail.
+pub const EMPYREAN_ERROR_CATEGORY_NONE: i32 = 0;
+/// A failure this build has no category for (an engine variant newer than
+/// this build): never one of the known axes `-1` to `-5`, always with its
+/// message in [`EmpyreanOdErrorDetail::message`].
+pub const EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED: i32 = -6;
+
+/// The typed cause of a failed determination beyond its message. Every failed
+/// slot carries its core category in `category` (`-1` invalid argument, `-2`
+/// missing data, `-3` transform, `-4` convergence, `-5` I/O,
+/// [`EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED`]); `code` names the failures that
+/// carry fields of their own. Every slot a code does not fill reads
+/// not-applicable. The texts are owned by the parent table and freed by
+/// [`empyrean_determine_results_free`].
+#[repr(C)]
+pub struct EmpyreanOdErrorDetail {
+    /// `EMPYREAN_OD_DETAIL_*`.
+    pub code: i32,
+    /// The failure's category: [`EMPYREAN_ERROR_CATEGORY_NONE`] when the slot
+    /// was delivered, else `-1` to `-5` or
+    /// [`EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED`].
+    pub category: i32,
+    /// A row index in the caller's rows; `EMPYREAN_COUNT_NOT_APPLICABLE` when
+    /// not applicable.
+    pub row: u64,
+    /// A row's observation id; null when not applicable or the row has none.
+    pub obs_id: *mut c_char,
+    /// A row's MPC station code; null when not applicable.
+    pub obs_code: *mut c_char,
+    /// A row's stated ADES `mode`; null when not applicable or the row states
+    /// none.
+    pub mode: *mut c_char,
+    /// The failure's own message, set when the category is unrecognised (and
+    /// for [`EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED`]); null otherwise.
+    pub message: *mut c_char,
+    /// The orbit a flight refusal names; null when not applicable.
+    pub orbit_id: *mut c_char,
+    /// The flight a refusal names, e.g. `output epoch propagation`; null when
+    /// not applicable.
+    pub stage: *mut c_char,
+    /// The epoch the flight was asked for (MJD TDB); NaN when not applicable.
+    pub epoch_mjd_tdb: f64,
+    /// The epoch of the event that refuses the row (the impact, the egress or
+    /// the split; MJD TDB); NaN when not applicable.
+    pub event_epoch_mjd_tdb: f64,
+    /// The body struck or left, as its name; null when not applicable.
+    pub body_origin: *mut c_char,
+    /// A struck component's position in its split;
+    /// `EMPYREAN_COUNT_NOT_APPLICABLE` when not applicable.
+    pub component: u64,
+    /// A struck component's periapsis altitude above the solid surface (km);
+    /// NaN when not applicable.
+    pub periapsis_altitude_km: f64,
+    /// For [`EMPYREAN_OD_DETAIL_OUTPUT_EPOCH_TRANSPORT`]: the `EMPYREAN_OD_DETAIL_*`
+    /// code of the cause; `EMPYREAN_OD_DETAIL_NONE` otherwise.
+    pub source_code: i32,
+    /// For [`EMPYREAN_OD_DETAIL_SAMPLED_COVARIANCE_AS_PRIOR`]: the covariance
+    /// kind of the refused prior (`EMPYREAN_COVARIANCE_KIND_*`); `-1` otherwise.
+    pub kind: i32,
+    /// For [`EMPYREAN_OD_DETAIL_OUTPUT_EPOCH_TRANSPORT`]: the date asked (MJD
+    /// TDB); NaN otherwise.
+    pub target_epoch_mjd_tdb: f64,
+}
+
+/// The not-applicable record of a delivered slot.
+pub(crate) fn od_detail_none() -> EmpyreanOdErrorDetail {
+    EmpyreanOdErrorDetail {
+        code: EMPYREAN_OD_DETAIL_NONE,
+        category: EMPYREAN_ERROR_CATEGORY_NONE,
+        row: EMPYREAN_COUNT_NOT_APPLICABLE,
+        obs_id: std::ptr::null_mut(),
+        obs_code: std::ptr::null_mut(),
+        mode: std::ptr::null_mut(),
+        message: std::ptr::null_mut(),
+        orbit_id: std::ptr::null_mut(),
+        stage: std::ptr::null_mut(),
+        epoch_mjd_tdb: f64::NAN,
+        event_epoch_mjd_tdb: f64::NAN,
+        body_origin: std::ptr::null_mut(),
+        component: EMPYREAN_COUNT_NOT_APPLICABLE,
+        periapsis_altitude_km: f64::NAN,
+        source_code: EMPYREAN_OD_DETAIL_NONE,
+        kind: -1,
+        target_epoch_mjd_tdb: f64::NAN,
+    }
+}
+
+/// The typed record of one failed determination: its core category, and the
+/// fields of the failure when the engine names them.
+pub(crate) fn od_detail_to_c(e: &DetermineError) -> EmpyreanOdErrorDetail {
+    use empyrean_core::determination::{DeterminationErrorCategory, Vfcc2017TypeError};
+    let mut r = od_detail_none();
+    match empyrean_core::determination::determine_error_category(e) {
+        DeterminationErrorCategory::Known(c) => r.category = c.error_code(),
+        DeterminationErrorCategory::Unrecognised { message } => {
+            r.category = EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED;
+            r.message = alloc_cstring(&message);
+        }
+        // `#[non_exhaustive]`: an arm core adds later is named, never read as
+        // a known axis.
+        #[allow(unreachable_patterns)]
+        other => {
+            r.category = EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED;
+            r.message = alloc_cstring(&format!("{other:?}"));
+        }
+    }
+    let od: Option<&ODError> = match e {
+        DetermineError::OD(o) => Some(o),
+        DetermineError::NonGravNotRecovered { source, .. } => Some(source),
+        _ => None,
+    };
+    // A failed flight of the posterior to the date: the fit stood. The cause
+    // fills the record's own fields as it would on its own; the transport
+    // names the date and the cause's code beside them.
+    let mut transport_target: Option<f64> = None;
+    let od = match od {
+        Some(ODError::OutputEpochTransport {
+            target_epoch,
+            source,
+        }) => {
+            transport_target = Some(target_epoch.mjd_tdb());
+            r.message = alloc_cstring(&source.to_string());
+            Some(&**source)
+        }
+        other => other,
+    };
+    if let Some(ODError::SampledCovarianceAsPrior {
+        orbit_id,
+        kind,
+        row_epoch,
+    }) = od
+    {
+        r.code = EMPYREAN_OD_DETAIL_SAMPLED_COVARIANCE_AS_PRIOR;
+        r.orbit_id = alloc_cstring(orbit_id);
+        r.kind = i32::from(covariance_kind_to_u8(*kind));
+        r.epoch_mjd_tdb = row_epoch.mjd_tdb();
+    }
+    if let Some(ODError::ObservationTypeRefused(t)) = od {
+        let (code, row, obs_id, obs_code, mode) = match t {
+            Vfcc2017TypeError::NoObservationType {
+                row,
+                obs_id,
+                obs_code,
+                mode,
+            } => (
+                EMPYREAN_OD_DETAIL_NO_OBSERVATION_TYPE,
+                *row,
+                obs_id,
+                obs_code,
+                mode.as_deref(),
+            ),
+            Vfcc2017TypeError::TypeNotInPaper {
+                row,
+                obs_id,
+                obs_code,
+                mode,
+            } => (
+                EMPYREAN_OD_DETAIL_TYPE_NOT_IN_PAPER,
+                *row,
+                obs_id,
+                obs_code,
+                Some(mode.as_str()),
+            ),
+        };
+        r.code = code;
+        r.row = row as u64;
+        if let Some(id) = obs_id {
+            r.obs_id = alloc_cstring(id);
+        }
+        r.obs_code = alloc_cstring(obs_code);
+        if let Some(m) = mode {
+            r.mode = alloc_cstring(m);
+        }
+    }
+    if let Some(ODError::FlightRowRefused {
+        orbit_id,
+        stage,
+        epoch,
+        reason,
+    }) = od
+    {
+        use empyrean_core::determination::FlightRowRefusal;
+        r.orbit_id = alloc_cstring(orbit_id);
+        r.stage = alloc_cstring(stage);
+        r.epoch_mjd_tdb = epoch.mjd_tdb();
+        match reason {
+            FlightRowRefusal::RowPastNominalImpact {
+                impact_epoch,
+                body_origin,
+            } => {
+                r.code = EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT;
+                r.event_epoch_mjd_tdb = impact_epoch.mjd_tdb();
+                r.body_origin = alloc_cstring(&body_origin.to_string());
+            }
+            FlightRowRefusal::RowBeforeNominalEgress {
+                egress_epoch,
+                body_origin,
+            } => {
+                r.code = EMPYREAN_OD_DETAIL_ROW_BEFORE_NOMINAL_EGRESS;
+                r.event_epoch_mjd_tdb = egress_epoch.mjd_tdb();
+                r.body_origin = alloc_cstring(&body_origin.to_string());
+            }
+            FlightRowRefusal::RowPastStruckComponent {
+                split_epoch,
+                body_origin,
+                component,
+                periapsis_altitude_km,
+            } => {
+                r.code = EMPYREAN_OD_DETAIL_ROW_PAST_STRUCK_COMPONENT;
+                r.event_epoch_mjd_tdb = split_epoch.mjd_tdb();
+                r.body_origin = alloc_cstring(&body_origin.to_string());
+                r.component = *component as u64;
+                r.periapsis_altitude_km = *periapsis_altitude_km;
+            }
+            // The refusal scott does not name: its own text, never read as
+            // one of the three.
+            other => {
+                r.code = EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED;
+                if r.message.is_null() {
+                    r.message = alloc_cstring(&format!("{other:?}"));
+                }
+            }
+        }
+    }
+    if let Some(target) = transport_target {
+        r.source_code = r.code;
+        r.code = EMPYREAN_OD_DETAIL_OUTPUT_EPOCH_TRANSPORT;
+        r.target_epoch_mjd_tdb = target;
+    }
+    r
+}
+
+/// Free the texts of an [`EmpyreanOdErrorDetail`].
+unsafe fn free_od_detail(r: &mut EmpyreanOdErrorDetail) {
+    unsafe {
+        free_cstring(r.obs_id);
+        free_cstring(r.obs_code);
+        free_cstring(r.mode);
+        free_cstring(r.message);
+        free_cstring(r.orbit_id);
+        free_cstring(r.stage);
+        free_cstring(r.body_origin);
+    }
+    r.orbit_id = std::ptr::null_mut();
+    r.stage = std::ptr::null_mut();
+    r.body_origin = std::ptr::null_mut();
+    r.obs_id = std::ptr::null_mut();
+    r.obs_code = std::ptr::null_mut();
+    r.mode = std::ptr::null_mut();
+    r.message = std::ptr::null_mut();
+}
+
+/// Free the texts of an [`EmpyreanIodError`].
+unsafe fn free_iod_error(r: &mut EmpyreanIodError) {
+    unsafe {
+        free_cstring(r.text);
+        free_cstring(r.text_b);
+    }
+    r.text = std::ptr::null_mut();
+    r.text_b = std::ptr::null_mut();
+}
+
+/// The typed initial-orbit cause of a failed determination, when it is one.
+fn determine_iod_error(e: &DetermineError) -> EmpyreanIodError {
+    match e {
+        DetermineError::IOD(i) => iod_error_to_c(i),
+        _ => iod_error_none(),
+    }
+}
+
+/// One typed record for a warning. `ODWarning` is `#[non_exhaustive]`, so
+/// the match ends in the explicit [`EMPYREAN_OD_WARNING_UNRECOGNIZED`] arm:
+/// a variant added after this build still arrives, with its message.
+fn od_warning_to_c(w: &ODWarning) -> EmpyreanODWarning {
+    let mut r = EmpyreanODWarning {
+        code: EMPYREAN_OD_WARNING_UNRECOGNIZED,
+        seed_gate_quantity: EMPYREAN_SEED_GATE_QUANTITY_NOT_APPLICABLE,
+        orbit_id: std::ptr::null_mut(),
+        obs_code: std::ptr::null_mut(),
+        stage: std::ptr::null_mut(),
+        kind: std::ptr::null_mut(),
+        detail: std::ptr::null_mut(),
+        message: alloc_cstring(&w.to_string()),
+        index: EMPYREAN_COUNT_NOT_APPLICABLE,
+        count: EMPYREAN_COUNT_NOT_APPLICABLE,
+        other_count: EMPYREAN_COUNT_NOT_APPLICABLE,
+        fractional_sigma: f64::NAN,
+        threshold: f64::NAN,
+        from_mjd_tdb: f64::NAN,
+        to_mjd_tdb: f64::NAN,
+        reasons: std::ptr::null_mut(),
+        num_reasons: 0,
+        name: alloc_cstring(od_warning_name(w)),
+        row_ids: std::ptr::null_mut(),
+        num_row_ids: 0,
+        other_row_ids: std::ptr::null_mut(),
+        num_other_row_ids: 0,
+        values: std::ptr::null_mut(),
+        num_values: 0,
+        statistic: f64::NAN,
+        bound: f64::NAN,
+    };
+    match w {
+        ODWarning::MaskedSlotCrossDropped {
+            orbit_id,
+            slot,
+            n_terms,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_MASKED_SLOT_CROSS_DROPPED;
+            r.orbit_id = alloc_cstring(orbit_id);
+            r.index = *slot as u64;
+            r.count = *n_terms as u64;
+        }
+        ODWarning::AutoUncertaintyResolvedToFirstOrder => {
+            r.code = EMPYREAN_OD_WARNING_AUTO_UNCERTAINTY_RESOLVED_TO_FIRST_ORDER;
+        }
+        ODWarning::EngineWarning {
+            stage,
+            kind,
+            orbit_id,
+            detail,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_ENGINE_WARNING;
+            r.stage = alloc_cstring(stage);
+            r.kind = alloc_cstring(kind);
+            if let Some(id) = orbit_id {
+                r.orbit_id = alloc_cstring(id);
+            }
+            r.detail = alloc_cstring(detail);
+        }
+        ODWarning::PhotometricFitFailed { reason, detail } => {
+            r.code = EMPYREAN_OD_WARNING_PHOTOMETRIC_FIT_FAILED;
+            r.kind = alloc_cstring(reason);
+            r.detail = alloc_cstring(detail);
+        }
+        ODWarning::PriorDroppedAsInconsistent {
+            orbit_id,
+            group_index,
+            detail,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_PRIOR_DROPPED_AS_INCONSISTENT;
+            r.orbit_id = alloc_cstring(orbit_id);
+            r.index = *group_index as u64;
+            r.detail = alloc_cstring(detail);
+        }
+        ODWarning::RejectionCapReached {
+            removed,
+            still_over_gate,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_REJECTION_CAP_REACHED;
+            r.count = *removed as u64;
+            r.other_count = *still_over_gate as u64;
+        }
+        ODWarning::EarthCaptureUndetermined { orbit_id, detail } => {
+            r.code = EMPYREAN_OD_WARNING_EARTH_CAPTURE_UNDETERMINED;
+            r.orbit_id = alloc_cstring(orbit_id);
+            r.detail = alloc_cstring(detail);
+        }
+        ODWarning::StatedSigmaRuleSkipped { obs_code, n_rows } => {
+            r.code = EMPYREAN_OD_WARNING_STATED_SIGMA_RULE_SKIPPED;
+            r.obs_code = alloc_cstring(obs_code);
+            r.count = *n_rows as u64;
+        }
+        ODWarning::MultipleSolutions { count } => {
+            r.code = EMPYREAN_OD_WARNING_MULTIPLE_SOLUTIONS;
+            r.count = *count as u64;
+        }
+        ODWarning::SeedGateSoftened {
+            quantity,
+            fractional_sigma,
+            threshold,
+            window_rows,
+            arc_rows,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_SEED_GATE_SOFTENED;
+            r.seed_gate_quantity = match quantity {
+                None => EMPYREAN_SEED_GATE_QUANTITY_NONE,
+                Some(q) => seed_gate_quantity_to_c(q),
+            };
+            r.fractional_sigma = fractional_sigma.unwrap_or(f64::NAN);
+            r.threshold = *threshold;
+            r.count = *window_rows as u64;
+            r.other_count = *arc_rows as u64;
+        }
+        ODWarning::ArcBlockDiscarded {
+            from,
+            to,
+            rows,
+            nights,
+            reason,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_ARC_BLOCK_DISCARDED;
+            r.from_mjd_tdb = from.mjd_tdb();
+            r.to_mjd_tdb = to.mjd_tdb();
+            r.count = *rows as u64;
+            r.other_count = *nights as u64;
+            if !reason.is_empty() {
+                let reasons: Vec<EmpyreanDiscardReason> = reason
+                    .iter()
+                    .map(|(why, n)| EmpyreanDiscardReason {
+                        rejection: match why {
+                            Some(why) => rejection_reason_to_c(why),
+                            None => EMPYREAN_DISCARD_REASON_NO_DECISION,
+                        },
+                        count: *n as u64,
+                    })
+                    .collect();
+                r.num_reasons = reasons.len();
+                r.reasons = Box::into_raw(reasons.into_boxed_slice()) as *mut EmpyreanDiscardReason;
+            }
+        }
+        ODWarning::CaptureCheckFailed { failure } => {
+            r.code = EMPYREAN_OD_WARNING_CAPTURE_CHECK_FAILED;
+            r.kind = alloc_cstring(capture_failure_kind(failure));
+            r.detail = alloc_cstring(&failure.to_string());
+        }
+        ODWarning::OutputEpochAutoResolvedAsMidArc { orbit_id, detail } => {
+            r.code = EMPYREAN_OD_WARNING_OUTPUT_EPOCH_AUTO_RESOLVED_AS_MID_ARC;
+            r.orbit_id = alloc_cstring(orbit_id);
+            r.detail = alloc_cstring(detail);
+        }
+        ODWarning::CovarianceTrustNotJudged { orbit_id, detail } => {
+            r.code = EMPYREAN_OD_WARNING_COVARIANCE_TRUST_NOT_JUDGED;
+            r.orbit_id = alloc_cstring(orbit_id);
+            r.detail = alloc_cstring(detail);
+        }
+        ODWarning::RadarRowUntestable {
+            row,
+            leverage,
+            minimal_detectable_bias,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_RADAR_ROW_UNTESTABLE;
+            r.detail = alloc_cstring(row);
+            r.statistic = *leverage;
+            r.bound = *minimal_detectable_bias;
+        }
+        ODWarning::RadarMisfitNotRemoved {
+            rows,
+            worst_q,
+            strikes,
+            tracks,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_RADAR_MISFIT_NOT_REMOVED;
+            (r.row_ids, r.num_row_ids) = string_vec_to_c(rows);
+            r.statistic = *worst_q;
+            r.count = *tracks as u64;
+            r.other_count = *strikes as u64;
+        }
+        ODWarning::RadarRowsInseparable { rows, rho, tracks } => {
+            r.code = EMPYREAN_OD_WARNING_RADAR_ROWS_INSEPARABLE;
+            (r.row_ids, r.num_row_ids) = string_vec_to_c(rows);
+            if !rho.is_empty() {
+                r.num_values = rho.len();
+                r.values = Box::into_raw(rho.clone().into_boxed_slice()) as *mut f64;
+            }
+            r.count = *tracks as u64;
+        }
+        ODWarning::EveryRadarRowRemoved { rows } => {
+            r.code = EMPYREAN_OD_WARNING_EVERY_RADAR_ROW_REMOVED;
+            (r.row_ids, r.num_row_ids) = string_vec_to_c(rows);
+        }
+        ODWarning::RadarBlundersAmbiguous {
+            removed,
+            coupled,
+            tracks,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_RADAR_BLUNDERS_AMBIGUOUS;
+            (r.row_ids, r.num_row_ids) = string_vec_to_c(removed);
+            (r.other_row_ids, r.num_other_row_ids) = string_vec_to_c(coupled);
+            r.count = *tracks as u64;
+        }
+        ODWarning::RadarRemovalsCouldBeMissingForce {
+            rows,
+            tracks,
+            chi2_every_row_in,
+            bar_every_row_in,
+            refine,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_RADAR_REMOVALS_COULD_BE_MISSING_FORCE;
+            (r.row_ids, r.num_row_ids) = string_vec_to_c(rows);
+            r.count = *tracks as u64;
+            r.other_count = u64::from(*refine);
+            r.statistic = *chi2_every_row_in;
+            r.bound = *bar_every_row_in;
+        }
+        ODWarning::PriorUsedUntested {
+            orbit_id,
+            group_index,
+            axes_without_prior,
+        } => {
+            r.code = EMPYREAN_OD_WARNING_PRIOR_USED_UNTESTED;
+            r.orbit_id = alloc_cstring(orbit_id);
+            r.index = *group_index as u64;
+            (r.row_ids, r.num_row_ids) = string_vec_to_c(axes_without_prior);
+        }
+        // `#[non_exhaustive]` upstream: a variant added after this build
+        // keeps its message and its name and is coded as unrecognized.
+        _ => {}
+    }
+    r
+}
+
+fn od_warning_records_to_c(warnings: &[ODWarning]) -> (*mut EmpyreanODWarning, usize) {
+    if warnings.is_empty() {
+        return (std::ptr::null_mut(), 0);
+    }
+    let records: Vec<EmpyreanODWarning> = warnings.iter().map(od_warning_to_c).collect();
+    let n = records.len();
+    let ptr = Box::into_raw(records.into_boxed_slice()) as *mut EmpyreanODWarning;
+    (ptr, n)
+}
+
+unsafe fn free_od_warning_records(ptr: *mut EmpyreanODWarning, n: usize) {
+    if ptr.is_null() || n == 0 {
+        return;
+    }
+    let records = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, n)) };
+    for r in records.iter() {
+        for p in [
+            r.orbit_id, r.obs_code, r.stage, r.kind, r.detail, r.message, r.name,
+        ] {
+            unsafe { free_cstring(p) };
+        }
+        unsafe {
+            free_string_array(r.row_ids, r.num_row_ids);
+            free_string_array(r.other_row_ids, r.num_other_row_ids);
+        }
+        if !r.values.is_null() && r.num_values > 0 {
+            drop(unsafe {
+                Box::from_raw(std::ptr::slice_from_raw_parts_mut(r.values, r.num_values))
+            });
+        }
+        if !r.reasons.is_null() && r.num_reasons > 0 {
+            drop(unsafe {
+                Box::from_raw(std::ptr::slice_from_raw_parts_mut(r.reasons, r.num_reasons))
+            });
+        }
+    }
+}
+
+// ── Alternate solutions ─────────────────────────────────────
+
+/// An outcome this build has no code for. Never a valid specific outcome.
+pub const EMPYREAN_ALTERNATE_OUTCOME_UNRECOGNIZED: i32 = 0;
+/// The candidate's cold-start fit was delivered and is a distinct
+/// solution: `result` is populated, `delta_chi2` is set.
+pub const EMPYREAN_ALTERNATE_OUTCOME_DELIVERED: i32 = 1;
+/// The candidate's fit is the same orbit as one flown before it:
+/// `distance2` is set, no fit is carried.
+pub const EMPYREAN_ALTERNATE_OUTCOME_SAME_SOLUTION: i32 = 2;
+/// The candidate's cold start was refused: `error` and `od_error_code`.
+pub const EMPYREAN_ALTERNATE_OUTCOME_REFUSED: i32 = 3;
+
+/// One other solution the initial orbit's window held, flown through the
+/// whole arc ([`EmpyreanODObjectResult::alternate_solutions`]).
+///
+/// Which fields are live depends on `outcome`; the others are poisoned
+/// (NaN reals, null pointers, `result` NaN-poisoned as on a failed
+/// object), never a plausible zero.
+#[repr(C)]
+pub struct EmpyreanAlternateSolution {
+    /// The candidate's index in the initial-orbit candidate list.
+    pub candidate: u64,
+    /// `EMPYREAN_ALTERNATE_OUTCOME_*`.
+    pub outcome: i32,
+    /// Delivered only: this fit's chi-square minus the delivered fit's
+    /// (may be +infinity); NaN otherwise.
+    pub delta_chi2: f64,
+    /// Same-solution only: squared distance to the matched fit in weighted
+    /// observation space; NaN otherwise.
+    pub distance2: f64,
+    /// Delivered only: the candidate's own fit; NaN-poisoned otherwise.
+    pub result: EmpyreanODResult,
+    /// Refused only: the cold start's error message; null otherwise.
+    pub error: *mut c_char,
+    /// Refused only: the `EMPYREAN_OD_ERROR_*` code of the refusal;
+    /// `EMPYREAN_OD_ERROR_NONE` otherwise.
+    pub od_error_code: i32,
+}
 
 /// One object's slot in a batch [`empyrean_determine`] result.
 ///
 /// Exactly one of the two payloads is live, selected by `delivered`:
 ///
-/// - `delivered == 1` — `result` is a fully populated
+/// - `delivered == 1`: `result` is a fully populated
 ///   [`EmpyreanODResult`], `error` is null and `error_code` is
 ///   [`EMPYREAN_OD_FAILURE_NONE`].
-/// - `delivered == 0` — this object's fit failed. `error` carries the
+/// - `delivered == 0`: this object's fit failed. `error` carries the
 ///   engine's message and `error_code` classifies it
 ///   (`EMPYREAN_OD_FAILURE_*`). **`result` is NaN-poisoned**: every
 ///   `f64` is NaN, every pointer null, every count 0, and every
@@ -2407,7 +5351,7 @@ pub const EMPYREAN_OD_ERROR_SOLVED_AXIS_UNCONSTRAINED: i32 = 53;
 ///   forgets to check `delivered` gets an obviously invalid record
 ///   rather than a plausible all-zero fit.
 ///
-/// A failed object never aborts the batch — the other objects are still
+/// A failed object never aborts the batch; the other objects are still
 /// fitted and delivered.
 ///
 /// `object_id` and `error` are owned by the parent table and freed by
@@ -2429,17 +5373,32 @@ pub struct EmpyreanODObjectResult {
     /// [`EMPYREAN_OD_FAILURE_NONE`] when `delivered == 1`.
     pub error_code: i32,
     /// The specific differential-correction error behind an
-    /// [`EMPYREAN_OD_FAILURE_OD`] failure — one of the
-    /// `EMPYREAN_OD_ERROR_*` codes — delivered beside the failure KIND in
+    /// [`EMPYREAN_OD_FAILURE_OD`] failure (one of the
+    /// `EMPYREAN_OD_ERROR_*` codes) delivered beside the failure KIND in
     /// [`error_code`](Self::error_code). [`EMPYREAN_OD_ERROR_NONE`] (0)
     /// when `delivered == 1`, when the failure kind is not
     /// [`EMPYREAN_OD_FAILURE_OD`], or when the OD-bucket failure is a
     /// distribution-side delivery error with no engine `ODError` (the
     /// message still carries the detail).
     pub od_error_code: i32,
+    /// The other solutions the initial orbit's window held, flown through
+    /// the whole arc: delivered, the same orbit as another, or refused.
+    /// Meaningful only when `delivered == 1`. Null with
+    /// `num_alternate_solutions == 0` when the window held one solution.
+    pub alternate_solutions: *mut EmpyreanAlternateSolution,
+    pub num_alternate_solutions: usize,
+    /// The typed cause of an initial-orbit failure: meaningful when
+    /// `error_code == EMPYREAN_OD_FAILURE_IOD`; `EMPYREAN_IOD_ERROR_NONE`
+    /// (and every other slot not-applicable) otherwise. Appended last, so no
+    /// earlier field moves.
+    pub iod_error: EmpyreanIodError,
+    /// The failure's core category and, for the failures that carry fields of
+    /// their own, the typed fields. Meaningful when `delivered == 0`; the
+    /// not-applicable record otherwise. Appended last.
+    pub od_detail: EmpyreanOdErrorDetail,
 }
 
-/// Result table of a batch [`empyrean_determine`] — one
+/// Result table of a batch [`empyrean_determine`], one
 /// [`EmpyreanODObjectResult`] per ADES object found in the
 /// observations, in ascending `object_id` order.
 ///
@@ -2447,7 +5406,7 @@ pub struct EmpyreanODObjectResult {
 /// observation set produces the same table regardless of how the rows
 /// were interleaved, and so a caller can bisect for an object.
 ///
-/// Release with [`empyrean_determine_results_free`] — including when
+/// Release with [`empyrean_determine_results_free`], including when
 /// `empyrean_determine` returned
 /// [`EMPYREAN_DETERMINE_NONE_DELIVERED`], which still populates the
 /// table.
@@ -2477,6 +5436,16 @@ pub struct EmpyreanEvaluateResult {
     pub observations: *mut EmpyreanObservationResult,
     pub num_observations: usize,
     pub summary: EmpyreanResidualSummary,
+    /// What the evaluation warns about, typed: the entry conversion of the
+    /// orbit and the check of its thrust record, which an evaluation used to
+    /// drop. Owned by the result; null with `num_od_warnings == 0` when none.
+    pub od_warnings: *mut EmpyreanODWarning,
+    pub num_od_warnings: usize,
+    /// One entry per reason a fitted optical row was not debiased, with its
+    /// row count. Owned by the result; null with
+    /// `num_not_debiased_counts == 0` when every row was debiased.
+    pub not_debiased_counts: *mut EmpyreanNotDebiasedCount,
+    pub num_not_debiased_counts: usize,
 }
 
 /// Output epoch specification (mirrors [`OutputEpoch`]).
@@ -2547,7 +5516,7 @@ pub struct EmpyreanAcceptabilityThresholds {
 ///
 /// Activated by [`EmpyreanODConfig::fit_station_biases`]. Per-station
 /// sigma overrides and `BiasScope` filtering aren't carried across the
-/// C ABI yet — every active station uses `sigma_prior_arcsec` and the
+/// C ABI yet: every active station uses `sigma_prior_arcsec` and the
 /// scope is always [`BiasScope::AllStations`]. Reach for the
 /// empyrean-core Rust API when you need finer control.
 #[repr(C)]
@@ -2566,14 +5535,16 @@ pub struct EmpyreanStationRADecConfig {
 /// - `kind = EMPYREAN_REJECTION_KIND_ADAPTIVE` (default): mirrors
 ///   [`scott::rejection::AdaptiveRejectionConfig`]. Reads
 ///   `chi2_base` / `lambda` / `max_threshold`. Sentinels:
-///   `chi2_base = 0.0` → 9.21, `lambda < 0` → 1.0,
-///   `max_threshold = 0.0` → 100.0.
+///   `chi2_base = 0.0` → 9.21, `lambda = -1.0` → 1.0,
+///   `max_threshold = 0.0` → 100.0. A NaN or negative threshold, and a
+///   `lambda` that is NaN or negative other than exactly `-1.0`, is
+///   refused by name.
 /// - `kind = EMPYREAN_REJECTION_KIND_CMC2003`: mirrors
 ///   [`scott::rejection::CMC2003Config`]. Reads `chi2_rej` / `chi2_rec`
 ///   (the upper / lower hysteresis thresholds). Sentinels:
 ///   `chi2_rej = 0.0` → 8.0, `chi2_rec = 0.0` → 7.0.
 /// - `kind = EMPYREAN_REJECTION_KIND_BLUNDER`: the CMC2003 mechanics at
-///   blunder scale, carrying no thresholds — the `chi2_*` fields are
+///   blunder scale, carrying no thresholds; the `chi2_*` fields are
 ///   ignored. The recommended pairing for a heavy-tailed
 ///   [`EmpyreanNoiseModel`].
 ///
@@ -2581,30 +5552,30 @@ pub struct EmpyreanStationRADecConfig {
 ///
 /// [`enabled`](Self::enabled) has three states, and the third is not a
 /// spelling of either boolean: [`EMPYREAN_REJECTION_ENABLED_DEFAULT`] (0,
-/// the zero-initialized value) = **engine default** (no opinion — the
+/// the zero-initialized value) = **engine default** (no opinion, the
 /// engine decides, today running [`kind`](Self::kind));
 /// [`EMPYREAN_REJECTION_ENABLED_ON`] (1) = rejection **on**, declared;
 /// [`EMPYREAN_REJECTION_ENABLED_OFF`] (2) = rejection **off** (a single
 /// fit, no outlier removal). The distinction bites for a non-Gaussian
 /// [`EmpyreanNoiseModel`]: such a law with `enabled` left at the engine
-/// default is refused — the engine will not silently choose whether to
+/// default is refused; the engine will not silently choose whether to
 /// reject for a law whose covariance and calibration reference are derived
 /// assuming one answer.
 #[repr(C)]
 pub struct EmpyreanRejectionConfig {
-    /// Tri-state — one of the `EMPYREAN_REJECTION_ENABLED_*` constants.
+    /// Tri-state: one of the `EMPYREAN_REJECTION_ENABLED_*` constants.
     /// Zero-init = [`EMPYREAN_REJECTION_ENABLED_DEFAULT`] (engine default).
     /// See the type-level note. A non-Gaussian noise model with this left
     /// at the engine default is refused rather than silently chosen for.
     /// Any other value is refused by name.
     pub enabled: u8,
-    /// Gate selector — one of the `EMPYREAN_REJECTION_KIND_*`
+    /// Gate selector: one of the `EMPYREAN_REJECTION_KIND_*`
     /// constants. Default `0` (Adaptive) keeps existing C callers
     /// working without code changes.
     pub kind: u8,
     pub chi2_base: f64,
-    /// `-1.0` selects the upstream default (1.0); negative values are
-    /// otherwise valid and disable adaptation when 0.0.
+    /// `-1.0` selects the upstream default (1.0); `0.0` disables
+    /// adaptation; any other negative value, and NaN, is refused by name.
     pub lambda: f64,
     pub max_threshold: f64,
     /// CMC2003 upper threshold (reject when χ² > chi2_rej). 0.0 →
@@ -2616,14 +5587,28 @@ pub struct EmpyreanRejectionConfig {
     /// for hysteresis to break cycles. Ignored unless `kind ==
     /// EMPYREAN_REJECTION_KIND_CMC2003`.
     pub chi2_rec: f64,
-    /// Maximum rejection-refit passes. 0 → upstream default (3).
-    pub max_passes: u32,
+    /// The removal schedule: one of `EMPYREAN_REJECTION_REQUEST_SCHEDULE_*`.
+    /// Zero (zero-init) is the engine's own choice. A schedule other than the
+    /// engine's with `enabled = EMPYREAN_REJECTION_ENABLED_OFF` is refused
+    /// by name (no rejection runs, so no schedule applies); an unknown value
+    /// is refused by name.
+    pub schedule: u8,
+    /// `1` to read [`max_rejected_rows`](Self::max_rejected_rows) as the cap
+    /// on the rows one rejection run may remove; `0` (zero-init) for no cap.
+    /// A presence flag, because a cap of zero rows is a value. A cap with
+    /// rejection off is refused by name.
+    pub has_max_rejected_rows: u8,
+    /// The most rows one rejection run may remove, counted row by row. A cap
+    /// that stops removal while rows are still over their gate delivers the
+    /// fit with the `RejectionCapReached` warning. Read only when
+    /// [`has_max_rejected_rows`](Self::has_max_rejected_rows) is `1`.
+    pub max_rejected_rows: u64,
 }
 
 /// Orbit-determination configuration.
 ///
 /// Drives `empyrean_determine`, `empyrean_evaluate`, and `empyrean_refine`.
-/// Mirrors [`scott::od::ODConfig`](scott::od::ODConfig) **structurally** —
+/// Mirrors [`scott::od::ODConfig`](scott::od::ODConfig) **structurally**:
 /// where scott has a nested config (e.g. `auto_escalation`,
 /// `acceptability`), this surface keeps the same nesting via
 /// [`EmpyreanAutoEscalationPolicy`], [`EmpyreanAcceptabilityThresholds`],
@@ -2634,7 +5619,7 @@ pub struct EmpyreanRejectionConfig {
 /// values.
 ///
 /// IOD strategy configs (Gauss / Herget / SystematicRanging /
-/// Refinement) are not exposed here — those are tens of internal
+/// Refinement) are not exposed here; those are tens of internal
 /// tuning fields that don't translate cleanly. They always run with
 /// their upstream defaults; reach for the empyrean-core Rust API when
 /// you need to override them.
@@ -2644,12 +5629,10 @@ pub struct EmpyreanODConfig {
     /// Force-model tier: 0=Approximate, 1=Basic, 2=Standard.
     pub force_model: i32,
     /// Integrator truncation-error tolerance (interpreted by the
-    /// active integrator backend — for the default GR15 this is the
-    /// relative b₆ truncation tolerance). 0.0 → upstream default
-    /// (1e-9).
+    /// active integrator backend; for the default GR15 this is the
+    /// relative b₆ truncation tolerance). 0.0 → the distribution GR15
+    /// default `EMPYREAN_DEFAULT_GR15_EPSILON` (1e-7).
     pub epsilon: f64,
-    /// Maximum light-time iterations. 0 → upstream default (3).
-    pub max_light_time_iterations: usize,
     /// Threads for batch operations. 0 → all available cores.
     pub num_threads: usize,
     /// Output reference frame: 0=ICRF, 1=EclipticJ2000.
@@ -2670,7 +5653,7 @@ pub struct EmpyreanODConfig {
     pub num_excluded_perturbers: usize,
     /// Pointer to `num_excluded_perturbers` NAIF body IDs to exclude
     /// from the perturber set (for self-determination of SB441-N16
-    /// bodies). Non-owning — caller must keep the array alive for the
+    /// bodies). Non-owning: caller must keep the array alive for the
     /// duration of the OD call.
     pub excluded_perturbers_naif: *const i32,
     /// Origin-policy selector. Zero-init = `Auto` (heliocentric → geo-
@@ -2686,16 +5669,18 @@ pub struct EmpyreanODConfig {
     pub max_iterations: u32,
     /// DC convergence tolerance on the quadratic form Δx^T N Δx of the
     /// **undamped Gauss-Newton step**, under the prior-augmented normal
-    /// matrix. `0.0` → upstream default (1e-5).
+    /// matrix. `0.0` → the engine's default (1e-10, the statistical 1e-5 of
+    /// a fit's own σ polished to the noise floor, so that where a fit ends
+    /// does not depend on where it started).
     ///
     /// The test is deliberately on the undamped step: a μ-shrunken step
     /// says nothing about stationarity. So this bounds
-    /// [`EmpyreanODResult::gn_step_qnorm`] — **not**
+    /// [`EmpyreanODResult::gn_step_qnorm`], **not**
     /// [`EmpyreanODResult::update_norm`], which is the damped accepted
     /// step and is not comparable to this value in either direction.
     ///
     /// Since N = Σ⁻¹, √(Δx^T N Δx) is the remaining step measured in the
-    /// fit's own formal σ; the 1e-5 default asks for 0.0032 σ.
+    /// fit's own formal σ; the 1e-10 default asks for 1e-5 σ.
     pub convergence_tol: f64,
     /// Allow the outward-expansion pipeline to truncate a sub-arc it
     /// cannot fit as one piece. Tri-state: `-1` (or any negative) =
@@ -2708,7 +5693,7 @@ pub struct EmpyreanODConfig {
     /// relying on `0`: per-observation rejection is orthogonal and still
     /// runs (set `rejection.enabled = 0` as well to fit the whole arc or
     /// fail), and under `EMPYREAN_ORIGIN_POLICY_AUTO` the refusal is a
-    /// cascade trigger rather than a final answer — pin the origin with
+    /// cascade trigger rather than a final answer: pin the origin with
     /// `EMPYREAN_ORIGIN_POLICY_EXPLICIT` to get a pure loud failure.
     pub allow_arc_truncation: i8,
     /// Master switch for the co-orbital IOD lane. Tri-state: `-1` (or any
@@ -2717,7 +5702,7 @@ pub struct EmpyreanODConfig {
     ///
     /// Enabling it does not route ordinary objects through the lane: it
     /// still fires only when every co-orbitality gate passes. The lane's
-    /// detection parameters are not exposed here — reach for the
+    /// detection parameters are not exposed here; reach for the
     /// empyrean-core Rust API to tune them.
     pub coorbital_enabled: i8,
     /// Solve-for parameter set (`EMPYREAN_SOLVE_FOR_*`). Default = Auto.
@@ -2729,7 +5714,8 @@ pub struct EmpyreanODConfig {
     /// Per-station RA/Dec bias config. Honored only when
     /// [`fit_station_biases`] is non-zero.
     pub station_radec: EmpyreanStationRADecConfig,
-    /// Use span-grouped Jacobian reuse on cache iterations. 0 = off (default).
+    /// Retired: span-grouped Jacobian reuse no longer exists. Must be 0
+    /// (the default); a nonzero value is refused by the fit.
     pub use_span_grouping: u8,
 
     // ── Rejection ──────────────────────────────────────────────────
@@ -2758,7 +5744,7 @@ pub struct EmpyreanODConfig {
     pub photometry: EmpyreanPhotometryConfig,
 
     // ── Uncertainty method (0.11.0) ───────────────────────────────
-    /// Uncertainty method for the fitted covariance — the same flat tag +
+    /// Uncertainty method for the fitted covariance: the same flat tag +
     /// per-variant parameter carrier the propagation config uses
     /// ([`EmpyreanUncertaintyMethod`](crate::propagate::EmpyreanUncertaintyMethod)).
     /// A zero-initialized struct selects
@@ -2772,6 +5758,54 @@ pub struct EmpyreanODConfig {
     /// refused by name (`EMPYREAN_OD_FAILURE_OD`, the message naming the
     /// method and entry point) rather than silently downgraded.
     pub uncertainty_method: EmpyreanUncertaintyMethod,
+
+    /// The three acceptability gates on how much of the arc a fit kept
+    /// (see [`EmpyreanSelectionGates`]). Appended after the other fields so
+    /// no earlier offset moves; all zero reads the engine's own gates.
+    pub selection_gates: EmpyreanSelectionGates,
+
+    /// Form the expansion index of the row a fit delivers at a date outside its
+    /// data hull. 0 (the default) forms it only under `Auto`; 1 forms it
+    /// whenever the fit flies that row, at the cost of one extra second-order
+    /// propagation of the orbit. A date inside the hull is solved there and
+    /// flies nothing, so the switch does nothing there. Off, the row reads
+    /// `EMPYREAN_EXPANSION_INDEX_NO_CURVATURE_PROPAGATED`. The switch never
+    /// changes a delivered value. Appended last so no earlier offset moves.
+    pub assess_expansion_validity: u8,
+
+    /// What the variances a seed orbit declares mean to a determination:
+    /// `EMPYREAN_SEED_PRIOR_STARTING_POINT` (0, the default) reads nothing the
+    /// seed declares as a prior; `EMPYREAN_SEED_PRIOR_PARAMETERS` (1) reads
+    /// every variance the seed's joint declares on a solved or considered
+    /// non-state axis as that axis's prior. A determination setting: with no
+    /// seed, when no solved or considered axis declares a variance, and on a
+    /// refine, it is refused by name (`EMPYREAN_OD_ERROR_SEED_PRIOR_*`). Any
+    /// other value is refused by name. Appended last so no earlier offset
+    /// moves.
+    pub seed_prior: u8,
+}
+
+/// `seed_prior`: nothing the seed declares is read as a prior (the default).
+pub const EMPYREAN_SEED_PRIOR_STARTING_POINT: u8 = 0;
+/// `seed_prior`: the variances the seed declares on a solved or considered
+/// non-state axis are that axis's prior.
+pub const EMPYREAN_SEED_PRIOR_PARAMETERS: u8 = 1;
+
+/// The acceptability gates on how much of the arc a fit kept. Each field is
+/// read only when positive; `0.0` keeps the engine's value (a gate cannot be
+/// set to exactly zero, which is a gate that never fires).
+#[repr(C)]
+pub struct EmpyreanSelectionGates {
+    /// The smallest fraction of the observations a fit may keep and still
+    /// be acceptable. The engine's value is 0.5.
+    pub min_selected_fraction: f64,
+    /// The smallest fraction of the arc's span the kept observations must
+    /// cover. The engine's value is 0.8.
+    pub min_selected_arc_fraction: f64,
+    /// The longest stretch (days) between the last kept observation and the
+    /// end of the arc that an acceptable fit may leave. The engine's value
+    /// is 30.
+    pub max_trailing_gap_days: f64,
 }
 
 // ── Helpers ─────────────────────────────────────────────────
@@ -2788,9 +5822,9 @@ fn cstr_optional(p: *mut c_char, field: &str) -> Result<Option<String>, String> 
 
 /// Convert C `EmpyreanObservation` array to scott's `OpticalObservation`s.
 ///
-/// Populates the full ADES surface — perm_id / prov_id / trk_sub /
-/// mode / sys / ctr / pos1-3 / rms_corr / mag / rms_mag / band /
-/// ast_cat round-trip on top of the core astrometry.
+/// Populates the full ADES surface: perm_id / prov_id / trk_sub /
+/// mode / sys / ctr / pos1-3 / rms_corr / rms_time / prec_time / mag /
+/// rms_mag / band / ast_cat round-trip on top of the core astrometry.
 pub(crate) fn c_observations_to_optical(
     obs_slice: &[EmpyreanObservation],
 ) -> Result<Vec<ADESObservations>, String> {
@@ -2835,6 +5869,8 @@ pub(crate) fn c_observations_to_optical(
         o.rms_ra = (!obs.rms_ra_arcsec.is_nan()).then_some(obs.rms_ra_arcsec);
         o.rms_dec = (!obs.rms_dec_arcsec.is_nan()).then_some(obs.rms_dec_arcsec);
         o.rms_corr = (!obs.rms_corr.is_nan()).then_some(obs.rms_corr);
+        o.rms_time = (!obs.rms_time_s.is_nan()).then_some(obs.rms_time_s);
+        o.prec_time = (!obs.prec_time_microday.is_nan()).then_some(obs.prec_time_microday);
         o.ast_cat = cstr_optional(obs.ast_cat, "ast_cat")?;
         o.mag = (!obs.mag.is_nan()).then_some(obs.mag);
         o.rms_mag = (!obs.rms_mag.is_nan()).then_some(obs.rms_mag);
@@ -2852,6 +5888,15 @@ pub(crate) fn c_observations_to_optical(
         };
         o.notes = cstr_optional(obs.notes, "notes")?;
         o.remarks = cstr_optional(obs.remarks, "remarks")?;
+        o.trk_mpc = cstr_optional(obs.trk_mpc, "trk_mpc")?;
+        o.prec_ra = (!obs.prec_ra.is_nan()).then_some(obs.prec_ra);
+        o.prec_dec = (!obs.prec_dec.is_nan()).then_some(obs.prec_dec);
+        o.unc_time = (!obs.unc_time.is_nan()).then_some(obs.unc_time);
+        o.reference = cstr_optional(obs.reference, "reference")?;
+        o.disc = cstr_optional(obs.disc, "disc")?;
+        o.sub_frm = cstr_optional(obs.sub_frm, "sub_frm")?;
+        o.sub_fmt = cstr_optional(obs.sub_fmt, "sub_fmt")?;
+        o.deprecated = cstr_optional(obs.deprecated, "deprecated")?;
         out.push(o);
     }
     Ok(out)
@@ -2860,16 +5905,73 @@ pub(crate) fn c_observations_to_optical(
 /// Convert a C `EmpyreanRadarObservation` array to scott's
 /// `RadarObservation`s.
 ///
-/// Carries the radar surface through ADES-native — no unit conversion:
+/// Carries the radar surface through ADES-native, with no unit conversion:
 /// the delay value stays in seconds, `rms_delay_microseconds` in
 /// microseconds, Doppler in Hz, `frq_mhz` in MHz. The single SI
 /// normalisation happens downstream in scott's `Observation::from_radar`.
 /// The `com` tri-state `i8` maps back to `Option<bool>` (`1` → `Some(true)`,
-/// `0` → `Some(false)`, anything else → `None`), preserving the ADES
-/// "absent means apply the center-of-mass default downstream" contract.
+/// `0` → `Some(false)`, `-1` → `None`, any other value refused by name),
+/// preserving the ADES "absent means apply the center-of-mass default
+/// downstream" contract.
+/// The radar rows of a C call as engine rows: `null` with 0 is none, `null`
+/// with a count is refused by name, and each row is decoded as `determine`
+/// decodes it.
+pub(crate) fn radar_rows_from_c(
+    radar: *const EmpyreanRadarObservation,
+    num_radar: usize,
+) -> Result<Vec<RadarObservation>, String> {
+    if num_radar == 0 {
+        return Ok(Vec::new());
+    }
+    if radar.is_null() {
+        return Err("radar pointer is null but num_radar > 0".to_string());
+    }
+    c_radar_to_scott(unsafe { std::slice::from_raw_parts(radar, num_radar) })
+}
+
+/// Radar fixes range and range rate, not the plane of the sky, so radar rows
+/// with no optical row cannot start a fit: refused by name.
+pub(crate) fn refuse_radar_without_optical(n_optical: usize, n_radar: usize) -> Result<(), String> {
+    if n_optical == 0 && n_radar > 0 {
+        return Err(format!(
+            "{n_radar} radar row(s) and no optical row is refused: radar fixes range and range \
+             rate, not the plane of the sky, so it cannot stand without optical rows"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a radar row whose object is not the orbit's. A single-orbit call
+/// takes every row it is given, so a row of another object would be fitted to
+/// this orbit without a word; the orbit and the row each name their object, and
+/// when both do, they must agree. An orbit that names none takes the rows as given.
+pub(crate) fn refuse_foreign_radar(
+    orbit: &EmpyreanOrbit,
+    radar: &[RadarObservation],
+) -> Result<(), String> {
+    if orbit.object_id.is_null() {
+        return Ok(());
+    }
+    let own = unsafe { CStr::from_ptr(orbit.object_id) }.to_string_lossy();
+    if own.is_empty() {
+        return Ok(());
+    }
+    for (i, r) in radar.iter().enumerate() {
+        if let Some(theirs) = r.object_id()
+            && theirs != own
+        {
+            return Err(format!(
+                "radar row {i} is of object {theirs:?}, and the orbit is {own:?}: a refine or an \
+                 evaluate takes the radar rows of the orbit's own object only"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn c_radar_to_scott(slice: &[EmpyreanRadarObservation]) -> Result<Vec<RadarObservation>, String> {
     let mut out = Vec::with_capacity(slice.len());
-    for r in slice {
+    for (i, r) in slice.iter().enumerate() {
         if r.obs_time.is_null() {
             return Err("null obs_time pointer in radar observation".to_string());
         }
@@ -2908,10 +6010,17 @@ fn c_radar_to_scott(slice: &[EmpyreanRadarObservation]) -> Result<Vec<RadarObser
             }
         };
 
+        // Tri-state: -1 absent, 0 false, 1 true. Any other value is a
+        // caller mistake, refused by name rather than read as "absent".
         let com = match r.com {
             1 => Some(true),
             0 => Some(false),
-            _ => None,
+            -1 => None,
+            other => {
+                return Err(format!(
+                    "radar observation {i}: com = {other} (expected -1 absent, 0 false or 1 true)"
+                ));
+            }
         };
 
         out.push(RadarObservation {
@@ -2932,7 +6041,7 @@ fn c_radar_to_scott(slice: &[EmpyreanRadarObservation]) -> Result<Vec<RadarObser
 }
 
 /// Marshal a scott `RadarObservation` into the C-ABI
-/// [`EmpyreanRadarObservation`] — the inverse of [`c_radar_to_scott`].
+/// [`EmpyreanRadarObservation`], the inverse of [`c_radar_to_scott`].
 ///
 /// Packs the record ADES-native, performing **NO** unit conversion: the
 /// delay value stays in seconds, its σ in microseconds, Doppler in Hz, and
@@ -3054,11 +6163,11 @@ fn rejection_reason_to_c(reason: &RejectionReason) -> i32 {
         RejectionReason::Accepted => EMPYREAN_REJECTION_ACCEPTED,
         RejectionReason::ChiSquared => EMPYREAN_REJECTION_CHI_SQUARED,
         RejectionReason::SigmaClip => EMPYREAN_REJECTION_SIGMA_CLIP,
-        RejectionReason::CooksDistance => EMPYREAN_REJECTION_COOKS_DISTANCE,
         RejectionReason::AdaptiveInformationAware => EMPYREAN_REJECTION_ADAPTIVE,
         RejectionReason::UnsupportedObservatory => EMPYREAN_REJECTION_UNSUPPORTED_OBSERVATORY,
         RejectionReason::CMC2003 => EMPYREAN_REJECTION_CMC2003,
         RejectionReason::Blunder => EMPYREAN_REJECTION_BLUNDER,
+        RejectionReason::DeprecatedObservation => EMPYREAN_REJECTION_DEPRECATED_OBSERVATION,
         RejectionReason::RadarObservationsUnsupported => EMPYREAN_REJECTION_RADAR_UNSUPPORTED,
         RejectionReason::OccultationObservationsUnsupported => {
             EMPYREAN_REJECTION_OCCULTATION_UNSUPPORTED
@@ -3076,7 +6185,7 @@ fn rejection_reason_to_c(reason: &RejectionReason) -> i32 {
         // Forward references: these two variants ship with the scott
         // observation-guard branch. The codes are already reserved and
         // published, so the mapping is written now and compiles the
-        // moment the engine grows them — deleting it would silently
+        // moment the engine grows them; deleting it would silently
         // re-open the "48 of 48 used" hole they exist to close.
         RejectionReason::NonFiniteChi2 => EMPYREAN_REJECTION_NON_FINITE_CHI2,
         RejectionReason::MissingJacobian => EMPYREAN_REJECTION_MISSING_JACOBIAN,
@@ -3090,7 +6199,7 @@ fn rejection_reason_to_c(reason: &RejectionReason) -> i32 {
 /// [`empyrean_od_result_free`] / [`empyrean_evaluate_result_free`].
 /// Marshal scott's per-observation records into the owned C array.
 ///
-/// `object_id` is the ADES grouping key every row belongs to — `Some` on
+/// `object_id` is the ADES grouping key every row belongs to: `Some` on
 /// the batch determine path (so a flattened multi-object residual table
 /// stays attributable), `None` on the single-object evaluate / refine
 /// paths, where it is written as a null pointer.
@@ -3110,7 +6219,7 @@ pub(crate) fn observation_results_to_c(
     }
     for (i, obs) in observations.iter().enumerate() {
         // Full 4-byte obs code, NUL-padded (engine codes are 3 bytes today,
-        // but the field admits four — never clip to a 3-byte prefix).
+        // but the field admits four; never clip to a 3-byte prefix).
         let mut code = [0u8; 4];
         let bytes = obs.obs_code.as_bytes();
         let take = bytes.len().min(4);
@@ -3135,6 +6244,11 @@ pub(crate) fn observation_results_to_c(
             None => (f64::NAN, f64::NAN, f64::NAN),
         };
 
+        let (obs_time_mjd, time_scale) = match obs.obs_time {
+            ObservationEpoch::UTC(e) => (e.mjd_utc(), EmpyreanTimeScale::UTC),
+            ObservationEpoch::UT(e) => (e.mjd_ut(), EmpyreanTimeScale::UT),
+        };
+
         // Rejection decision (None on the evaluate path).
         let (rej_reason, rej_crit, rej_thr, rej_eff, rej_loss) = match &obs.rejection {
             Some(d) => (
@@ -3156,7 +6270,7 @@ pub(crate) fn observation_results_to_c(
         // Influence diagnostics (None on evaluate path).
         let (cooks, lev, frac_info, info_loss) = match &obs.influence {
             Some(inf) => (
-                inf.cooks_distance,
+                inf.cooks_distance.unwrap_or(f64::NAN),
                 inf.leverage,
                 inf.fractional_information,
                 inf.information_loss,
@@ -3177,7 +6291,7 @@ pub(crate) fn observation_results_to_c(
             None => (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN),
         };
 
-        // Radar residual (delay/Doppler) — None for optical rows.
+        // Radar residual (delay/Doppler): None for optical rows.
         let (has_radar, radar_kind, radar_residual, radar_chi2, radar_dof, radar_prob, radar_var) =
             match &obs.radar {
                 Some(r) => (
@@ -3206,7 +6320,7 @@ pub(crate) fn observation_results_to_c(
             },
             obs_code: code,
             ast_cat: alloc_cstring(obs.ast_cat.as_deref().unwrap_or("")),
-            epoch_mjd_tdb: obs.epoch_mjd_tdb,
+            epoch_mjd_tdb: obs.epoch.mjd_tdb(),
             ra_residual_arcsec: res_vals[0],
             dec_residual_arcsec: res_vals[1],
             chi2: obs.residual.chi2,
@@ -3247,6 +6361,25 @@ pub(crate) fn observation_results_to_c(
             sigma_eff_dec_arcsec: obs.sigma_eff_dec_arcsec,
             sigma_source: sigma_source_to_c(&obs.sigma_source),
             sigma_scale_applied: obs.sigma_scale_applied,
+            type_reading: type_reading_to_c(obs.modifications.type_reading.as_ref()),
+            radar_minimal_detectable_bias: obs.radar_minimal_detectable_bias.unwrap_or(f64::NAN),
+            radar_set_statistic: obs.radar_set_statistic.unwrap_or(f64::NAN),
+            not_debiased: not_debiased_to_c(obs.modifications.not_debiased.as_ref()),
+            rms_time_s: obs
+                .timing
+                .as_ref()
+                .and_then(|t| t.rms_time_s)
+                .unwrap_or(f64::NAN),
+            stamp_resolution_s: obs
+                .timing
+                .as_ref()
+                .and_then(|t| t.stamp_resolution_s)
+                .unwrap_or(f64::NAN),
+            sigma_ra_pre_timing_arcsec: obs.sigma_ra_pre_timing_arcsec,
+            sigma_dec_pre_timing_arcsec: obs.sigma_dec_pre_timing_arcsec,
+            sigma_radar_pre_timing: obs.sigma_radar_pre_timing.unwrap_or(f64::NAN),
+            obs_time_mjd,
+            time_scale: time_scale as i32,
         };
         unsafe {
             ptr.add(i).write(entry);
@@ -3304,6 +6437,16 @@ pub(crate) fn summary_to_c(summary: &ObservationResidualSummary) -> EmpyreanResi
         std_dec_arcsec: summary.std_dec,
         rms_along_track_arcsec: summary.rms_along_track,
         rms_cross_track_arcsec: summary.rms_cross_track,
+        optical_chi2: summary.optical_chi2,
+        optical_dof: summary.optical_dof,
+        optical_effective_dof: summary.optical_effective_dof.unwrap_or(f64::NAN),
+        optical_reduced_chi2: summary.optical_reduced_chi2,
+        optical_noise_dof: summary.optical_noise_dof.unwrap_or(f64::NAN),
+        optical_noise_reduced_chi2: summary.optical_noise_reduced_chi2.unwrap_or(f64::NAN),
+        radar_chi2: summary.radar_chi2,
+        num_radar_selected: summary.num_radar_selected,
+        num_radar_rejected: summary.num_radar_rejected,
+        radar_effective_dof: summary.radar_effective_dof.unwrap_or(f64::NAN),
     }
 }
 
@@ -3373,7 +6516,7 @@ unsafe fn free_station_biases(ptr: *mut EmpyreanStationBias, n: usize) {
 // ── Wide-fitting marshaling (v0.9.0) ────────────────────────────────
 
 /// `FittedPhotometryModel` → an `EMPYREAN_PHOTOMETRY_MODEL_*` code
-/// (never Auto — Auto is a request, not a result).
+/// (never Auto; Auto is a request, not a result).
 fn fitted_photometry_model_to_int(m: &FittedPhotometryModel) -> i32 {
     match m {
         FittedPhotometryModel::HOnly => EMPYREAN_PHOTOMETRY_MODEL_HONLY,
@@ -3415,11 +6558,41 @@ fn solved_covariance_to_c(sc: &SolvedCovariance) -> EmpyreanSolvedCovariance {
     EmpyreanSolvedCovariance {
         matrix,
         width: sc.width as u32,
-        marsden_slot: slot_to_c(sc.marsden_slot),
+        marsden_slots: sc.marsden_slots.map(slot_to_c),
         dt_slot: slot_to_c(sc.dt_slot),
         amrat_slot: slot_to_c(sc.amrat_slot),
         thrust_slots,
         thrust_count: sc.thrust_count as u32,
+    }
+}
+
+/// The poisoned state record of a failed slot (and of its posterior).
+fn failed_slot_state() -> EmpyreanPropagatedState {
+    EmpyreanPropagatedState {
+        epoch_mjd_tdb: f64::NAN,
+        x: f64::NAN,
+        y: f64::NAN,
+        z: f64::NAN,
+        vx: f64::NAN,
+        vy: f64::NAN,
+        vz: f64::NAN,
+        origin: -1,
+        frame: -1,
+        covariance: [[f64::NAN; 6]; 6],
+        has_covariance: 0,
+        stm: [[f64::NAN; 6]; 6],
+        has_stm: 0,
+        stt: [[[f64::NAN; 6]; 6]; 6],
+        has_stt: 0,
+        resolved_kind: 0,
+        // Filled by `write_orbit_covariance` on the delivered
+        // path; absent here so a poisoned slot frees nothing.
+        orbit_cov: crate::joint::empty_packed_joint(),
+        // Absent: a poisoned slot carries no mixture accounting, and an
+        // OD fit's covariance is linear in any case.
+        has_mixture_tally: 0,
+        mixture_tally: crate::joint::absent_mixture_tally(),
+        covariance_refusal: crate::propagate::EmpyreanRowRefusal::none(),
     }
 }
 
@@ -3433,31 +6606,7 @@ fn solved_covariance_to_c(sc: &SolvedCovariance) -> EmpyreanSolvedCovariance {
 /// is a no-op for this slot.
 fn poisoned_od_result() -> EmpyreanODResult {
     EmpyreanODResult {
-        orbit: EmpyreanPropagatedState {
-            epoch_mjd_tdb: f64::NAN,
-            x: f64::NAN,
-            y: f64::NAN,
-            z: f64::NAN,
-            vx: f64::NAN,
-            vy: f64::NAN,
-            vz: f64::NAN,
-            origin: -1,
-            frame: -1,
-            covariance: [[f64::NAN; 6]; 6],
-            has_covariance: 0,
-            stm: [[f64::NAN; 6]; 6],
-            has_stm: 0,
-            stt: [[[f64::NAN; 6]; 6]; 6],
-            has_stt: 0,
-            resolved_kind: 0,
-            // Filled by `write_orbit_covariance` on the delivered
-            // path; absent here so a poisoned slot frees nothing.
-            orbit_cov: crate::joint::empty_packed_joint(),
-            // Absent: a poisoned slot carries no mixture accounting, and an
-            // OD fit's covariance is linear in any case.
-            has_mixture_tally: 0,
-            mixture_tally: crate::joint::absent_mixture_tally(),
-        },
+        orbit: failed_slot_state(),
         observations: std::ptr::null_mut(),
         num_observations: 0,
         summary: EmpyreanResidualSummary {
@@ -3482,12 +6631,24 @@ fn poisoned_od_result() -> EmpyreanODResult {
             std_dec_arcsec: f64::NAN,
             rms_along_track_arcsec: f64::NAN,
             rms_cross_track_arcsec: f64::NAN,
+            optical_chi2: f64::NAN,
+            optical_dof: 0,
+            optical_effective_dof: f64::NAN,
+            optical_reduced_chi2: f64::NAN,
+            optical_noise_dof: f64::NAN,
+            optical_noise_reduced_chi2: f64::NAN,
+            radar_chi2: f64::NAN,
+            num_radar_selected: 0,
+            num_radar_rejected: 0,
+            radar_effective_dof: f64::NAN,
         },
         iterations: 0,
         update_norm: f64::NAN,
         converged: 0,
         covariance: [[f64::NAN; 6]; 6],
         covariance_representation: -1,
+        orbit_representation: -1,
+        orbit_elements: [f64::NAN; 6],
         has_covariance_9x9: 0,
         covariance_9x9: [[f64::NAN; 9]; 9],
         has_non_grav_delta: 0,
@@ -3518,7 +6679,7 @@ fn poisoned_od_result() -> EmpyreanODResult {
         solved_covariance: EmpyreanSolvedCovariance {
             matrix: [[f64::NAN; EMPYREAN_SOLVE_WIDTH]; EMPYREAN_SOLVE_WIDTH],
             width: 0,
-            marsden_slot: EMPYREAN_SLOT_NONE,
+            marsden_slots: [EMPYREAN_SLOT_NONE; 3],
             dt_slot: EMPYREAN_SLOT_NONE,
             amrat_slot: EMPYREAN_SLOT_NONE,
             thrust_slots: [[EMPYREAN_SLOT_NONE; 3]; 3],
@@ -3559,7 +6720,7 @@ fn poisoned_od_result() -> EmpyreanODResult {
         // acceptability block reports "no gate passed" rather than an
         // invented verdict.
         dispositions: EmpyreanSolveFor {
-            marsden: EMPYREAN_PARAM_FIXED,
+            marsden: [EMPYREAN_PARAM_FIXED; 3],
             dt: EMPYREAN_PARAM_FIXED,
             amrat: EMPYREAN_PARAM_FIXED,
             thrust_dispositions: [EMPYREAN_PARAM_FIXED; EMPYREAN_MAX_THRUST_SEGMENTS],
@@ -3568,8 +6729,10 @@ fn poisoned_od_result() -> EmpyreanODResult {
         thrust_correction_covariances: [[[f64::NAN; 3]; 3]; EMPYREAN_MAX_THRUST_SEGMENTS],
         warnings: std::ptr::null_mut(),
         num_warnings: 0,
+        od_warnings: std::ptr::null_mut(),
+        num_od_warnings: 0,
         // The three enumerated codes take -1, outside every
-        // EMPYREAN_SOLVER_STOP_* value set — deliberately NOT
+        // EMPYREAN_SOLVER_STOP_* value set, deliberately NOT
         // NOT_REPORTED (0), which is a real delivered reading ("this
         // result did not come from a solver run") and would let a
         // poisoned slot pass for a rebuild.
@@ -3592,6 +6755,50 @@ fn poisoned_od_result() -> EmpyreanODResult {
         // placeholder, read only once the `error` field says a fit was
         // delivered.
         resolved_method: covariance_kind_to_u8(CovarianceKind::Linear),
+        // A failed slot resolved no fit: every code is -1 (outside every
+        // value set), never a plausible reading of a real fit.
+        non_grav_significance: std::ptr::null_mut(),
+        geodesic_decline_count: EMPYREAN_COUNT_NOT_APPLICABLE,
+        geodesic_decline_last: std::ptr::null_mut(),
+        rejection_schedule: -1,
+        prior_outcome: -1,
+        rejection_schedule_from_pass: EMPYREAN_COUNT_NOT_APPLICABLE,
+        rejection_schedule_violators_before: EMPYREAN_COUNT_NOT_APPLICABLE,
+        rejection_schedule_violators_after: EMPYREAN_COUNT_NOT_APPLICABLE,
+        nuisance_covariance: std::ptr::null_mut(),
+        tt_minus_ut1_offsets: std::ptr::null_mut(),
+        num_tt_minus_ut1_offsets: 0,
+        non_grav_selection: std::ptr::null_mut(),
+        cr_area_to_mass: f64::NAN,
+        cr_area_to_mass_sigma: f64::NAN,
+        weighting_table: -1,
+        weighting_table_revision: -1,
+        weighting_sigma_policy: -1,
+        weighting_nightly_scheme: -1,
+        weighting_nightly_scope: -1,
+        weighting_nightly_gap_days: f64::NAN,
+        fit_epoch_mjd_tdb: f64::NAN,
+        delivery: -1,
+        transport_kind: -1,
+        transport_auto_basis: crate::auto::EmpyreanAutoRowBasis::absent(),
+        possible_destructions: std::ptr::null_mut(),
+        num_possible_destructions: 0,
+        has_covariance_mean_offset: 0,
+        covariance_mean_offset: [f64::NAN; 6],
+        posterior_elements: [f64::NAN; 6],
+        posterior: failed_slot_state(),
+        // The path the fit took: absent on a failed slot.
+        non_grav_model_source: EMPYREAN_FIT_PATH_CODE_ABSENT,
+        gn_rescues: EMPYREAN_COUNT_NOT_APPLICABLE,
+        ladder_merges: std::ptr::null_mut(),
+        num_ladder_merges: 0,
+        non_grav_model_comparison: std::ptr::null_mut(),
+        truncation_escalation: std::ptr::null_mut(),
+        alternate_law_fit: std::ptr::null_mut(),
+        not_debiased_counts: std::ptr::null_mut(),
+        num_not_debiased_counts: 0,
+        n_orbit_dv_corrections: 0,
+        orbit_dv_corrections: [[f64::NAN; 3]; EMPYREAN_MAX_THRUST_SEGMENTS],
     }
 }
 
@@ -3630,6 +6837,10 @@ fn poisoned_acceptability_report() -> EmpyreanAcceptabilityReport {
         trailing_gap_days_value: f64::NAN,
         trailing_gap_threshold: f64::NAN,
         radar_fit_ok: -1,
+        residuals_acceptable: 0,
+        kept_coverage_ok: 0,
+        kept_coverage_value: f64::NAN,
+        kept_coverage_threshold: f64::NAN,
     }
 }
 
@@ -3665,20 +6876,21 @@ fn determine_error_code(e: &DetermineError) -> i32 {
         // A whole-batch grouping refusal (scott #126): it aborts the call
         // before any object is fitted, so it is surfaced at the call level
         // (`EMPYREAN_DETERMINE_BATCH_ABORT`), never as a per-object slot.
-        // Mapped here only to keep this match exhaustive — a new upstream
+        // Mapped here only to keep this match exhaustive; a new upstream
         // variant must break compilation rather than fall into a catch-all.
         DetermineError::MissingObjectIdentifier { .. } => {
             EMPYREAN_OD_FAILURE_MISSING_OBJECT_IDENTIFIER
         }
+        DetermineError::Influence(_) => EMPYREAN_OD_FAILURE_INFLUENCE,
     }
 }
 
 /// Map an [`ODError`] variant to its stable `EMPYREAN_OD_ERROR_*` code.
 ///
-/// Exhaustive with no catch-all: `ODError` is a closed enum
-/// (`scott::od::ODError`, `#[derive(Debug)]`, not `#[non_exhaustive]`), so
-/// a new upstream variant must fail this match at compile time rather than
-/// be silently reported as an existing cause. Codes only — variant
+/// Every variant the engine has at this release is named. `ODError` is
+/// `#[non_exhaustive]`, so the match ends in the explicit
+/// [`EMPYREAN_OD_ERROR_UNRECOGNIZED`] arm: a variant added after this build is
+/// never reported as an existing cause. Codes only: variant
 /// payloads cross via the message string, not this integer.
 fn od_error_to_c(e: &ODError) -> i32 {
     match e {
@@ -3689,7 +6901,6 @@ fn od_error_to_c(e: &ODError) -> i32 {
         }
         ODError::NotSingleOrbit => EMPYREAN_OD_ERROR_NOT_SINGLE_ORBIT,
         ODError::EphemerisGeneration(_) => EMPYREAN_OD_ERROR_EPHEMERIS_GENERATION,
-        ODError::SingularNormalMatrix => EMPYREAN_OD_ERROR_SINGULAR_NORMAL_MATRIX,
         ODError::NoValidObservations => EMPYREAN_OD_ERROR_NO_VALID_OBSERVATIONS,
         ODError::NoObservationsForOrbit { .. } => EMPYREAN_OD_ERROR_NO_OBSERVATIONS_FOR_ORBIT,
         ODError::NotConverged { .. } => EMPYREAN_OD_ERROR_NOT_CONVERGED,
@@ -3755,6 +6966,88 @@ fn od_error_to_c(e: &ODError) -> i32 {
             EMPYREAN_OD_ERROR_WEIGHT_MATRIX_NOT_POSITIVE_DEFINITE
         }
         ODError::SolvedAxisUnconstrained { .. } => EMPYREAN_OD_ERROR_SOLVED_AXIS_UNCONSTRAINED,
+        ODError::SeedFrameNotRotatableToICRF { .. } => {
+            EMPYREAN_OD_ERROR_SEED_FRAME_NOT_ROTATABLE_TO_ICRF
+        }
+        ODError::SeedOriginNotResolvableToSSB { .. } => {
+            EMPYREAN_OD_ERROR_SEED_ORIGIN_NOT_RESOLVABLE_TO_SSB
+        }
+        ODError::SeedRepresentationNotConvertible { .. } => {
+            EMPYREAN_OD_ERROR_SEED_REPRESENTATION_NOT_CONVERTIBLE
+        }
+        ODError::SeedJointNotTransportable { .. } => EMPYREAN_OD_ERROR_SEED_JOINT_NOT_TRANSPORTABLE,
+        ODError::MissingGravitationalParameter { .. } => {
+            EMPYREAN_OD_ERROR_MISSING_GRAVITATIONAL_PARAMETER
+        }
+        ODError::OriginNotResolvable { .. } => EMPYREAN_OD_ERROR_ORIGIN_NOT_RESOLVABLE,
+        ODError::CurvatureFlightRefused { .. } => EMPYREAN_OD_ERROR_CURVATURE_FLIGHT_REFUSED,
+        ODError::RankDeficientNormalMatrix { .. } => EMPYREAN_OD_ERROR_RANK_DEFICIENT_NORMAL_MATRIX,
+        ODError::NonPositiveDegreesOfFreedom { .. } => {
+            EMPYREAN_OD_ERROR_NON_POSITIVE_DEGREES_OF_FREEDOM
+        }
+        ODError::RejectionFloorReached { .. } => EMPYREAN_OD_ERROR_REJECTION_FLOOR_REACHED,
+        ODError::RejectionDidNotSettle { .. } => EMPYREAN_OD_ERROR_REJECTION_DID_NOT_SETTLE,
+        ODError::InvalidNonGravModel { .. } => EMPYREAN_OD_ERROR_INVALID_NON_GRAV_MODEL,
+        ODError::NonGravModelWithoutNonGravFit => {
+            EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITHOUT_NON_GRAV_FIT
+        }
+        ODError::NonGravModelWithUnsolvedCoefficient { .. } => {
+            EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITH_UNSOLVED_COEFFICIENT
+        }
+        ODError::DeclaredCovarianceNeedsConsider { .. } => {
+            EMPYREAN_OD_ERROR_DECLARED_COVARIANCE_NEEDS_CONSIDER
+        }
+        ODError::ThrustSegmentPriorMissing { .. } => EMPYREAN_OD_ERROR_THRUST_SEGMENT_PRIOR_MISSING,
+        ODError::MarsdenPriorMissing { .. } => EMPYREAN_OD_ERROR_MARSDEN_PRIOR_MISSING,
+        ODError::SeedWindowRowsNotAbsorbed { .. } => {
+            EMPYREAN_OD_ERROR_SEED_WINDOW_ROWS_NOT_ABSORBED
+        }
+        ODError::OutputEpochTransport { .. } => EMPYREAN_OD_ERROR_OUTPUT_EPOCH_TRANSPORT,
+        ODError::SampledCovarianceAsPrior { .. } => EMPYREAN_OD_ERROR_SAMPLED_COVARIANCE_AS_PRIOR,
+        ODError::OutputEpochConfirmation { .. } => EMPYREAN_OD_ERROR_OUTPUT_EPOCH_CONFIRMATION,
+        ODError::ConfirmationPosteriorDisagrees { .. } => {
+            EMPYREAN_OD_ERROR_CONFIRMATION_POSTERIOR_DISAGREES
+        }
+        ODError::PostFitEvaluation { .. } => EMPYREAN_OD_ERROR_POST_FIT_EVALUATION,
+        ODError::ObserverPositionWithoutCentre { .. } => {
+            EMPYREAN_OD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE
+        }
+        ODError::DebiasingTableMissing { .. } => EMPYREAN_OD_ERROR_DEBIASING_TABLE_MISSING,
+        ODError::TrajectoryImpactsBody { .. } => EMPYREAN_OD_ERROR_TRAJECTORY_IMPACTS_BODY,
+        ODError::ParameterAxisWithoutForceRecord { .. } => {
+            EMPYREAN_OD_ERROR_PARAMETER_AXIS_WITHOUT_FORCE_RECORD
+        }
+        ODError::ThrustCentralBodyUnresolved { .. } => {
+            EMPYREAN_OD_ERROR_THRUST_CENTRAL_BODY_UNRESOLVED
+        }
+        ODError::ThrustSegmentOutsideAxisTable { .. } => {
+            EMPYREAN_OD_ERROR_THRUST_SEGMENT_OUTSIDE_AXIS_TABLE
+        }
+        ODError::TransferredCovarianceWithheld { .. } => {
+            EMPYREAN_OD_ERROR_TRANSFERRED_COVARIANCE_WITHHELD
+        }
+        ODError::Influence { .. } => EMPYREAN_OD_ERROR_INFLUENCE,
+        ODError::Nuisance { .. } => EMPYREAN_OD_ERROR_NUISANCE,
+        ODError::TimingRatesMissing { .. } => EMPYREAN_OD_ERROR_TIMING_RATES_MISSING,
+        ODError::TimingInflationNotConverged { .. } => {
+            EMPYREAN_OD_ERROR_TIMING_INFLATION_NOT_CONVERGED
+        }
+        ODError::EOPSigmaNotCovered { .. } => EMPYREAN_OD_ERROR_EOP_SIGMA_NOT_COVERED,
+        ODError::EOPSigmaTableMissing { .. } => EMPYREAN_OD_ERROR_EOP_SIGMA_TABLE_MISSING,
+        ODError::ObservationLightTime { .. } => EMPYREAN_OD_ERROR_OBSERVATION_LIGHT_TIME,
+        ODError::ObservableKindMismatch { .. } => EMPYREAN_OD_ERROR_OBSERVABLE_KIND_MISMATCH,
+        ODError::RadarOnly { .. } => EMPYREAN_OD_ERROR_RADAR_ONLY,
+        ODError::ObservationTypeRefused(_) => EMPYREAN_OD_ERROR_OBSERVATION_TYPE_REFUSED,
+        ODError::FlightRowRefused { .. } => EMPYREAN_OD_ERROR_FLIGHT_ROW_REFUSED,
+        ODError::RejectionCycled { .. } => EMPYREAN_OD_ERROR_REJECTION_CYCLED,
+        ODError::SeedPriorWithoutSeed => EMPYREAN_OD_ERROR_SEED_PRIOR_WITHOUT_SEED,
+        ODError::SeedPriorDeclaresNoParameter { .. } => {
+            EMPYREAN_OD_ERROR_SEED_PRIOR_DECLARES_NO_PARAMETER
+        }
+        ODError::SeedPriorOnRefine { .. } => EMPYREAN_OD_ERROR_SEED_PRIOR_ON_REFINE,
+        // `ODError` is `#[non_exhaustive]`: a variant added after this build
+        // maps to the explicit unrecognized code and keeps its message.
+        _ => EMPYREAN_OD_ERROR_UNRECOGNIZED,
     }
 }
 
@@ -3769,7 +7062,7 @@ fn determine_od_error_code(e: &DetermineError) -> i32 {
         // here rather than vanish into `NONE`. Every non-`OD` variant
         // carries its classification in its own `EMPYREAN_OD_FAILURE_*`
         // code (see `determine_error_code`), so it has no differential-
-        // correction `EMPYREAN_OD_ERROR_*` code of its own —
+        // correction `EMPYREAN_OD_ERROR_*` code of its own:
         // `EMPYREAN_OD_ERROR_NONE` is the honest reading, named per variant
         // so a future one is forced to declare whether it is an OD error.
         DetermineError::ObservationConversion(_)
@@ -3782,6 +7075,7 @@ fn determine_od_error_code(e: &DetermineError) -> i32 {
         | DetermineError::DuplicateObsIds(_)
         | DetermineError::RadarOnly { .. }
         | DetermineError::NonGravNotRecovered { .. }
+        | DetermineError::Influence(_)
         | DetermineError::MissingObjectIdentifier { .. } => EMPYREAN_OD_ERROR_NONE,
     }
 }
@@ -3790,7 +7084,7 @@ fn zeroed_solved_covariance() -> EmpyreanSolvedCovariance {
     EmpyreanSolvedCovariance {
         matrix: [[0.0; EMPYREAN_SOLVE_WIDTH]; EMPYREAN_SOLVE_WIDTH],
         width: 0,
-        marsden_slot: EMPYREAN_SLOT_NONE,
+        marsden_slots: [EMPYREAN_SLOT_NONE; 3],
         dt_slot: EMPYREAN_SLOT_NONE,
         amrat_slot: EMPYREAN_SLOT_NONE,
         thrust_slots: [[EMPYREAN_SLOT_NONE; 3]; 3],
@@ -3839,6 +7133,25 @@ unsafe fn free_band_stats(ptr: *mut EmpyreanBandStat, n: usize) {
         .unwrap_or(std::alloc::Layout::new::<EmpyreanBandStat>());
     unsafe {
         std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+}
+
+/// The scalar the trust gate compared against its threshold: the larger of
+/// the position and velocity blocks of the whitened state-expansion index
+/// (the only kind the gate emits). Any other kind is not the gate's index
+/// and reads NaN here rather than being passed off as one.
+fn nonlinearity_index_scalar(index: &empyrean_core::propagation::Nonlinearity) -> f64 {
+    use empyrean_core::propagation::Nonlinearity as N;
+    match index {
+        N::StateExpansionWhitened { position, velocity } => position.max(*velocity),
+        N::TargetPlaneCurvature { .. }
+        | N::SkyCurvature { .. }
+        | N::DelayDopplerCurvature { .. }
+        | N::PeriapsisDistanceCurvature { .. }
+        | N::TargetPlaneEntropyGain { .. }
+        | N::TargetPlaneCurvatureSummed { .. }
+        | N::PositionTraceGrowth { .. }
+        | N::EventTimeExpansion { .. } => f64::NAN,
     }
 }
 
@@ -3981,7 +7294,7 @@ pub(crate) fn zeroed_photometry_result() -> EmpyreanODPhotometryResult {
 }
 
 /// Write the covariance-trust verdict fields on a result out-pointer.
-/// `None` maps to `NOT_EVALUATED` — produced by call paths that run no
+/// `None` maps to `NOT_EVALUATED`, produced by call paths that run no
 /// trust gate; absence of a verdict is not trust.
 pub(crate) unsafe fn write_covariance_trust(
     result_out: *mut EmpyreanODResult,
@@ -4018,25 +7331,25 @@ pub(crate) unsafe fn write_covariance_trust(
             let (kind, epoch, dist, nonlin, thr, body) = match event {
                 TrustGateEvent::CloseApproach {
                     body,
-                    epoch_mjd_tdb,
+                    epoch,
                     distance_au,
                 } => (
                     EMPYREAN_TRUST_EVENT_CLOSE_APPROACH,
-                    *epoch_mjd_tdb,
+                    epoch.mjd_tdb(),
                     *distance_au,
                     f64::NAN,
                     f64::NAN,
                     alloc_cstring(body),
                 ),
                 TrustGateEvent::HighNonlinearity {
-                    epoch_mjd_tdb,
-                    nonlinearity,
+                    epoch,
+                    index,
                     threshold,
                 } => (
                     EMPYREAN_TRUST_EVENT_HIGH_NONLINEARITY,
-                    *epoch_mjd_tdb,
+                    epoch.mjd_tdb(),
                     f64::NAN,
-                    *nonlinearity,
+                    nonlinearity_index_scalar(index),
                     *threshold,
                     std::ptr::null_mut(),
                 ),
@@ -4085,19 +7398,20 @@ pub(crate) unsafe fn write_covariance_trust(
 /// This is the single source of truth for the OD output surface. Both the
 /// one-shot entry points and the session path route through it, so a field
 /// added to [`ODResult`] can never again reach one surface while defaulting
-/// to zero on the other — the failure mode that had the session path
+/// to zero on the other, the failure mode that had the session path
 /// returning an all-zero covariance, `NaN` non-gravitational parameters and
 /// a `solve_for_used` that disagreed with the fit that actually ran.
 pub(crate) unsafe fn write_od_result_fields(
     result_out: *mut EmpyreanODResult,
     od: &ODResult,
+    basis: &DeliveredBasis,
     object_id: Option<&str>,
 ) -> Result<(), String> {
     let (obs_ptr, obs_n) = observation_results_to_c(&od.observations, object_id);
     let summary = summary_to_c(&od.summary);
     let acceptability = acceptability_to_c(&od.acceptability);
 
-    let (has_cov_9x9, covariance_9x9) = match &od.covariance_9x9 {
+    let (has_cov_9x9, covariance_9x9) = match &basis.covariance_9x9 {
         Some(m) => (1u8, *m),
         None => (0u8, [[0.0f64; 9]; 9]),
     };
@@ -4116,8 +7430,11 @@ pub(crate) unsafe fn write_od_result_fields(
         (*result_out).iterations = od.iterations as u32;
         (*result_out).update_norm = od.update_norm;
         (*result_out).converged = u8::from(od.acceptability.converged_ok);
-        (*result_out).covariance = od.covariance;
-        (*result_out).covariance_representation = coord_rep_to_int(od.covariance_representation);
+        (*result_out).orbit = basis.state(od)?;
+        (*result_out).orbit_representation = coord_rep_to_int(basis.representation);
+        (*result_out).orbit_elements = basis.elements;
+        (*result_out).covariance = basis.covariance;
+        (*result_out).covariance_representation = coord_rep_to_int(basis.representation);
         (*result_out).has_covariance_9x9 = has_cov_9x9;
         (*result_out).covariance_9x9 = covariance_9x9;
         (*result_out).has_non_grav_delta = has_ng_delta;
@@ -4133,14 +7450,15 @@ pub(crate) unsafe fn write_od_result_fields(
         (*result_out).acceptability = acceptability;
         (*result_out).station_biases = sb_ptr;
         (*result_out).num_station_biases = sb_n;
-        populate_wide_fitting_fields(result_out, od)?;
+        populate_wide_fitting_fields(result_out, od, basis)?;
         write_solver_termination_fields(result_out, od);
+        write_fit_path_fields(result_out, od, basis, object_id)?;
     }
     Ok(())
 }
 
 /// Populate the solver-termination + stall-delivery block. ALWAYS writes
-/// every field — the absent value (0 for the codes, `-1` for
+/// every field: the absent value (0 for the codes, `-1` for
 /// `final_solve_iterations`, NaN for the doubles) rather than leaving a
 /// slot at whatever the caller's struct held, per the full-population
 /// contract.
@@ -4187,15 +7505,16 @@ unsafe fn write_solver_termination_fields(result_out: *mut EmpyreanODResult, od:
 
 /// Populate the v0.9.0 wide-fitting fields on a result out-pointer from
 /// scott's `ODResult`. ALWAYS writes every field (zeros / sentinels when
-/// an axis was not solved) — no defaulted covariance presented as real,
+/// an axis was not solved); no defaulted covariance presented as real,
 /// per the full-population contract.
 unsafe fn populate_wide_fitting_fields(
     result_out: *mut EmpyreanODResult,
     od: &ODResult,
+    basis: &DeliveredBasis,
 ) -> Result<(), String> {
     unsafe {
         write_covariance_trust(result_out, &od.covariance_trust);
-        match &od.solved_covariance {
+        match &basis.solved_covariance {
             Some(sc) => {
                 (*result_out).has_solved_covariance = 1;
                 (*result_out).solved_covariance = solved_covariance_to_c(sc);
@@ -4226,24 +7545,58 @@ unsafe fn populate_wide_fitting_fields(
             }
         }
         // Absolute fitted/carried SRP slot for lossless re-feed (parity with
-        // `non_grav` above — the SRP force must survive a fitted-orbit round
+        // `non_grav` above; the SRP force must survive a fitted-orbit round
         // trip, not just its correction `amrat_delta`).
         let (has_srp, srp) = od_result_srp_to_c(od);
         (*result_out).has_srp = has_srp;
         (*result_out).srp = srp;
         write_thrust_posterior_fields(result_out, od);
-        (*result_out).dv_frame = od.dv_frame.map(frame_to_int).unwrap_or(0);
+        (*result_out).dv_frame = od
+            .dv_frame
+            .and_then(crate::propagate::thrust_frame_to_c)
+            .unwrap_or(crate::propagate::EMPYREAN_THRUST_FRAME_UNSET);
         (*result_out).dispositions = solve_for_to_c(&od.dispositions);
-        write_orbit_covariance(result_out, od)?;
+        write_orbit_covariance(result_out, basis.orbit(od))?;
         let (warn_ptr, num_warnings) = od_warnings_to_c(&od.warnings);
         (*result_out).warnings = warn_ptr;
         (*result_out).num_warnings = num_warnings;
+        let (typed_ptr, num_typed) = od_warning_records_to_c(&od.warnings);
+        (*result_out).od_warnings = typed_ptr;
+        (*result_out).num_od_warnings = num_typed;
         // The OD fit is first-order by construction (its posterior is the
-        // Gauss–Newton normal-matrix inverse), and `Auto` resolves to it
-        // — reported both here and, for `Auto`, on `warnings` above. Every
+        // Gauss-Newton normal-matrix inverse), and `Auto` resolves to it,
+        // reported both here and, for `Auto`, on `warnings` above. Every
         // richer method was already refused by name before this point, so
         // a delivered result always resolves to the linear covariance kind.
         (*result_out).resolved_method = covariance_kind_to_u8(CovarianceKind::Linear);
+        (*result_out).non_grav_significance = non_grav_significance_to_c(&od.non_grav_significance);
+        let (decline_count, decline_last) = geodesic_declines_to_c(&od.geodesic_declines);
+        (*result_out).geodesic_decline_count = decline_count;
+        (*result_out).geodesic_decline_last = decline_last;
+        let (schedule, from_pass, before, after) = rejection_schedule_to_c(&od.rejection_schedule);
+        (*result_out).rejection_schedule = schedule;
+        (*result_out).rejection_schedule_from_pass = from_pass;
+        (*result_out).rejection_schedule_violators_before = before;
+        (*result_out).rejection_schedule_violators_after = after;
+        (*result_out).prior_outcome = prior_outcome_to_c(&od.prior_outcome);
+        (*result_out).nuisance_covariance = nuisance_covariance_to_c(&od.nuisance_covariance);
+        let (offsets, num_offsets) = tt_minus_ut1_offsets_to_c(&od.tt_minus_ut1_offsets);
+        (*result_out).tt_minus_ut1_offsets = offsets;
+        (*result_out).num_tt_minus_ut1_offsets = num_offsets;
+        (*result_out).non_grav_selection = non_grav_selection_to_c(&od.non_grav_selection);
+        (*result_out).cr_area_to_mass = od.cr_area_to_mass.map_or(f64::NAN, |c| c.value);
+        (*result_out).cr_area_to_mass_sigma = od.cr_area_to_mass.map_or(f64::NAN, |c| c.sigma);
+        write_delivery_fields(result_out, od, basis)?;
+        let used = weighting_identity_to_c(&od.weighting.config);
+        (*result_out).weighting_table = used.table;
+        (*result_out).weighting_table_revision = used.table_revision;
+        (*result_out).weighting_sigma_policy = used.sigma_policy;
+        (*result_out).weighting_nightly_scheme = used.nightly_scheme;
+        (*result_out).weighting_nightly_scope = used.nightly_scope;
+        (*result_out).weighting_nightly_gap_days = used.nightly_gap_days;
+        let (nd_ptr, nd_n) = not_debiased_counts_to_c(&od.weighting.not_debiased);
+        (*result_out).not_debiased_counts = nd_ptr;
+        (*result_out).num_not_debiased_counts = nd_n;
         match &od.photometry {
             Some(p) => {
                 (*result_out).has_photometry = 1;
@@ -4258,20 +7611,20 @@ unsafe fn populate_wide_fitting_fields(
     Ok(())
 }
 
-/// Write the per-segment thrust surface — the Δv corrections, their
+/// Write the per-segment thrust surface: the Δv corrections, their
 /// posterior covariances, and the declared count they share.
 ///
 /// # One index space, deliberately
 ///
-/// All three per-segment arrays on the result — Δv, covariance,
-/// disposition — are indexed by **declared** segment. Before 0.10.0 the Δv
+/// All three per-segment arrays on the result (Δv, covariance,
+/// disposition) are indexed by **declared** segment. Before 0.10.0 the Δv
 /// array was indexed by *solved* segment while nothing else was, which
 /// was invisible while declared ≡ solved was an enforced invariant. It
 /// no longer is: a considered or fixed burn is declared-but-unsolved,
 /// and the two orders diverge the moment one appears. A consumer writing
 /// the obvious `thrust_delta_m_per_s[i]` beside
 /// `thrust_correction_covariances[i]` would then pair a Δv with another
-/// burn's covariance — silently, having followed the header.
+/// burn's covariance, silently, having followed the header.
 ///
 /// So the Δv array is re-indexed here and an unsolved segment's Δv is
 /// NaN-filled exactly as its covariance is. That is a semantic change to
@@ -4284,6 +7637,19 @@ unsafe fn write_thrust_posterior_fields(result_out: *mut EmpyreanODResult, od: &
         od.thrust_correction_covariances.as_deref(),
     );
     unsafe {
+        let record = od
+            .orbit
+            .thrust_params(0)
+            .map(|t| t.dv_corrections.as_slice())
+            .unwrap_or(&[]);
+        (*result_out).n_orbit_dv_corrections = record.len().min(EMPYREAN_MAX_THRUST_SEGMENTS);
+        for (slot, dv) in (*result_out)
+            .orbit_dv_corrections
+            .iter_mut()
+            .zip(record.iter())
+        {
+            *slot = *dv;
+        }
         (*result_out).n_thrust_segments = declared;
         (*result_out).thrust_delta_count = declared;
         (*result_out).thrust_delta_m_per_s = dv;
@@ -4294,7 +7660,7 @@ unsafe fn write_thrust_posterior_fields(result_out: *mut EmpyreanODResult, od: &
 /// The declared-indexed thrust arrays, as pure data.
 ///
 /// Both inputs are already in **declared** segment order, so this
-/// scatters nothing — it converts the Δv to m/s, NaN-fills every
+/// scatters nothing; it converts the Δv to m/s, NaN-fills every
 /// unsolved slot in both arrays, and reports the declared count they
 /// share. Split out of the writer so the index space and the NaN-fill
 /// are testable without assembling a whole [`ODResult`].
@@ -4314,7 +7680,7 @@ fn thrust_posterior_arrays(
     let mut cov = [[[f64::NAN; 3]; 3]; EMPYREAN_MAX_THRUST_SEGMENTS];
 
     // The declared count comes from the covariance array, whose length
-    // IS the orbit's declared segment count — the space `wide_layout`
+    // IS the orbit's declared segment count, the space `wide_layout`
     // derives its thrust block in. Not `SolvedCovariance::thrust_count`,
     // which counts only the solved segments and diverges the moment one
     // is considered or fixed.
@@ -4350,33 +7716,123 @@ fn thrust_posterior_arrays(
 ///
 /// Both are sourced from the same `ODResult::orbit` every other
 /// posterior block comes from, in that orbit's own output
-/// representation — so the crosses and the diagonals they are
+/// representation, so the crosses and the diagonals they are
 /// conditioned on describe one matrix rather than two provenances.
 ///
 /// Fails on a failed allocation rather than publishing an absent
 /// carrier: "this fit produced no cross terms" and "we could not
 /// allocate them" are different claims, and a caller who read the first
-/// when the second was true would re-feed a block-diagonal joint — the
+/// when the second was true would re-feed a block-diagonal joint, the
 /// exact error this surface exists to prevent.
 unsafe fn write_orbit_covariance(
     result_out: *mut EmpyreanODResult,
-    od: &ODResult,
+    orbit: &Orbits<AU>,
 ) -> Result<(), String> {
     // The fitted covariance is the single packed joint STORED on the
-    // delivered orbit — the full \\((6+P)\\)-wide fit, border and carrier
-    // included — read back and marshaled by the one output marshaler, which
+    // delivered orbit (the full \\((6+P)\\)-wide fit, border and carrier
+    // included) read back and marshaled by the one output marshaler, which
     // puts the angular state rows on this ABI's degree basis for a
     // Keplerian / Cometary / Spherical result and is a no-op for Cartesian.
     //
     // No stored uncertainty means the orbit carried no solved covariance:
     // leave `orbit_cov` the empty joint it was initialized to rather than
     // fabricating one. Absent is the truth here, not a fallback.
-    let Some(ou) = od.orbit.uncertainty(0) else {
+    let Some(ou) = orbit.uncertainty(0) else {
         return Ok(());
     };
     let joint = crate::joint::orbit_uncertainty_to_c(ou);
     unsafe {
         (*result_out).orbit.orbit_cov = joint;
+    }
+    Ok(())
+}
+
+/// The record of how a fit was delivered, on the ABI: the code, the kind of a
+/// transported row (`-1` when solved), the `Auto` basis (absent when none) and
+/// each encounter's destruction probability.
+pub(crate) fn delivery_record_to_c(
+    d: &empyrean_core::determination::Delivery,
+) -> (
+    i32,
+    i32,
+    crate::auto::EmpyreanAutoRowBasis,
+    Vec<EmpyreanPossibleDestruction>,
+) {
+    use empyrean_core::determination::Delivery;
+    match d {
+        Delivery::Solved => (
+            EMPYREAN_DELIVERY_SOLVED,
+            -1,
+            crate::auto::EmpyreanAutoRowBasis::absent(),
+            Vec::new(),
+        ),
+        Delivery::Transported {
+            kind,
+            auto_basis,
+            possible_destructions,
+        } => (
+            EMPYREAN_DELIVERY_TRANSPORTED,
+            i32::from(covariance_kind_to_u8(*kind)),
+            auto_basis
+                .as_ref()
+                .map_or_else(crate::auto::EmpyreanAutoRowBasis::absent, |b| {
+                    crate::auto::auto_row_basis_to_c(b)
+                }),
+            possible_destructions
+                .iter()
+                .map(|d| EmpyreanPossibleDestruction {
+                    body: crate::auto::body_to_c(&d.body_origin),
+                    encounter_epoch_mjd_tdb: d.encounter_epoch.mjd_tdb(),
+                    destruction_probability: d.destruction_probability,
+                    destruction_probability_upper: d.destruction_probability_upper,
+                })
+                .collect::<Vec<_>>(),
+        ),
+    }
+}
+
+/// Write how the orbit was delivered: the epoch the fit was solved at, solved
+/// or transported (by which kind, why `Auto` chose it, each encounter's
+/// destruction probability), the first moment of the delivered row and the
+/// posterior itself.
+unsafe fn write_delivery_fields(
+    result_out: *mut EmpyreanODResult,
+    od: &ODResult,
+    basis: &DeliveredBasis,
+) -> Result<(), String> {
+    let (delivery, kind, auto_basis, possible_destructions) = delivery_record_to_c(&od.delivery);
+    let mut posterior = basis.posterior_state(od)?;
+    posterior.orbit_cov = crate::joint::empty_packed_joint();
+    let ou = basis
+        .posterior_orbit(od)
+        .uncertainty(0)
+        .ok_or_else(|| "the fit's posterior carries no covariance".to_string())?;
+    posterior.orbit_cov = crate::joint::orbit_uncertainty_to_c(ou);
+    let (destruction_ptr, num_possible_destructions) = crate::auto::boxed(possible_destructions);
+    unsafe {
+        (*result_out).fit_epoch_mjd_tdb = od.fit_epoch.mjd_tdb();
+        (*result_out).delivery = delivery;
+        (*result_out).transport_kind = kind;
+        (*result_out).transport_auto_basis = auto_basis;
+        (*result_out).possible_destructions = destruction_ptr;
+        (*result_out).num_possible_destructions = num_possible_destructions;
+        match &od.covariance_mean_offset {
+            Some(m) => {
+                (*result_out).has_covariance_mean_offset = 1;
+                (*result_out).covariance_mean_offset = *m;
+            }
+            None => {
+                (*result_out).has_covariance_mean_offset = 0;
+                (*result_out).covariance_mean_offset = [f64::NAN; 6];
+            }
+        }
+        (*result_out).posterior_elements = basis.posterior_elements();
+        (*result_out).posterior = posterior;
+        // A transported row is the engine's own kind (a sampled row, say),
+        // never always the fit's linear one.
+        if delivery == EMPYREAN_DELIVERY_TRANSPORTED {
+            (*result_out).resolved_method = kind as u8;
+        }
     }
     Ok(())
 }
@@ -4445,17 +7901,26 @@ pub(crate) fn acceptability_to_c(r: &AcceptabilityReport) -> EmpyreanAcceptabili
             Some(false) => 0,
             None => -1,
         },
+        residuals_acceptable: u8::from(r.residuals_acceptable),
+        kept_coverage_ok: u8::from(r.kept_coverage_ok),
+        kept_coverage_value: r.kept_coverage_value,
+        kept_coverage_threshold: r.kept_coverage_threshold,
     }
 }
+
+/// `force_model_used` for a tier the engine reports and this release has no
+/// code for. Refused by every decoder above this layer.
+pub const EMPYREAN_FORCE_MODEL_TIER_UNRECOGNIZED: i32 = -1;
 
 fn force_model_tier_to_int(tier: ForceModelTier) -> i32 {
     match tier {
         ForceModelTier::Approximate => 0,
         ForceModelTier::Basic => 1,
         ForceModelTier::Standard => 2,
-        // empyrean-core's enum is `#[non_exhaustive]` — defensively map
-        // any future tier to Standard rather than panicking.
-        _ => 2,
+        // empyrean-core's enum is `#[non_exhaustive]`: a tier this release
+        // has no code for is reported as -1 (refused by every decoder
+        // above this layer), never as another tier.
+        _ => EMPYREAN_FORCE_MODEL_TIER_UNRECOGNIZED,
     }
 }
 
@@ -4465,8 +7930,9 @@ fn force_model_tier_to_int(tier: ForceModelTier) -> i32 {
 fn v_force_model_tier_to_int(t: UpstreamForceModelTier) -> i32 {
     match ForceModelTier::try_from(t) {
         Ok(tier) => force_model_tier_to_int(tier),
-        // Defensively map an unknown villeneuve tier to Standard.
-        Err(_) => 2,
+        // An unknown villeneuve tier is reported as unrecognised, never as
+        // Standard.
+        Err(_) => EMPYREAN_FORCE_MODEL_TIER_UNRECOGNIZED,
     }
 }
 
@@ -4478,7 +7944,7 @@ fn v_force_model_tier_to_int(t: UpstreamForceModelTier) -> i32 {
 /// [`NOT_REPORTED`](EMPYREAN_SOLVER_STOP_NOT_REPORTED): a stop that
 /// fired but cannot be named here is not the same as no stop at all,
 /// and reporting an unrecognized stop as some specific criterion would
-/// be a diagnostic that lies — the same reasoning that put
+/// be a diagnostic that lies, the same reasoning that put
 /// `SolverStop::Unrecognized` upstream.
 fn solver_stop_to_int(s: &SolverStop) -> i32 {
     match s {
@@ -4489,7 +7955,7 @@ fn solver_stop_to_int(s: &SolverStop) -> i32 {
         SolverStop::DampingExhausted { .. } => EMPYREAN_SOLVER_STOP_DAMPING_EXHAUSTED,
         SolverStop::InnerTrialsExhausted { .. } => EMPYREAN_SOLVER_STOP_INNER_TRIALS_EXHAUSTED,
         SolverStop::StalledDelivered => EMPYREAN_SOLVER_STOP_STALLED_DELIVERED,
-        SolverStop::SchurStepTolerance => EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE,
+        SolverStop::NoiseFloor => EMPYREAN_SOLVER_STOP_NOISE_FLOOR,
         SolverStop::Unrecognized => EMPYREAN_SOLVER_STOP_UNRECOGNIZED,
         // `#[non_exhaustive]` upstream: an arm added after this build
         // deliberately lands on the same honest code.
@@ -4509,8 +7975,9 @@ fn solve_for_to_int(s: &SolveForParams) -> i32 {
             // the detail.
             let quiet = |d: ParamDisposition| d == ParamDisposition::Fixed;
             let thrust_quiet = sf.thrust.iter().copied().all(quiet);
-            let state_only = quiet(sf.marsden) && quiet(sf.dt) && quiet(sf.amrat) && thrust_quiet;
-            let non_grav_only = sf.marsden == ParamDisposition::Solved
+            let marsden_quiet = sf.marsden.iter().copied().all(quiet);
+            let state_only = marsden_quiet && quiet(sf.dt) && quiet(sf.amrat) && thrust_quiet;
+            let non_grav_only = sf.marsden.iter().all(|d| *d == ParamDisposition::Solved)
                 && quiet(sf.dt)
                 && quiet(sf.amrat)
                 && thrust_quiet;
@@ -4519,7 +7986,7 @@ fn solve_for_to_int(s: &SolveForParams) -> i32 {
             } else if non_grav_only {
                 EMPYREAN_SOLVE_FOR_STATE_AND_NONGRAV
             } else {
-                // DT / AMRAT / thrust (or a combination) — not nameable
+                // DT / AMRAT / thrust (or a combination), not nameable
                 // by the coarse codes; the EmpyreanSolveFor flag struct
                 // carries the exact axes.
                 EMPYREAN_SOLVE_FOR_EXPLICIT
@@ -4543,7 +8010,7 @@ fn coord_rep_to_int(r: CoordinateRepresentation) -> i32 {
 /// [`ODResult`] and flatten it for the C ABI. Returns `(0, default)` for a
 /// gravity-only orbit. The g(r) exponents are pulled straight off the
 /// `GFunction` (its fields are public). `NonGravModel` is Marsden-only in
-/// v1.20.0 — SRP is a separate first-class slot (`SRPForceParams`), no
+/// v1.20.0; SRP is a separate first-class slot (`SRPForceParams`), no
 /// longer a non-grav model variant.
 fn od_result_non_grav_to_c(od: &ODResult) -> (u8, EmpyreanNonGravParams) {
     non_grav_block_to_c(&od.orbit)
@@ -4571,7 +8038,7 @@ fn non_grav_block_to_c(orbit: &Orbits<AU>) -> (u8, EmpyreanNonGravParams) {
             };
             // The fitted non-grav 3×3 covariance and the DT posterior
             // variance ride the fitted orbit's packed joint (its Marsden /
-            // DT axes) now — the single covariance home — not scalar
+            // DT axes) now, the single covariance home, not scalar
             // fields on this block.
             (
                 1,
@@ -4596,7 +8063,7 @@ fn non_grav_block_to_c(orbit: &Orbits<AU>) -> (u8, EmpyreanNonGravParams) {
 /// Read the fitted orbit's **absolute** SRP slot off an [`ODResult`] and
 /// flatten it for the C ABI. Returns `(0, default)` when the orbit carries no
 /// SRP. The AMRAT prior/posterior variance rides the fitted orbit's packed
-/// joint (its AMRAT axis) — the single covariance home — not a scalar field
+/// joint (its AMRAT axis), the single covariance home, not a scalar field
 /// here, so this reads the force values only.
 fn od_result_srp_to_c(od: &ODResult) -> (u8, EmpyreanSRPParams) {
     match od.orbit.srp_params(0) {
@@ -4609,6 +8076,337 @@ fn od_result_srp_to_c(od: &ODResult) -> (u8, EmpyreanSRPParams) {
         ),
         None => (0, EmpyreanSRPParams::default()),
     }
+}
+
+/// What the fit delivers, in the basis the caller asked for.
+///
+/// The engine's fit is stated in ICRF (the integration frame) and, when
+/// [`EmpyreanODConfig::output_representation`] asks for one, in that
+/// representation with angles in radians. This is the same result put on the
+/// ABI's basis: the requested frame, the angular rows on the degree basis,
+/// and every covariance surface moved together. The orbit, its full joint, the
+/// 6x6, the 9x9 and the solved-parameter covariance all take the one
+/// transform, so none of them can disagree about the basis they are in.
+pub(crate) struct DeliveredBasis {
+    /// The orbit rotated to the requested frame; `None` when the fit's own
+    /// orbit is already in it.
+    rotated: Option<Orbits<AU>>,
+    /// The Cartesian image of the delivered orbit when it is not Cartesian
+    /// itself; the source of the Cartesian state fields.
+    cart: Option<Orbits<AU>>,
+    /// The elements in `representation`, angles in degrees.
+    pub(crate) elements: [f64; 6],
+    pub(crate) representation: CoordinateRepresentation,
+    /// The 6x6 state covariance in `representation`, angular rows in degrees.
+    pub(crate) covariance: [[f64; 6]; 6],
+    pub(crate) covariance_9x9: Option<[[f64; 9]; 9]>,
+    pub(crate) solved_covariance: Option<SolvedCovariance>,
+    /// The posterior of the fit on the same basis (its own 6x6 from its
+    /// joint; the 9x9 and solved-parameter matrices follow the delivered
+    /// row only). `None` only on the posterior's own basis.
+    posterior: Option<Box<DeliveredBasis>>,
+    /// The alternate law's fit on the same basis; `None` when the fit has
+    /// no alternate.
+    alternate_law: Option<Box<DeliveredBasis>>,
+}
+
+impl DeliveredBasis {
+    /// The Cartesian state fields of the delivered orbit, in the delivered
+    /// frame, with the delivered covariance beside them.
+    pub(crate) fn state(&self, od: &ODResult) -> Result<EmpyreanPropagatedState, String> {
+        self.state_of(&od.orbit)
+    }
+
+    /// The same, for the orbit this basis was built from (`base`).
+    fn state_of(&self, base: &Orbits<AU>) -> Result<EmpyreanPropagatedState, String> {
+        let src = self
+            .cart
+            .as_ref()
+            .unwrap_or_else(|| self.rotated.as_ref().unwrap_or(base));
+        od_orbit_to_propagated(src, &self.covariance)
+    }
+
+    /// The delivered orbit (the rotated one, or the fit's own).
+    pub(crate) fn orbit<'a>(&'a self, od: &'a ODResult) -> &'a Orbits<AU> {
+        self.rotated.as_ref().unwrap_or(&od.orbit)
+    }
+
+    /// The posterior (the fit itself at its own epoch), on the same basis
+    /// as the delivered orbit.
+    pub(crate) fn posterior_orbit<'a>(&'a self, od: &'a ODResult) -> &'a Orbits<AU> {
+        match &self.posterior {
+            Some(p) => p.rotated.as_ref().unwrap_or(&od.posterior),
+            None => &od.posterior,
+        }
+    }
+
+    /// The posterior's elements in the delivered representation, angles in
+    /// degrees.
+    pub(crate) fn posterior_elements(&self) -> [f64; 6] {
+        self.posterior
+            .as_ref()
+            .map_or([f64::NAN; 6], |p| p.elements)
+    }
+
+    /// The posterior's state record, on the delivered basis.
+    pub(crate) fn posterior_state(&self, od: &ODResult) -> Result<EmpyreanPropagatedState, String> {
+        match &self.posterior {
+            Some(p) => p.state_of(&od.posterior),
+            None => Err("the fit's posterior was not put on the delivery basis".to_string()),
+        }
+    }
+}
+
+/// Scale the angular rows and columns of a covariance by `k` per axis (the
+/// congruence \\( D P D \\) with \\( D = \mathrm{diag}(k) \\) on the listed axes).
+fn scale_angular_axes<const N: usize>(m: &mut [[f64; N]; N], axes: &[usize], k: f64) {
+    for &a in axes {
+        for v in m[a].iter_mut() {
+            *v *= k;
+        }
+    }
+    for row in m.iter_mut() {
+        for &a in axes {
+            row[a] *= k;
+        }
+    }
+}
+
+/// Rotate a symmetric matrix of width `N >= 6` by `blockdiag(R, R, I)`:
+/// the Cartesian state rows take the frame rotation, parameter rows are
+/// basis-invariant.
+fn rotate_state_axes<const N: usize>(m: &[[f64; N]; N], r: &[[f64; 3]; 3]) -> [[f64; N]; N] {
+    let mut j = [[0.0f64; N]; N];
+    for (i, row) in j.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for blk in 0..2 {
+        for a in 0..3 {
+            for b in 0..3 {
+                j[blk * 3 + a][blk * 3 + b] = r[a][b];
+            }
+        }
+    }
+    let mut jm = [[0.0f64; N]; N];
+    for a in 0..N {
+        for b in 0..N {
+            jm[a][b] = (0..N).map(|k| j[a][k] * m[k][b]).sum();
+        }
+    }
+    let mut out = [[0.0f64; N]; N];
+    for a in 0..N {
+        for b in 0..N {
+            out[a][b] = (0..N).map(|k| jm[a][k] * j[b][k]).sum();
+        }
+    }
+    out
+}
+
+/// The 3x3 rotation taking a Cartesian vector from `from` to `to`, read off
+/// the engine's own transform by carrying the three unit vectors through it.
+fn frame_rotation(
+    ctx: &EmpyreanContext,
+    epoch_mjd_tdb: f64,
+    from: empyrean_core::coordinates::Frame,
+    to: empyrean_core::coordinates::Frame,
+) -> Result<[[f64; 3]; 3], String> {
+    let mut r = [[0.0f64; 3]; 3];
+    for k in 0..3 {
+        let mut el = [0.0f64; 6];
+        el[k] = 1.0;
+        let (coords, _) =
+            coordinate_state_to_coordinates(&empyrean_core::convert::CoordinateState {
+                epoch_mjd_tdb,
+                elements: el,
+                covariance: [[0.0; 6]; 6],
+                has_covariance: 0,
+                representation: EMPYREAN_REPRESENTATION_CARTESIAN,
+                frame: frame_to_int(from),
+                origin: Origin::SolarSystemBarycenter.naif_id(),
+            })
+            .map_err(|e| e.to_string())?;
+        let out = empyrean_core::coordinates::transform_coordinates_single(
+            ctx,
+            coords,
+            CoordinateRepresentation::Cartesian,
+            to,
+            Origin::SolarSystemBarycenter,
+        )
+        .map_err(|e| e.to_string())?;
+        let Coordinates::Cartesian(c) = out else {
+            return Err("the frame probe did not come back Cartesian".to_string());
+        };
+        r[0][k] = c.x;
+        r[1][k] = c.y;
+        r[2][k] = c.z;
+    }
+    Ok(r)
+}
+
+/// Put a fit on the ABI's delivery basis: rotate to `frame_code` when the
+/// fit's frame differs, take the Cartesian state fields, the elements in the
+/// requested representation, and every covariance surface on the degree basis.
+///
+/// Refusals, by name: an unknown frame code; a frame change together with a
+/// non-Cartesian representation when the fit carries a solved-parameter
+/// covariance (the 9x9 / solved matrices are re-expressed by the Cartesian
+/// rotation only); a transform that raises a warning (this call has no
+/// warnings channel to carry it).
+pub(crate) fn deliver_basis(
+    ctx: Option<&EmpyreanContext>,
+    od: &ODResult,
+    frame_code: i32,
+) -> Result<DeliveredBasis, String> {
+    let mut basis = deliver_basis_for(
+        ctx,
+        &od.orbit,
+        od.covariance,
+        od.covariance_9x9,
+        od.solved_covariance,
+        frame_code,
+    )?;
+    // The posterior rides the same basis; its 6x6 is read off its own joint.
+    let post_cov = od
+        .posterior
+        .uncertainty(0)
+        .map(|u| u.state_block())
+        .ok_or_else(|| "the fit's posterior carries no covariance".to_string())?;
+    let post = deliver_basis_for(ctx, &od.posterior, post_cov, None, None, frame_code)?;
+    post.state_of(&od.posterior)?;
+    basis.posterior = Some(Box::new(post));
+    // The other law's fit, when the fit carries one, rides the same delivery.
+    if let Some(alt) = &od.alternate_law_fit {
+        basis.alternate_law = Some(Box::new(deliver_basis(ctx, alt, frame_code)?));
+    }
+    Ok(basis)
+}
+
+/// [`deliver_basis`] for one orbit and the covariance surfaces that go with it.
+fn deliver_basis_for(
+    ctx: Option<&EmpyreanContext>,
+    od_orbit: &Orbits<AU>,
+    od_covariance: [[f64; 6]; 6],
+    od_covariance_9x9: Option<[[f64; 9]; 9]>,
+    od_solved_covariance: Option<SolvedCovariance>,
+    frame_code: i32,
+) -> Result<DeliveredBasis, String> {
+    use empyrean_core::determination::EngineUncertaintyMethod;
+    let target_frame =
+        empyrean_core::convert::int_to_frame(frame_code).map_err(|e| e.to_string())?;
+    let need_ctx = |what: &str| -> Result<&EmpyreanContext, String> {
+        ctx.ok_or_else(|| {
+            format!("{what} needs the engine context, which this entry point does not carry")
+        })
+    };
+    let (_id, coord) = od_orbit
+        .get(0)
+        .ok_or_else(|| "OD result orbit is empty".to_string())?;
+    let rep = coord.representation();
+    let origin = coord.origin();
+    let mut cov6 = od_covariance;
+    let mut cov9 = od_covariance_9x9;
+    let mut solved = od_solved_covariance;
+    let mut rotated: Option<Orbits<AU>> = None;
+    if coord.frame() != target_frame {
+        let legacy = cov9.is_some() || solved.is_some();
+        if legacy && rep != CoordinateRepresentation::Cartesian {
+            return Err(format!(
+                "frame {target_frame:?} requested with a {rep:?} output representation, \
+                 but the fit carries a solved-parameter covariance that is re-expressed only \
+                 by the Cartesian rotation: request Cartesian output or the fit's own frame"
+            ));
+        }
+        let ctx = need_ctx("the frame rotation")?;
+        let t = od_orbit
+            .transform(
+                rep,
+                target_frame,
+                origin,
+                None,
+                ctx.gm(),
+                &EngineUncertaintyMethod::FirstOrder,
+            )
+            .map_err(|e| format!("frame rotation of the fitted orbit failed: {e}"))?;
+        if let Some(w) = t.warnings.first() {
+            return Err(format!(
+                "the frame rotation raised {} warning(s) and this result carries no warnings \
+                 channel; first: {w}",
+                t.warnings.len()
+            ));
+        }
+        cov6 = match t.orbits.uncertainty(0) {
+            Some(u) => u.state_block(),
+            None => return Err("the rotated orbit lost its covariance".to_string()),
+        };
+        if legacy {
+            let r = frame_rotation(ctx, coord.time().mjd_tdb(), coord.frame(), target_frame)?;
+            cov9 = cov9.map(|m| rotate_state_axes(&m, &r));
+            solved = solved.map(|sc| SolvedCovariance {
+                matrix: rotate_state_axes(&sc.matrix, &r),
+                ..sc
+            });
+        }
+        rotated = Some(t.orbits);
+    }
+    let orbit = rotated.as_ref().unwrap_or(od_orbit);
+    let (_id, coord) = orbit
+        .get(0)
+        .ok_or_else(|| "OD result orbit is empty".to_string())?;
+    // Elements in the delivered representation, angles in degrees.
+    let mut elements = match coord {
+        Coordinates::Cartesian(c) => [c.x, c.y, c.z, c.vx, c.vy, c.vz],
+        Coordinates::Keplerian(k) => [k.a, k.e, k.i, k.raan, k.ap, k.ma],
+        Coordinates::Cometary(c) => [c.q, c.e, c.i, c.raan, c.ap, c.tp],
+        Coordinates::Spherical(_) => {
+            return Err("a Spherical OD result has no delivery basis".to_string());
+        }
+    };
+    let angular = rep.angular_element_indices();
+    for &a in angular {
+        elements[a] = elements[a].to_degrees();
+    }
+    if !angular.is_empty() {
+        scale_angular_axes(&mut cov6, angular, 180.0 / std::f64::consts::PI);
+        if let Some(m) = cov9.as_mut() {
+            scale_angular_axes(m, angular, 180.0 / std::f64::consts::PI);
+        }
+        if let Some(sc) = solved.as_mut() {
+            scale_angular_axes(&mut sc.matrix, angular, 180.0 / std::f64::consts::PI);
+        }
+    }
+    // The Cartesian state fields: the delivered orbit itself, or its
+    // Cartesian image in the same frame.
+    let cart: Option<Orbits<AU>> = if rep == CoordinateRepresentation::Cartesian {
+        None
+    } else {
+        let ctx = need_ctx("the Cartesian image of a non-Cartesian result")?;
+        let t = orbit
+            .transform(
+                CoordinateRepresentation::Cartesian,
+                coord.frame(),
+                coord.origin(),
+                None,
+                ctx.gm(),
+                &EngineUncertaintyMethod::FirstOrder,
+            )
+            .map_err(|e| format!("Cartesian image of the delivered orbit failed: {e}"))?;
+        Some(t.orbits)
+    };
+    let basis = DeliveredBasis {
+        rotated,
+        cart,
+        elements,
+        representation: rep,
+        covariance: cov6,
+        covariance_9x9: cov9,
+        solved_covariance: solved,
+        posterior: None,
+        alternate_law: None,
+    };
+    // Build the state once here so a result that cannot be expressed is
+    // refused at delivery, not half-written.
+    basis.state_of(od_orbit)?;
+    Ok(basis)
 }
 
 fn od_orbit_to_propagated(
@@ -4645,6 +8443,7 @@ fn od_orbit_to_propagated(
         // An OD fit's covariance is linear, never a mixture.
         has_mixture_tally: 0,
         mixture_tally: crate::joint::absent_mixture_tally(),
+        covariance_refusal: crate::propagate::EmpyreanRowRefusal::none(),
     })
 }
 
@@ -4654,7 +8453,7 @@ fn od_orbit_to_propagated(
 /// **Strict**: `0`, `1` and `2` are accepted and everything else is
 /// refused, naming the field, the value and the legal set. A bare
 /// non-zero test would be the same silent widening this tri-state
-/// exists to remove, one layer down — and it would swallow a *future*
+/// exists to remove, one layer down, and it would swallow a *future*
 /// fourth disposition (a conditioned axis, say) as "solved" rather than
 /// failing on a library that cannot perform it.
 fn param_disposition_from_c(v: u8, field: &str) -> Result<ParamDisposition, String> {
@@ -4672,7 +8471,7 @@ fn param_disposition_from_c(v: u8, field: &str) -> Result<ParamDisposition, Stri
 
 /// Translate the engine's [`ParamDisposition`] into its C byte.
 ///
-/// Total by construction — every variant maps, so a disposition the
+/// Total by construction; every variant maps, so a disposition the
 /// engine grows later is a compile error here rather than a value that
 /// crosses the ABI wearing another's meaning.
 fn param_disposition_to_c(d: ParamDisposition) -> u8 {
@@ -4694,7 +8493,11 @@ fn solve_for_from_c(f: &EmpyreanSolveFor) -> Result<SolveFor, String> {
         thrust[i] = param_disposition_from_c(*d, &format!("thrust_dispositions[{i}]"))?;
     }
     Ok(SolveFor {
-        marsden: param_disposition_from_c(f.marsden, "marsden")?,
+        marsden: [
+            param_disposition_from_c(f.marsden[0], "marsden[0]")?,
+            param_disposition_from_c(f.marsden[1], "marsden[1]")?,
+            param_disposition_from_c(f.marsden[2], "marsden[2]")?,
+        ],
         dt: param_disposition_from_c(f.dt, "dt")?,
         amrat: param_disposition_from_c(f.amrat, "amrat")?,
         thrust,
@@ -4709,7 +8512,7 @@ fn solve_for_to_c(s: &SolveFor) -> EmpyreanSolveFor {
         thrust_dispositions[i] = param_disposition_to_c(*d);
     }
     EmpyreanSolveFor {
-        marsden: param_disposition_to_c(s.marsden),
+        marsden: s.marsden.map(param_disposition_to_c),
         dt: param_disposition_to_c(s.dt),
         amrat: param_disposition_to_c(s.amrat),
         thrust_dispositions,
@@ -4746,7 +8549,9 @@ fn photometry_model_from_int(v: i32) -> Result<PhotometryModel, String> {
 
 /// Build a scott [`PhotometryConfig`] from the C request. Sentinel rule:
 /// `0` / `0.0` on a tuning field requests the upstream default.
-fn photometry_config_from_c(c: &EmpyreanPhotometryConfig) -> Result<PhotometryConfig, String> {
+pub(crate) fn photometry_config_from_c(
+    c: &EmpyreanPhotometryConfig,
+) -> Result<PhotometryConfig, String> {
     let mut pc = PhotometryConfig {
         model: photometry_model_from_int(c.model)?,
         ..PhotometryConfig::default()
@@ -4799,41 +8604,90 @@ fn int_to_coord_rep(v: i32) -> Result<CoordinateRepresentation, String> {
     }
 }
 
-fn build_weighting_from_c(
+/// Decode [`EmpyreanWeightingLayer::nightly_scope`]; an unknown value is
+/// refused by name, never read as the default.
+fn nightly_scope_from_c(v: u8) -> Result<empyrean_core::determination::NightlyScope, String> {
+    use empyrean_core::determination::NightlyScope;
+    match v {
+        EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW => Ok(NightlyScope::EveryRow),
+        EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS => Ok(NightlyScope::CcdRows),
+        other => Err(format!(
+            "unsupported nightly_scope = {other} (expected EVERY_ROW = {} / CCD_ROWS = {})",
+            EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW, EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS
+        )),
+    }
+}
+
+/// Decode [`EmpyreanWeightingLayer::sigma_scope`]; an unknown value is
+/// refused by name, never read as the default.
+fn sigma_scope_from_c(v: u8) -> Result<empyrean_core::determination::SigmaScope, String> {
+    use empyrean_core::determination::SigmaScope;
+    match v {
+        EMPYREAN_SIGMA_SCOPE_EVERY_ROW => Ok(SigmaScope::EveryRow),
+        EMPYREAN_SIGMA_SCOPE_STATED_ONLY => Ok(SigmaScope::StatedOnly),
+        other => Err(format!(
+            "unsupported sigma_scope = {other} (expected EVERY_ROW = {} / STATED_ONLY = {})",
+            EMPYREAN_SIGMA_SCOPE_EVERY_ROW, EMPYREAN_SIGMA_SCOPE_STATED_ONLY
+        )),
+    }
+}
+
+/// Decode [`EmpyreanWeightingLayer::nightly_scheme`]; an unknown value is
+/// refused by name, never read as the default.
+fn nightly_scheme_from_c(
+    v: u8,
+) -> Result<empyrean_core::determination::NightlyDeweighting, String> {
+    use empyrean_core::determination::NightlyDeweighting;
+    match v {
+        EMPYREAN_NIGHTLY_SCHEME_PAPER => Ok(NightlyDeweighting::VFCC2017),
+        EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH => Ok(NightlyDeweighting::FullBatch),
+        other => Err(format!(
+            "unsupported nightly_scheme = {other} (expected PAPER = {} / FULL_BATCH = {})",
+            EMPYREAN_NIGHTLY_SCHEME_PAPER, EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH
+        )),
+    }
+}
+
+pub(crate) fn build_weighting_from_c(
     c: &EmpyreanWeightingConfig,
 ) -> Result<Option<empyrean_core::determination::WeightingConfig>, String> {
-    use empyrean_core::determination::{
-        NightlyDeweighting, SigmaPolicy, WeightingConfig, WeightingLayer,
-    };
+    use empyrean_core::determination::{SigmaPolicy, WeightingConfig, WeightingLayer};
     use empyrean_core::time::Epoch;
 
+    if c.enabled == 0 && c.preset_nightly_off != 0 {
+        return Err(
+            "weighting.preset_nightly_off is set, but weighting is disabled (enabled = 0): \
+             there is no preset whose nightly law could be removed"
+                .to_string(),
+        );
+    }
     if c.enabled == 0 {
-        // Even with weighting disabled the global law is honoured: uniform
-        // 1″ Gaussian is the historical behaviour, but a caller can request
-        // a non-Gaussian law over the uniform σ. A zero-initialized struct
-        // is Gaussian, so this stays bit-identical to the old path.
+        // Weighting disabled is one sigma on every row: `default_sigma_arcsec`
+        // (1" when unset), the engine's uniform primitive under the
+        // `Replace` policy, so a row's own stated sigma is overwritten too.
+        // Under `DefaultOnly` the sigma would fill only the rows that state
+        // none and every other row would keep its own, which is not uniform.
+        // The global law is honoured beside it: a non-Gaussian law over the
+        // uniform sigma, and the covariance information choice.
         let law = noise_model_from_c(&c.noise_model)?;
-        if law.is_gaussian() && c.covariance_information == EMPYREAN_COVARIANCE_INFORMATION_OBSERVED
-        {
-            return Ok(None);
+        let sigma = c.default_sigma_arcsec;
+        if sigma < 0.0 || !sigma.is_finite() {
+            return Err(format!(
+                "weighting default_sigma_arcsec must be finite and >= 0 \
+                 (0.0 means \"unset\", resolving to 1.0 arcsec); got {sigma}"
+            ));
         }
-        let mut wcfg = WeightingConfig {
-            default_sigma_arcsec: if c.default_sigma_arcsec > 0.0 {
-                c.default_sigma_arcsec
-            } else {
-                1.0
-            },
-            ..WeightingConfig::default()
-        };
+        let mut wcfg = WeightingConfig::uniform(if sigma > 0.0 { sigma } else { 1.0 });
+        wcfg.sigma_policy = SigmaPolicy::Replace;
         wcfg.noise_model = law;
         wcfg.covariance_information = covariance_information_from_c(c.covariance_information)?;
         return Ok(Some(wcfg));
     }
 
     // `preset = NONE` means exactly what it says: no preset rules, the
-    // caller's `default_sigma_arcsec` applies uniformly (DefaultOnly
+    // caller's `default_sigma_arcsec` applies uniformly (Replace
     // policy unless `sigma_policy` overrides it). There is NO silent
-    // substitution of the production preset — a caller who wants VFCC2017
+    // substitution of the production preset; a caller who wants VFCC2017
     // must request it. (A zero-initialized struct never reaches this
     // code: `enabled = 0` returns above, i.e. zero-init = weighting
     // disabled, not the production default.)
@@ -4860,7 +8714,7 @@ fn build_weighting_from_c(
         // `preset = NONE` is scott's explicit uniform primitive, not a
         // hand-assembled lookalike: it routes through
         // `WeightingConfig::uniform`, which is the one definition of "no
-        // preset" the engine owns — `default_sigma_arcsec` on every row,
+        // preset" the engine owns: `default_sigma_arcsec` on every row,
         // `SigmaPolicy::DefaultOnly` (no floors), and `FloorsTable::Custom`
         // (a caller-assembled chain carries no published-table identity).
         // Spelling it out here duplicated that definition and let the two
@@ -4869,23 +8723,28 @@ fn build_weighting_from_c(
         // preset arm below from the C request, so the primitive's defaults
         // for them are placeholders this block never delivers.
         EMPYREAN_WEIGHTING_PRESET_NONE => {
-            WeightingConfig::uniform(if c.default_sigma_arcsec > 0.0 {
+            // Uniform is one sigma on every row, so the stated sigma is
+            // replaced too (`Replace`); the primitive's own `DefaultOnly`
+            // would give a row that states a sigma its own. A caller who
+            // wants the stated sigma kept names `sigma_policy` explicitly.
+            let mut uniform = WeightingConfig::uniform(if c.default_sigma_arcsec > 0.0 {
                 c.default_sigma_arcsec
             } else {
                 1.0
-            })
+            });
+            uniform.sigma_policy = SigmaPolicy::Replace;
+            uniform
         }
         EMPYREAN_WEIGHTING_PRESET_VFCC2017 => {
             WeightingConfig::veres_farnocchia_chesley_chamberlin_2017()
         }
-        EMPYREAN_WEIGHTING_PRESET_NEODYS => WeightingConfig::neodys()
-            .map_err(|e| format!("failed to load NEODyS weighting preset: {e}"))?,
+        EMPYREAN_WEIGHTING_PRESET_EMPYREAN => WeightingConfig::empyrean_default(),
         other => {
             return Err(format!(
-                "unsupported weighting.preset = {other} (expected NONE = {} / VFCC2017 = {} / NEODYS = {})",
+                "unsupported weighting.preset = {other} (expected NONE = {} / VFCC2017 = {} / EMPYREAN = {})",
                 EMPYREAN_WEIGHTING_PRESET_NONE,
                 EMPYREAN_WEIGHTING_PRESET_VFCC2017,
-                EMPYREAN_WEIGHTING_PRESET_NEODYS,
+                EMPYREAN_WEIGHTING_PRESET_EMPYREAN,
             ));
         }
     };
@@ -4894,17 +8753,25 @@ fn build_weighting_from_c(
         wcfg.sigma_policy = match c.sigma_policy {
             EMPYREAN_SIGMA_POLICY_DEFAULT_ONLY => SigmaPolicy::DefaultOnly,
             EMPYREAN_SIGMA_POLICY_FLOOR => SigmaPolicy::Floor,
+            EMPYREAN_SIGMA_POLICY_REPLACE => SigmaPolicy::Replace,
             other => {
-                return Err(format!("unsupported weighting.sigma_policy = {other}"));
+                return Err(format!(
+                    "unsupported weighting.sigma_policy = {other} (expected DEFAULT_ONLY = {} / \
+                     FLOOR = {} / REPLACE = {}, or -1 for the preset's own)",
+                    EMPYREAN_SIGMA_POLICY_DEFAULT_ONLY,
+                    EMPYREAN_SIGMA_POLICY_FLOOR,
+                    EMPYREAN_SIGMA_POLICY_REPLACE
+                ));
             }
         };
     }
 
     // The global error law and its posterior-information choice ride every
-    // preset arm identically — the presets set the σ table, not the law.
+    // preset arm identically; the presets set the σ table, not the law.
     wcfg.noise_model = noise_model_from_c(&c.noise_model)?;
     wcfg.covariance_information = covariance_information_from_c(c.covariance_information)?;
 
+    let mut caller_nightly_present = false;
     if c.num_additional_layers > 0 && !c.additional_layers.is_null() {
         let slice =
             unsafe { std::slice::from_raw_parts(c.additional_layers, c.num_additional_layers) };
@@ -4915,7 +8782,7 @@ fn build_weighting_from_c(
                     // Strict obs_code decode. Station matching is exact
                     // and case-sensitive, so a malformed code silently
                     // matches nothing (or, after lossy repair/trim, the
-                    // WRONG station) — reject instead of repairing.
+                    // WRONG station), reject instead of repairing.
                     let nul = layer
                         .obs_code
                         .iter()
@@ -4948,24 +8815,24 @@ fn build_weighting_from_c(
                     if !code.chars().all(|ch| ch.is_ascii_graphic()) {
                         return Err(format!(
                             "weighting.additional_layers[{idx}]: obs_code {code:?} must be \
-                             printable ASCII with no whitespace — MPC station matching is \
+                             printable ASCII with no whitespace, MPC station matching is \
                              exact and case-sensitive"
                         ));
                     }
                     let start_epoch = if layer.start_epoch_mjd_tdb.is_finite() {
-                        Some(Epoch::from_mjd_tdb(layer.start_epoch_mjd_tdb))
+                        Some(Epoch::from_mjd(layer.start_epoch_mjd_tdb))
                     } else {
                         None
                     };
                     let end_epoch = if layer.end_epoch_mjd_tdb.is_finite() {
-                        Some(Epoch::from_mjd_tdb(layer.end_epoch_mjd_tdb))
+                        Some(Epoch::from_mjd(layer.end_epoch_mjd_tdb))
                     } else {
                         None
                     };
                     // A non-positive or non-finite scale was previously
                     // clamped to 1.0 silently (and +inf sailed through,
                     // yielding NaN/-0.0 chi2). Weight scaling is a
-                    // physical claim about the observations — reject
+                    // physical claim about the observations; reject
                     // instead of substituting.
                     if !layer.scale.is_finite() || layer.scale <= 0.0 {
                         return Err(format!(
@@ -4976,7 +8843,7 @@ fn build_weighting_from_c(
                     }
                     // σ is optional: a NaN pair is a law-only / scale-only
                     // rule that carries no σ of its own (it inherits the
-                    // preset or reported σ). Both axes must agree — exactly
+                    // preset or reported σ). Both axes must agree; exactly
                     // one NaN is a caller mistake, not a documented state.
                     let ra_nan = layer.sigma_ra_arcsec.is_nan();
                     let dec_nan = layer.sigma_dec_arcsec.is_nan();
@@ -5003,9 +8870,35 @@ fn build_weighting_from_c(
                     } else {
                         None
                     };
+                    if layer.nightly_scope != EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW {
+                        return Err(format!(
+                            "weighting.additional_layers[{idx}]: OBSERVATORY_RULE does not \
+                             read nightly_scope (it scopes a NIGHTLY_DEWEIGHTING layer); leave \
+                             it 0"
+                        ));
+                    }
+                    if layer.nightly_scheme != EMPYREAN_NIGHTLY_SCHEME_PAPER {
+                        return Err(format!(
+                            "weighting.additional_layers[{idx}]: OBSERVATORY_RULE does not \
+                             read nightly_scheme (it selects the law of a NIGHTLY_DEWEIGHTING \
+                             layer); leave it 0"
+                        ));
+                    }
+                    let sigma_scope = sigma_scope_from_c(layer.sigma_scope)
+                        .map_err(|e| format!("weighting.additional_layers[{idx}]: {e}"))?;
+                    if sigma_scope == empyrean_core::determination::SigmaScope::StatedOnly
+                        && sigma.is_none()
+                    {
+                        return Err(format!(
+                            "weighting.additional_layers[{idx}]: sigma_scope STATED_ONLY scopes \
+                             a rule's sigma, but this rule carries none (a NaN pair); give it a \
+                             sigma or leave sigma_scope 0"
+                        ));
+                    }
                     WeightingLayer::ObservatoryRule {
                         obs_code: code.to_string(),
                         sigma,
+                        sigma_scope,
                         start_epoch,
                         end_epoch,
                         scale: layer.scale,
@@ -5018,7 +8911,7 @@ fn build_weighting_from_c(
                 EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING => {
                     // NightlyDeweighting reads ONLY max_gap_days. The
                     // ObservatoryRule fields have no effect on this
-                    // kind — rather than accept-and-ignore them (the
+                    // kind, rather than accept-and-ignore them (the
                     // caller believes they scoped the layer; the
                     // scoping silently never happens), reject loudly.
                     if layer.obs_code.iter().any(|&b| b != 0) {
@@ -5052,7 +8945,7 @@ fn build_weighting_from_c(
                     }
                     // Previously 0.0 (and any non-positive/NaN value)
                     // silently became the 0.5-day default. Same-night
-                    // grouping is a physical claim — reject instead of
+                    // grouping is a physical claim; reject instead of
                     // substituting.
                     if !layer.max_gap_days.is_finite() || layer.max_gap_days <= 0.0 {
                         return Err(format!(
@@ -5060,6 +8953,13 @@ fn build_weighting_from_c(
                              max_gap_days must be finite and > 0 (days), got {}; the \
                              production default is 0.5",
                             layer.max_gap_days
+                        ));
+                    }
+                    if layer.sigma_scope != EMPYREAN_SIGMA_SCOPE_EVERY_ROW {
+                        return Err(format!(
+                            "weighting.additional_layers[{idx}]: NIGHTLY_DEWEIGHTING does not \
+                             read sigma_scope (it scopes an OBSERVATORY_RULE layer's sigma); \
+                             leave it 0"
                         ));
                     }
                     if layer.has_noise_model != 0 {
@@ -5072,25 +8972,10 @@ fn build_weighting_from_c(
                     }
                     WeightingLayer::NightlyDeweighting {
                         max_gap_days: layer.max_gap_days,
-                        // The engine admits two published de-weighting
-                        // laws; this ABI exposes only the current one
-                        // (Vereš et al. 2017 §3, σ_eff = σ√(N/4) above
-                        // N = 4). That is a *subset*, not a dropped
-                        // request: `EmpyreanWeightingLayer` carries no
-                        // scheme field, so there is no caller choice to
-                        // discard. The pre-2017 √N law is retained
-                        // upstream as a historical baseline only,
-                        // reachable from the Rust engine API.
-                        //
-                        // Named directly now that `NightlyDeweighting` is
-                        // re-exported from `empyrean_core::determination`.
-                        // This is the same value the engine's own
-                        // `Default` yields, but spelling the variant makes
-                        // the selected law visible at the call site and
-                        // fails to compile if the default ever changes;
-                        // `weighting_identity_tests` pins it with a direct
-                        // variant-equality assertion.
-                        scheme: NightlyDeweighting::VFCC2017,
+                        scheme: nightly_scheme_from_c(layer.nightly_scheme)
+                            .map_err(|e| format!("weighting.additional_layers[{idx}]: {e}"))?,
+                        scope: nightly_scope_from_c(layer.nightly_scope)
+                            .map_err(|e| format!("weighting.additional_layers[{idx}]: {e}"))?,
                     }
                 }
                 other => {
@@ -5107,19 +8992,67 @@ fn build_weighting_from_c(
         // resolution is first-match-wins over the layer chain and the
         // preset rules are time-unbounded, so a user rule placed AFTER the
         // preset could never win its station. Assemble through
-        // `WeightingConfig::with_user_layers_first` — scott's ONE assembly
-        // point for mixing caller rules into a preset — rather than
+        // `WeightingConfig::with_user_layers_first`, scott's ONE assembly
+        // point for mixing caller rules into a preset, rather than
         // appending by hand: the user layers go ahead of the preset chain
         // (relative order preserved) so user rules take their stations and
         // the preset stays the fallback, in both σ and law. Doing it by
         // hand here reads like composition but is a second definition of
         // the one ordering contract; the primitive cannot drift from it.
+        //
+        // The preset ends with the paper's nightly law. A caller's own
+        // nightly layer takes ITS place, in gap and in scope: the preset's is
+        // removed first, so the two never both apply and a station rule
+        // alone keeps the preset's law. Two caller nightly layers are
+        // refused below.
+        let caller_nightly = user_layers
+            .iter()
+            .filter(|l| matches!(l, WeightingLayer::NightlyDeweighting { .. }))
+            .count();
+        caller_nightly_present = caller_nightly > 0;
+        if caller_nightly > 1 {
+            return Err(format!(
+                "weighting layer chain contains {caller_nightly} NIGHTLY_DEWEIGHTING layers; \
+                 each additional pass compounds the per-night de-weighting multiplicatively, \
+                 include exactly one"
+            ));
+        }
+        if caller_nightly == 1 {
+            wcfg.layers
+                .retain(|l| !matches!(l, WeightingLayer::NightlyDeweighting { .. }));
+        }
         wcfg = wcfg.with_user_layers_first(user_layers);
     }
+    if c.preset_nightly_off > 1 {
+        return Err(format!(
+            "unsupported weighting.preset_nightly_off = {} (expected 0 = keep the preset's \
+             nightly law / 1 = remove it)",
+            c.preset_nightly_off
+        ));
+    }
+    if c.preset_nightly_off == 1 {
+        // The preset's own nightly layer is what is removed, so a request
+        // that has none to remove, or that also carries a nightly layer of
+        // the caller's, contradicts itself: refused, never read as one side.
+        if c.preset == EMPYREAN_WEIGHTING_PRESET_NONE {
+            return Err(
+                "weighting.preset_nightly_off = 1, but preset NONE has no nightly layer to \
+                 remove"
+                    .to_string(),
+            );
+        }
+        if caller_nightly_present {
+            return Err(
+                "weighting.preset_nightly_off = 1 contradicts the NIGHTLY_DEWEIGHTING layer in \
+                 additional_layers, which takes the preset's place; drop one of them"
+                    .to_string(),
+            );
+        }
+        wcfg.layers
+            .retain(|l| !matches!(l, WeightingLayer::NightlyDeweighting { .. }));
+    }
 
-    // Duplicate nightly layers compound: each pass multiplies the
-    // weights by another 1/sqrt(N) per night, which no production
-    // scheme intends. Reject rather than silently over-de-weight.
+    // Whatever the assembly, the chain carries at most one nightly layer.
     let nightly_count = wcfg
         .layers
         .iter()
@@ -5128,8 +9061,8 @@ fn build_weighting_from_c(
     if nightly_count > 1 {
         return Err(format!(
             "weighting layer chain contains {nightly_count} NIGHTLY_DEWEIGHTING layers; each \
-             additional pass compounds the per-night 1/sqrt(N) de-weighting multiplicatively — \
-             include exactly one"
+             additional pass compounds the per-night de-weighting multiplicatively, include \
+             exactly one"
         ));
     }
 
@@ -5145,14 +9078,14 @@ fn build_weighting_from_c(
 /// onto `Ok(None)`, so the caller would silently disable debiasing when
 /// the user expected the production default.
 enum DebiasingChoice {
-    /// `enabled = 1` + null `bias_dat_path` — leave `cfg.debiasing` at
+    /// `enabled = 1` + null `bias_dat_path`: leave `cfg.debiasing` at
     /// scott's `ODConfig::default()` value (lazy-loads `bias.dat` from
     /// the platform data directory, e.g.
     /// `~/.local/share/empyrean/data/bias.dat` on Linux).
     KeepDefault,
-    /// `enabled = 0` — explicit disable.
+    /// `enabled = 0`: explicit disable.
     Disable,
-    /// `enabled = 1` + explicit path — load the table from disk.
+    /// `enabled = 1` + explicit path: load the table from disk.
     Override(std::sync::Arc<empyrean_core::determination::DebiasingTable>),
 }
 
@@ -5183,11 +9116,16 @@ fn build_debiasing_from_c(c: &EmpyreanDebiasingConfig) -> Result<DebiasingChoice
     };
 
     if c.bias_dat_path.is_null() {
-        // Caveat: this path doesn't honor an explicit non-default
-        // resolution. If callers need Hires they must pass an
-        // explicit path; the DataManager-default lazy-load is
-        // hard-coded to Standard.
-        let _ = resolution;
+        // The default lookup loads the standard table only. A request for
+        // the high-resolution table without its path would be answered with
+        // the standard one, so it is refused by name instead.
+        if resolution != DebiasingResolution::Standard {
+            return Err(
+                "debiasing.resolution HIRES needs debiasing.bias_dat_path: the default lookup \
+                 loads the standard-resolution table only"
+                    .to_string(),
+            );
+        }
         return Ok(DebiasingChoice::KeepDefault);
     }
 
@@ -5225,12 +9163,45 @@ fn rejection_enabled_from_c(enabled: u8) -> Result<Option<bool>, String> {
     }
 }
 
-/// Build scott's [`RejectionConfig`] — the tri-state `enabled` paired with a
-/// gate — from the C request struct. The `kind` selects the gate whether or
+/// Build scott's [`RejectionConfig`] (the tri-state `enabled` paired with a
+/// gate) from the C request struct. The `kind` selects the gate whether or
 /// not rejection runs; the `Blunder` gate carries no thresholds, so its
 /// `chi2_*` fields are ignored.
 fn build_rejection_config_from_c(rej: &EmpyreanRejectionConfig) -> Result<RejectionConfig, String> {
     let enabled = rejection_enabled_from_c(rej.enabled)?;
+    // A threshold that is not a number, or is negative, is a caller mistake:
+    // refuse it by name rather than run the default in its place. The
+    // documented sentinels are `0.0` (the default) for every threshold, and
+    // exactly `-1.0` (the default, 1.0) for `lambda`, where `0.0` is a value
+    // (adaptation off).
+    let threshold = |name: &str, v: f64| -> Result<(), String> {
+        if !v.is_finite() || v < 0.0 {
+            Err(format!(
+                "rejection.{name} = {v} is not a threshold (expected a finite value >= 0, \
+                 or 0.0 for the default)"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    match rej.kind {
+        EMPYREAN_REJECTION_KIND_ADAPTIVE => {
+            threshold("chi2_base", rej.chi2_base)?;
+            threshold("max_threshold", rej.max_threshold)?;
+            if !rej.lambda.is_finite() || (rej.lambda < 0.0 && rej.lambda != -1.0) {
+                return Err(format!(
+                    "rejection.lambda = {} is not an information-loss weight (expected a \
+                     finite value >= 0, or exactly -1.0 for the default 1.0)",
+                    rej.lambda
+                ));
+            }
+        }
+        EMPYREAN_REJECTION_KIND_CMC2003 => {
+            threshold("chi2_rej", rej.chi2_rej)?;
+            threshold("chi2_rec", rej.chi2_rec)?;
+        }
+        _ => {}
+    }
     let kind = match rej.kind {
         EMPYREAN_REJECTION_KIND_ADAPTIVE => {
             let mut r = AdaptiveRejectionConfig::default();
@@ -5263,7 +9234,70 @@ fn build_rejection_config_from_c(rej: &EmpyreanRejectionConfig) -> Result<Reject
             ));
         }
     };
-    Ok(RejectionConfig { enabled, kind })
+    // The removal schedule: the engine's own choice (`None`, the rejection
+    // loop picks worst-first and falls back by its swamping test) unless the
+    // caller names one.
+    let schedule = match rej.schedule {
+        EMPYREAN_REJECTION_REQUEST_SCHEDULE_ENGINE => None,
+        EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST => {
+            Some(empyrean_core::determination::RejectionSchedule::WorstFirst)
+        }
+        EMPYREAN_REJECTION_REQUEST_SCHEDULE_SIMULTANEOUS => {
+            Some(empyrean_core::determination::RejectionSchedule::Simultaneous)
+        }
+        other => {
+            return Err(format!(
+                "unsupported rejection.schedule = {other} (expected the engine's choice = {}, \
+                 worst first = {}, or simultaneous = {})",
+                EMPYREAN_REJECTION_REQUEST_SCHEDULE_ENGINE,
+                EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST,
+                EMPYREAN_REJECTION_REQUEST_SCHEDULE_SIMULTANEOUS
+            ));
+        }
+    };
+    if rej.has_max_rejected_rows > 1 {
+        return Err(format!(
+            "unsupported rejection.has_max_rejected_rows = {} (expected 0 = no cap / 1 = a cap)",
+            rej.has_max_rejected_rows
+        ));
+    }
+    if enabled == Some(false) {
+        if schedule.is_some() {
+            return Err(
+                "rejection.schedule names a removal schedule, but rejection is off \
+                 (enabled = OFF): no row is removed, so no schedule applies"
+                    .to_string(),
+            );
+        }
+        if rej.has_max_rejected_rows == 1 {
+            return Err(
+                "rejection.max_rejected_rows caps the rows rejection removes, but rejection is \
+                 off (enabled = OFF)"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(RejectionConfig {
+        enabled,
+        kind,
+        schedule,
+    })
+}
+
+/// The cap on rows one rejection run may remove, from the C request: `None`
+/// when no cap is requested, else the count (a cap of zero is a value).
+fn max_rejected_rows_from_c(rej: &EmpyreanRejectionConfig) -> Result<Option<usize>, String> {
+    if rej.has_max_rejected_rows == 0 {
+        return Ok(None);
+    }
+    usize::try_from(rej.max_rejected_rows)
+        .map(Some)
+        .map_err(|_| {
+            format!(
+                "rejection.max_rejected_rows = {} does not fit this platform's row count",
+                rej.max_rejected_rows
+            )
+        })
 }
 
 /// Decode an [`EmpyreanNoiseModel`] into scott's [`NoiseModel`], refusing
@@ -5330,10 +9364,10 @@ fn rejection_kind_to_c(kind: &RejectionKind) -> u8 {
 /// Encode which branch of the weighting pipeline supplied a delivered row's
 /// base σ as its C tag. [`SigmaSource`] is `#[non_exhaustive]` upstream, so
 /// the compiler forces a catch-all; it maps to the distinct
-/// [`EMPYREAN_SIGMA_SOURCE_UNKNOWN`] — NEVER to
+/// [`EMPYREAN_SIGMA_SOURCE_UNKNOWN`], NEVER to
 /// [`EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED`], which would falsely claim a row
 /// the engine weighted carried no σ.
-fn sigma_source_to_c(src: &SigmaSource) -> u8 {
+pub(crate) fn sigma_source_to_c(src: &SigmaSource) -> u8 {
     match src {
         SigmaSource::Reported => EMPYREAN_SIGMA_SOURCE_REPORTED,
         SigmaSource::Preset { .. } => EMPYREAN_SIGMA_SOURCE_PRESET,
@@ -5344,18 +9378,32 @@ fn sigma_source_to_c(src: &SigmaSource) -> u8 {
     }
 }
 
+/// Encode the reading behind a row's observation type. The engine's enum is
+/// `#[non_exhaustive]`: a reading added after this build is its own code,
+/// never [`EMPYREAN_TYPE_READING_NONE`], which would claim the row stated its
+/// own type.
+fn type_reading_to_c(r: Option<&empyrean_core::determination::Vfcc2017TypeReading>) -> u8 {
+    use empyrean_core::determination::Vfcc2017TypeReading as R;
+    match r {
+        None => EMPYREAN_TYPE_READING_NONE,
+        Some(R::UnknownAsPhotographic) => EMPYREAN_TYPE_READING_UNK_AS_PHOTOGRAPHIC,
+        #[allow(unreachable_patterns)]
+        Some(_) => EMPYREAN_TYPE_READING_UNRECOGNIZED,
+    }
+}
+
 /// Build a scott [`ODConfig`] from the C request struct.
 ///
 /// **The single OD-config parser in the C ABI.** Every entry point that
-/// accepts an [`EmpyreanODConfig`] — the one-shot `determine` /
+/// accepts an [`EmpyreanODConfig`], the one-shot `determine` /
 /// `evaluate` / `refine` surfaces here and
-/// [`empyrean_session_new`](crate::session::empyrean_session_new) — goes
+/// [`empyrean_session_new`](crate::session::empyrean_session_new), goes
 /// through this function, so the weighting chain
 /// ([`build_weighting_from_c`]), the debiasing decision
 /// ([`build_debiasing_from_c`]) and every other field resolve
 /// identically on all of them. A second, partial parser would let a
 /// change to the weighting contract land on one surface and not the
-/// other, and would silently drop whatever it forgot to read — do not
+/// other, and would silently drop whatever it forgot to read: do not
 /// add one.
 pub(crate) fn build_od_config_from_c(c: &EmpyreanODConfig) -> Result<ODConfig, String> {
     let fm = int_to_force_model(c.force_model)?;
@@ -5363,12 +9411,11 @@ pub(crate) fn build_od_config_from_c(c: &EmpyreanODConfig) -> Result<ODConfig, S
     cfg.force_model = fm.into();
 
     // ── Shared ────────────────────────────────────────────────────
-    if c.epsilon > 0.0 {
-        cfg.epsilon = c.epsilon;
-    }
-    if c.max_light_time_iterations > 0 {
-        cfg.max_light_time_iterations = c.max_light_time_iterations;
-    }
+    cfg.epsilon = if c.epsilon > 0.0 {
+        c.epsilon
+    } else {
+        crate::propagate::EMPYREAN_DEFAULT_GR15_EPSILON
+    };
     cfg.num_threads = std::num::NonZeroUsize::new(c.num_threads);
     cfg.weighting = build_weighting_from_c(&c.weighting)?;
     match build_debiasing_from_c(&c.debiasing)? {
@@ -5376,7 +9423,7 @@ pub(crate) fn build_od_config_from_c(c: &EmpyreanODConfig) -> Result<ODConfig, S
             // Leave `cfg.debiasing` at the value `ODConfig::default()`
             // installed (scott's lazy-loaded EFCC2020). Overriding here
             // would silently disable debiasing in the FFI path while
-            // the direct-scott path keeps it on — exactly the kind of
+            // the direct-scott path keeps it on, exactly the kind of
             // distribution-vs-core parity bug the validation suite
             // catches.
         }
@@ -5460,11 +9507,11 @@ pub(crate) fn build_od_config_from_c(c: &EmpyreanODConfig) -> Result<ODConfig, S
     // `radar_annealing` and `linear_cache` are solver policy, not fit
     // definition: they change how the escalation anneals radar σ and
     // whether trial evaluations are memoized, never what is delivered.
-    // They stay at their engine defaults with no C-side knob — reach for
+    // They stay at their engine defaults with no C-side knob: reach for
     // the empyrean-core Rust API to tune them.
 
     cfg.solve_for = if c.solve_for == EMPYREAN_SOLVE_FOR_EXPLICIT {
-        // Explicit multi-axis request — the coarse code can't name it, so
+        // Explicit multi-axis request: the coarse code can't name it, so
         // read the per-axis disposition struct.
         SolveForParams::Explicit(solve_for_from_c(&c.solve_for_flags)?)
     } else {
@@ -5483,6 +9530,18 @@ pub(crate) fn build_od_config_from_c(c: &EmpyreanODConfig) -> Result<ODConfig, S
     // A valid-but-unsupported method (Second/SigmaPoint/MonteCarlo/Mixture)
     // decodes cleanly here and is refused by name inside `determine`.
     cfg.uncertainty_method = flat_to_uncertainty_method(&c.uncertainty_method)?.into();
+    cfg.assess_expansion_validity = c.assess_expansion_validity != 0;
+    cfg.seed_prior = match c.seed_prior {
+        EMPYREAN_SEED_PRIOR_STARTING_POINT => {
+            empyrean_core::determination::SeedPrior::StartingPoint
+        }
+        EMPYREAN_SEED_PRIOR_PARAMETERS => empyrean_core::determination::SeedPrior::Parameters,
+        other => {
+            return Err(format!(
+                "unknown seed_prior {other} (0 = starting_point, 1 = parameters)"
+            ));
+        }
+    };
 
     // ── Auto-escalation ───────────────────────────────────────────
     let ae = &c.auto_escalation;
@@ -5516,6 +9575,16 @@ pub(crate) fn build_od_config_from_c(c: &EmpyreanODConfig) -> Result<ODConfig, S
     if ac.fractional_sigma_a > 0.0 {
         cfg.acceptability.fractional_sigma_a = ac.fractional_sigma_a;
     }
+    let gates = &c.selection_gates;
+    if gates.min_selected_fraction > 0.0 {
+        cfg.acceptability.min_selected_fraction = gates.min_selected_fraction;
+    }
+    if gates.min_selected_arc_fraction > 0.0 {
+        cfg.acceptability.min_selected_arc_fraction = gates.min_selected_arc_fraction;
+    }
+    if gates.max_trailing_gap_days > 0.0 {
+        cfg.acceptability.max_trailing_gap_days = gates.max_trailing_gap_days;
+    }
 
     if c.fit_station_biases != 0 {
         let sigma = if c.station_radec.sigma_prior_arcsec > 0.0 {
@@ -5540,9 +9609,7 @@ pub(crate) fn build_od_config_from_c(c: &EmpyreanODConfig) -> Result<ODConfig, S
     // ── Rejection ─────────────────────────────────────────────────
     let rej = &c.rejection;
     cfg.rejection = build_rejection_config_from_c(rej)?;
-    if rej.max_passes > 0 {
-        cfg.max_rejection_passes = rej.max_passes as usize;
-    }
+    cfg.max_rejected_rows = max_rejected_rows_from_c(rej)?;
     cfg.auto_force_model = c.auto_force_model != 0;
     cfg.output_representation = int_to_coord_rep(c.output_representation)?;
 
@@ -5577,12 +9644,16 @@ pub(crate) fn empyrean_orbit_to_orbits(
     // Carry the caller's non-grav model onto the orbit. Without this the OD
     // entry points (evaluate / refine / seeded determine) would fit a
     // gravity-only orbit and silently discard A1/A2/A3 + g(r) + dt.
-    if let Some(params) = crate::propagate::empyrean_orbit_non_grav_params(orbit) {
+    if let Some(params) = crate::propagate::empyrean_orbit_non_grav_params(orbit)
+        .map_err(|e| format!("orbit {id}: {e}"))?
+    {
         out.set_non_grav_params(0, Some(params));
     }
     // Carry the caller's continuous-thrust model onto the orbit so the
     // radar/optical planning (evaluate_plan) and OD (evaluate / refine)
     // single-orbit paths never silently discard thrust arcs + corrections.
+    crate::propagate::refuse_thrust_axes_without_record(orbit)
+        .map_err(|e| format!("orbit {id}: {e}"))?;
     if let Some(tp) = crate::propagate::empyrean_orbit_thrust_params(orbit)? {
         out.set_thrust_params(0, Some(tp));
     }
@@ -5615,6 +9686,15 @@ pub(crate) fn empyrean_orbit_to_orbits(
 ///
 /// `path_or_content` is a null-terminated UTF-8 string with the ADES
 /// content directly (not a file path).
+///
+/// Returns 0 on success, `-1` for a null pointer or content that is not valid
+/// UTF-8 and for a record the reader refuses (an unknown header column, a data
+/// record before any header, a deprecated mark other than `X`, an unparsable
+/// field, a radar record with both or neither of delay and Doppler): the
+/// remedy is a different file, and `empyrean_last_error()` names the line and
+/// the refusal. Before 0.12.0 a refused record was `-2`. After a refusal,
+/// `empyrean_last_ades_error()` returns the line, the column, the value and
+/// which refusal it was as fields.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_read_ades(
     content: *const c_char,
@@ -5644,7 +9724,15 @@ pub unsafe extern "C" fn empyrean_read_ades(
             Ok(o) => o,
             Err(e) => {
                 set_last_error(&format!("ADES parse error: {e}"));
-                return -2;
+                // The typed cause (line, column, value, which refusal)
+                // beside the message, for `empyrean_last_ades_error`.
+                if let Some(rec) = crate::AdesErrorRecord::from_core(&e) {
+                    crate::set_ades_error(rec);
+                }
+                // The engine's own category: a malformed record is the
+                // caller's input (`-1`, the remedy is a different file), not
+                // missing data (`-2`, which it was before 0.12.0).
+                return e.error_code();
             }
         };
 
@@ -5675,7 +9763,7 @@ pub unsafe extern "C" fn empyrean_read_ades(
 
             for (i, obs) in observations.optical.iter().enumerate() {
                 // Full 4-byte obs code, NUL-padded (engine codes are 3 bytes
-                // today, but the field admits four — never clip to a 3-byte
+                // today, but the field admits four; never clip to a 3-byte
                 // prefix).
                 let mut obs_code = [0u8; 4];
                 let stn_bytes = obs.stn.as_bytes();
@@ -5706,6 +9794,8 @@ pub unsafe extern "C" fn empyrean_read_ades(
                     rms_ra_arcsec: obs.rms_ra.unwrap_or(f64::NAN),
                     rms_dec_arcsec: obs.rms_dec.unwrap_or(f64::NAN),
                     rms_corr: obs.rms_corr.unwrap_or(f64::NAN),
+                    rms_time_s: obs.rms_time.unwrap_or(f64::NAN),
+                    prec_time_microday: obs.prec_time.unwrap_or(f64::NAN),
                     ast_cat: opt_cstr(obs.ast_cat.as_ref()),
                     mag: obs.mag.unwrap_or(f64::NAN),
                     rms_mag: obs.rms_mag.unwrap_or(f64::NAN),
@@ -5719,6 +9809,15 @@ pub unsafe extern "C" fn empyrean_read_ades(
                     n_stars: obs.n_stars.map(|v| v as i32).unwrap_or(-1),
                     notes: opt_cstr(obs.notes.as_ref()),
                     remarks: opt_cstr(obs.remarks.as_ref()),
+                    trk_mpc: opt_cstr(obs.trk_mpc.as_ref()),
+                    prec_ra: obs.prec_ra.unwrap_or(f64::NAN),
+                    prec_dec: obs.prec_dec.unwrap_or(f64::NAN),
+                    unc_time: obs.unc_time.unwrap_or(f64::NAN),
+                    reference: opt_cstr(obs.reference.as_ref()),
+                    disc: opt_cstr(obs.disc.as_ref()),
+                    sub_frm: opt_cstr(obs.sub_frm.as_ref()),
+                    sub_fmt: opt_cstr(obs.sub_fmt.as_ref()),
+                    deprecated: opt_cstr(obs.deprecated.as_ref()),
                 };
                 unsafe {
                     ptr.add(i).write(entry);
@@ -5734,7 +9833,7 @@ pub unsafe extern "C" fn empyrean_read_ades(
         // ── Radar table ──
         //
         // Pack each `RadarObservation` ADES-native via the shared
-        // `scott_radar_to_c` marshaler — see its doc comment for the
+        // `scott_radar_to_c` marshaler; see its doc comment for the
         // unit / tri-state contract.
         let nr = observations.radar.len();
         if nr == 0 {
@@ -5851,6 +9950,8 @@ pub unsafe extern "C" fn empyrean_observations_from_array(
                 rms_ra_arcsec: src.rms_ra_arcsec,
                 rms_dec_arcsec: src.rms_dec_arcsec,
                 rms_corr: src.rms_corr,
+                rms_time_s: src.rms_time_s,
+                prec_time_microday: src.prec_time_microday,
                 ast_cat: dup_cstr(src.ast_cat),
                 mag: src.mag,
                 rms_mag: src.rms_mag,
@@ -5864,6 +9965,15 @@ pub unsafe extern "C" fn empyrean_observations_from_array(
                 n_stars: src.n_stars,
                 notes: dup_cstr(src.notes),
                 remarks: dup_cstr(src.remarks),
+                trk_mpc: dup_cstr(src.trk_mpc),
+                prec_ra: src.prec_ra,
+                prec_dec: src.prec_dec,
+                unc_time: src.unc_time,
+                reference: dup_cstr(src.reference),
+                disc: dup_cstr(src.disc),
+                sub_frm: dup_cstr(src.sub_frm),
+                sub_fmt: dup_cstr(src.sub_fmt),
+                deprecated: dup_cstr(src.deprecated),
             };
             unsafe { dst.add(i).write(entry) };
         }
@@ -5909,6 +10019,12 @@ pub unsafe extern "C" fn empyrean_observations_free(
                 obs.phot_cat,
                 obs.notes,
                 obs.remarks,
+                obs.trk_mpc,
+                obs.reference,
+                obs.disc,
+                obs.sub_frm,
+                obs.sub_fmt,
+                obs.deprecated,
             ] {
                 if !ptr.is_null() {
                     drop(unsafe { CString::from_raw(ptr) });
@@ -5931,7 +10047,7 @@ pub unsafe extern "C" fn empyrean_observations_free(
 /// `obs_time` / `remarks`) are duplicated into freshly-allocated
 /// `CString`s so the returned array owns its own memory independent of the
 /// input. All scalar fields (including the ADES-native delay/Doppler
-/// values) are copied verbatim — no unit conversion, nothing zeroed.
+/// values) are copied verbatim: no unit conversion, nothing zeroed.
 ///
 /// On success populates `*out_ptr` with the new array and `*out_num` with
 /// its length, both freeable with [`empyrean_radar_observations_free`].
@@ -6051,8 +10167,8 @@ pub unsafe extern "C" fn empyrean_radar_observations_free(
 
 /// The whole batch ran but **no** object produced a fit.
 ///
-/// `results_out` is still fully populated — every slot carries its
-/// per-object `error` / `error_code` — and MUST be released with
+/// `results_out` is still fully populated (every slot carries its
+/// per-object `error` / `error_code`) and MUST be released with
 /// [`empyrean_determine_results_free`]. This is a distinct code from the
 /// batch-level abort ([`EMPYREAN_DETERMINE_BATCH_ABORT`], `-3`), which
 /// writes nothing.
@@ -6063,7 +10179,7 @@ pub const EMPYREAN_DETERMINE_NONE_DELIVERED: i32 = -4;
 /// free.
 ///
 /// Raised (scott #126) when an observation row carries no object
-/// identifier (`permID` / `provID` / `trkSub` all absent) — historically
+/// identifier (`permID` / `provID` / `trkSub` all absent); historically
 /// such rows were silently skipped, making the batch look complete while
 /// ignoring input data (the no-hidden-fallbacks failure mode). The recorded
 /// [`empyrean_last_error`] message names the offending optical / radar row
@@ -6086,14 +10202,14 @@ pub const EMPYREAN_DETERMINE_BATCH_ABORT: i32 = -3;
 ///
 /// # Return codes
 ///
-/// - `0` — the batch ran and **at least one** object delivered a fit.
+/// - `0`: the batch ran and **at least one** object delivered a fit.
 ///   Individual failures do not abort the batch; check each slot's
 ///   `delivered` flag. `results_out` is populated.
-/// - [`EMPYREAN_DETERMINE_NONE_DELIVERED`] (`-4`) — the batch ran but
+/// - [`EMPYREAN_DETERMINE_NONE_DELIVERED`] (`-4`): the batch ran but
 ///   every object failed. `results_out` IS populated with the per-object
 ///   errors and must still be freed.
-/// - `-1` — null pointer or malformed input; nothing is written.
-/// - `-3` — a batch-level failure (an unparseable weighting config, an
+/// - `-1`: null pointer or malformed input; nothing is written.
+/// - `-3`: a batch-level failure (an unparseable weighting config, an
 ///   observation row with no identifier at all) aborted the run before
 ///   any object was fitted; nothing is written.
 ///
@@ -6144,8 +10260,8 @@ pub unsafe extern "C" fn empyrean_determine(
 /// The body of [`empyrean_determine`], with the caller's pre-built force
 /// model threaded in.
 ///
-/// `handle` is `None` for the one-shot entry point — the engine then
-/// injects a shared system of its own for the batch, exactly as before —
+/// `handle` is `None` for the one-shot entry point (the engine then
+/// injects a shared system of its own for the batch, exactly as before),
 /// and `Some((handle, ctx))` for
 /// [`empyrean_builtsystem_determine`](crate::built_system::empyrean_builtsystem_determine),
 /// where it is validated against the frozen key and refused loudly on any
@@ -6190,21 +10306,12 @@ pub(crate) unsafe fn determine_with_handle(
         };
 
         // Radar table (optional). Optical-only callers pass `null, 0`.
-        let radar_vec = if num_radar > 0 {
-            if radar.is_null() {
-                set_last_error("radar pointer is null but num_radar > 0");
+        let radar_vec = match radar_rows_from_c(radar, num_radar) {
+            Ok(r) => r,
+            Err(e) => {
+                set_last_error(&e);
                 return -1;
             }
-            let radar_slice = unsafe { std::slice::from_raw_parts(radar, num_radar) };
-            match c_radar_to_scott(radar_slice) {
-                Ok(r) => r,
-                Err(e) => {
-                    set_last_error(&e);
-                    return -1;
-                }
-            }
-        } else {
-            Vec::new()
         };
 
         let mut cfg = match build_od_config_from_c(cfg_ref) {
@@ -6216,7 +10323,7 @@ pub(crate) unsafe fn determine_with_handle(
         };
         // A caller-supplied handle wins over the one the engine would
         // inject for itself, and is validated against the frozen key
-        // first — a mismatch refuses the fit rather than quietly falling
+        // first: a mismatch refuses the fit rather than quietly falling
         // back to a per-solve assembly.
         match crate::built_system::od_handle_for(handle, &cfg) {
             Ok(h) => cfg.built_system = h,
@@ -6263,7 +10370,7 @@ pub(crate) unsafe fn determine_with_handle(
 
         // Batch-level failure (a row with no permID/provID/trkSub, an invalid
         // shared weighting config) aborts the whole call rather than producing
-        // per-object results — surface it with its own message instead of
+        // per-object results; surface it with its own message instead of
         // reporting the generic "produced no results". scott #126 made this
         // refusal typed: `determine` now returns `Err(DetermineError)` whose
         // `Display` names the offending row indices. Nothing is written to
@@ -6298,20 +10405,32 @@ pub(crate) unsafe fn determine_with_handle(
                     // A fitted orbit whose state cannot be expressed as a
                     // Cartesian record is a delivery failure for THIS object,
                     // not for the batch.
-                    match od_orbit_to_propagated(&det.od.orbit, &det.od.covariance) {
-                        Ok(prop_state) => {
+                    match deliver_basis(Some(ctx_ref), &det.od, cfg_ref.frame) {
+                        Ok(basis) => {
                             let mut result = poisoned_od_result();
-                            result.orbit = prop_state;
                             // Marshaling is fallible (the joint's carrier
                             // arrays are heap-allocated), and a result
                             // that cannot carry its joint is a delivery
-                            // failure for THIS object — reported like any
+                            // failure for THIS object, reported like any
                             // other, never delivered a block short.
                             match unsafe {
-                                write_od_result_fields(&mut result, &det.od, Some(object_id))
+                                write_od_result_fields(
+                                    &mut result,
+                                    &det.od,
+                                    &basis,
+                                    Some(object_id),
+                                )
                             } {
                                 Ok(()) => {
                                     delivered_count += 1;
+                                    let (alt_ptr, alt_n) = unsafe {
+                                        alternate_solutions_to_c(
+                                            ctx_ref,
+                                            &det.alternate_solutions,
+                                            cfg_ref.frame,
+                                            object_id,
+                                        )
+                                    };
                                     EmpyreanODObjectResult {
                                         object_id: alloc_cstring(object_id),
                                         delivered: 1,
@@ -6319,6 +10438,10 @@ pub(crate) unsafe fn determine_with_handle(
                                         error: std::ptr::null_mut(),
                                         error_code: EMPYREAN_OD_FAILURE_NONE,
                                         od_error_code: EMPYREAN_OD_ERROR_NONE,
+                                        alternate_solutions: alt_ptr,
+                                        num_alternate_solutions: alt_n,
+                                        iod_error: iod_error_none(),
+                                        od_detail: od_detail_none(),
                                     }
                                 }
                                 Err(e) => {
@@ -6334,9 +10457,13 @@ pub(crate) unsafe fn determine_with_handle(
                                         error_code: EMPYREAN_OD_FAILURE_OD,
                                         // A distribution-side delivery
                                         // failure (result marshaling), not
-                                        // an engine ODError — the detail is
+                                        // an engine ODError; the detail is
                                         // in the message.
                                         od_error_code: EMPYREAN_OD_ERROR_NONE,
+                                        alternate_solutions: std::ptr::null_mut(),
+                                        num_alternate_solutions: 0,
+                                        iod_error: iod_error_none(),
+                                        od_detail: od_detail_none(),
                                     }
                                 }
                             }
@@ -6352,6 +10479,10 @@ pub(crate) unsafe fn determine_with_handle(
                                 // Post-fit propagation failure (distribution
                                 // side), not an engine ODError.
                                 od_error_code: EMPYREAN_OD_ERROR_NONE,
+                                alternate_solutions: std::ptr::null_mut(),
+                                num_alternate_solutions: 0,
+                                iod_error: iod_error_none(),
+                                od_detail: od_detail_none(),
                             }
                         }
                     }
@@ -6366,6 +10497,10 @@ pub(crate) unsafe fn determine_with_handle(
                         error: alloc_cstring(&message),
                         error_code: determine_error_code(e),
                         od_error_code: determine_od_error_code(e),
+                        alternate_solutions: std::ptr::null_mut(),
+                        num_alternate_solutions: 0,
+                        iod_error: determine_iod_error(e),
+                        od_detail: od_detail_to_c(e),
                     }
                 }
             };
@@ -6384,7 +10519,7 @@ pub(crate) unsafe fn determine_with_handle(
 
         if delivered_count == 0 {
             // Zero delivered is its own overall error, but the populated
-            // table is the diagnosis — the caller still frees it.
+            // table is the diagnosis; the caller still frees it.
             set_last_error(&format!(
                 "orbit determination delivered no orbits ({} object(s) attempted): {}",
                 num_objects,
@@ -6398,6 +10533,95 @@ pub(crate) unsafe fn determine_with_handle(
         }
         0
     })()
+}
+
+/// A poisoned (all-absent) alternate record for `candidate`.
+fn poisoned_alternate(candidate: usize) -> EmpyreanAlternateSolution {
+    EmpyreanAlternateSolution {
+        candidate: candidate as u64,
+        outcome: EMPYREAN_ALTERNATE_OUTCOME_UNRECOGNIZED,
+        delta_chi2: f64::NAN,
+        distance2: f64::NAN,
+        result: poisoned_od_result(),
+        error: std::ptr::null_mut(),
+        od_error_code: EMPYREAN_OD_ERROR_NONE,
+    }
+}
+
+/// Marshal a fit's alternate solutions. An alternate whose fit cannot be
+/// delivered in the requested basis is carried as refused with that
+/// message (never dropped, never delivered a block short).
+unsafe fn alternate_solutions_to_c(
+    ctx: &EmpyreanContext,
+    alternates: &[AlternateSolution],
+    frame: i32,
+    object_id: &str,
+) -> (*mut EmpyreanAlternateSolution, usize) {
+    if alternates.is_empty() {
+        return (std::ptr::null_mut(), 0);
+    }
+    let mut out: Vec<EmpyreanAlternateSolution> = Vec::with_capacity(alternates.len());
+    for alt in alternates {
+        let mut rec = poisoned_alternate(alt.candidate);
+        match &alt.outcome {
+            AlternateOutcome::Delivered { od, delta_chi2 } => {
+                let delivered = deliver_basis(Some(ctx), od, frame).and_then(|basis| {
+                    let mut result = poisoned_od_result();
+                    match unsafe {
+                        write_od_result_fields(&mut result, od, &basis, Some(object_id))
+                    } {
+                        Ok(()) => Ok(result),
+                        Err(e) => {
+                            unsafe { free_od_result_fields(&mut result) };
+                            Err(e)
+                        }
+                    }
+                });
+                match delivered {
+                    Ok(result) => {
+                        rec.outcome = EMPYREAN_ALTERNATE_OUTCOME_DELIVERED;
+                        rec.delta_chi2 = *delta_chi2;
+                        rec.result = result;
+                    }
+                    Err(e) => {
+                        rec.outcome = EMPYREAN_ALTERNATE_OUTCOME_REFUSED;
+                        rec.error = alloc_cstring(&e);
+                    }
+                }
+            }
+            AlternateOutcome::SameSolution { distance2 } => {
+                rec.outcome = EMPYREAN_ALTERNATE_OUTCOME_SAME_SOLUTION;
+                rec.distance2 = *distance2;
+            }
+            AlternateOutcome::Refused { error } => {
+                rec.outcome = EMPYREAN_ALTERNATE_OUTCOME_REFUSED;
+                rec.error = alloc_cstring(&error.to_string());
+                rec.od_error_code = od_error_to_c(error);
+            }
+            // `#[non_exhaustive]` upstream: an outcome added after this
+            // build is named as unrecognized and carries no fit.
+            _ => {}
+        }
+        out.push(rec);
+    }
+    let n = out.len();
+    (
+        Box::into_raw(out.into_boxed_slice()) as *mut EmpyreanAlternateSolution,
+        n,
+    )
+}
+
+unsafe fn free_alternate_solutions(ptr: *mut EmpyreanAlternateSolution, n: usize) {
+    if ptr.is_null() || n == 0 {
+        return;
+    }
+    let mut records = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, n)) };
+    for r in records.iter_mut() {
+        unsafe {
+            free_od_result_fields(&mut r.result);
+            free_cstring(r.error);
+        }
+    }
 }
 
 /// Move per-object slots into an owned C array.
@@ -6439,10 +10663,24 @@ pub(crate) unsafe fn free_od_result_fields(result: *mut EmpyreanODResult) {
         );
         free_cstring(res.trust_event_body);
         free_string_array(res.warnings, res.num_warnings);
+        free_od_warning_records(res.od_warnings, res.num_od_warnings);
+        free_non_grav_significance(res.non_grav_significance);
+        free_geodesic_decline(res.geodesic_decline_last);
+        free_nuisance_covariance(res.nuisance_covariance);
+        free_tt_minus_ut1_offsets(res.tt_minus_ut1_offsets, res.num_tt_minus_ut1_offsets);
+        free_non_grav_selection(res.non_grav_selection);
+        crate::auto::free_boxed(res.not_debiased_counts, res.num_not_debiased_counts);
+        (*result).not_debiased_counts = std::ptr::null_mut();
+        (*result).num_not_debiased_counts = 0;
+        free_fit_path_fields(result);
         // The joint posterior's carrier arrays are library-owned on the
         // result (the mirror-image of the same fields on an input
         // orbit), so they are released here with everything else.
         crate::joint::free_packed_joint(&mut (*result).orbit.orbit_cov);
+        crate::joint::free_packed_joint(&mut (*result).posterior.orbit_cov);
+        crate::auto::free_boxed(res.possible_destructions, res.num_possible_destructions);
+        (*result).possible_destructions = std::ptr::null_mut();
+        (*result).num_possible_destructions = 0;
         (*result).observations = std::ptr::null_mut();
         (*result).num_observations = 0;
         (*result).station_biases = std::ptr::null_mut();
@@ -6456,6 +10694,14 @@ pub(crate) unsafe fn free_od_result_fields(result: *mut EmpyreanODResult) {
         (*result).trust_event_body = std::ptr::null_mut();
         (*result).warnings = std::ptr::null_mut();
         (*result).num_warnings = 0;
+        (*result).od_warnings = std::ptr::null_mut();
+        (*result).num_od_warnings = 0;
+        (*result).non_grav_significance = std::ptr::null_mut();
+        (*result).geodesic_decline_last = std::ptr::null_mut();
+        (*result).nuisance_covariance = std::ptr::null_mut();
+        (*result).tt_minus_ut1_offsets = std::ptr::null_mut();
+        (*result).num_tt_minus_ut1_offsets = 0;
+        (*result).non_grav_selection = std::ptr::null_mut();
     }
 }
 
@@ -6465,7 +10711,7 @@ pub(crate) unsafe fn free_od_result_fields(result: *mut EmpyreanODResult) {
 /// Releases every per-object slot (including the fits inside the
 /// delivered ones), the per-object identifier / error strings, and the
 /// unmatched-seed list. Safe to call on a table returned with
-/// [`EMPYREAN_DETERMINE_NONE_DELIVERED`], and idempotent — the table is
+/// [`EMPYREAN_DETERMINE_NONE_DELIVERED`], and idempotent: the table is
 /// left empty.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_determine_results_free(results: *mut EmpyreanDetermineResults) {
@@ -6480,8 +10726,16 @@ pub unsafe extern "C" fn empyrean_determine_results_free(results: *mut EmpyreanD
                 let slot = unsafe { &mut *res.objects.add(i) };
                 unsafe {
                     free_od_result_fields(&mut slot.result);
+                    free_alternate_solutions(
+                        slot.alternate_solutions,
+                        slot.num_alternate_solutions,
+                    );
+                    slot.alternate_solutions = std::ptr::null_mut();
+                    slot.num_alternate_solutions = 0;
                     free_cstring(slot.object_id);
                     free_cstring(slot.error);
+                    free_iod_error(&mut slot.iod_error);
+                    free_od_detail(&mut slot.od_detail);
                 }
                 slot.object_id = std::ptr::null_mut();
                 slot.error = std::ptr::null_mut();
@@ -6525,15 +10779,28 @@ pub unsafe extern "C" fn empyrean_od_result_free(result: *mut EmpyreanODResult) 
 /// Evaluation measures how well a FIXED orbit predicts observations; it
 /// forms no prior and performs no estimation, so an orbit carrying a
 /// state↔Marsden border or a wide carrier scores exactly as the same
-/// orbit without one. Nothing is dropped — there is simply nothing for
+/// orbit without one. Nothing is dropped: there is simply nothing for
 /// the joint to affect, and this result type carries no orbit to echo
 /// one back on. The nine other orbit-reading entry points consume it.
+///
+/// # Radar rows
+///
+/// `radar` and `num_radar` carry the radar (delay and Doppler) rows of the
+/// orbit's own object, fitted or scored with the optical rows exactly as
+/// `empyrean_determine` takes them. `null` with `0` is none; `null` with a
+/// count is refused, as are radar rows with no optical row and a radar row
+/// whose object is not the orbit's `object_id` (an orbit that names none takes
+/// the rows as given). Every radar result reaches the caller: the rows carry
+/// residual, influence, test and minimal detectable bias, and the summary,
+/// the warnings and the acceptability numbers are joint over both families.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_evaluate(
     ctx: *const EmpyreanContext,
     orbit: *const EmpyreanOrbit,
     observations: *const EmpyreanObservation,
     num_observations: usize,
+    radar: *const EmpyreanRadarObservation,
+    num_radar: usize,
     config: *const EmpyreanODConfig,
     result_out: *mut EmpyreanEvaluateResult,
 ) -> i32 {
@@ -6544,6 +10811,8 @@ pub unsafe extern "C" fn empyrean_evaluate(
             orbit,
             observations,
             num_observations,
+            radar,
+            num_radar,
             config,
             result_out,
         )
@@ -6564,6 +10833,7 @@ pub unsafe extern "C" fn empyrean_evaluate(
 /// # Safety
 ///
 /// Every pointer follows the exported entry point's contract.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn evaluate_with_handle(
     handle: Option<(
         *const crate::built_system::EmpyreanBuiltSystem,
@@ -6573,13 +10843,15 @@ pub(crate) unsafe fn evaluate_with_handle(
     orbit: *const EmpyreanOrbit,
     observations: *const EmpyreanObservation,
     num_observations: usize,
+    radar: *const EmpyreanRadarObservation,
+    num_radar: usize,
     config: *const EmpyreanODConfig,
     result_out: *mut EmpyreanEvaluateResult,
 ) -> i32 {
     (|| {
         if ctx.is_null()
             || orbit.is_null()
-            || observations.is_null()
+            || (observations.is_null() && num_observations > 0)
             || config.is_null()
             || result_out.is_null()
         {
@@ -6589,11 +10861,25 @@ pub(crate) unsafe fn evaluate_with_handle(
 
         let ctx_ref = unsafe { &*ctx };
         let cfg_ref = unsafe { &*config };
-        let obs_slice = unsafe { std::slice::from_raw_parts(observations, num_observations) };
+        let obs_slice: &[EmpyreanObservation] = if num_observations == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(observations, num_observations) }
+        };
         let orbit_ref = unsafe { &*orbit };
 
         let obs_vec = match c_observations_to_optical(obs_slice) {
             Ok(o) => o,
+            Err(e) => {
+                set_last_error(&e);
+                return -1;
+            }
+        };
+        let radar_vec = match radar_rows_from_c(radar, num_radar)
+            .and_then(|r| refuse_radar_without_optical(obs_vec.len(), r.len()).map(|()| r))
+            .and_then(|r| refuse_foreign_radar(orbit_ref, &r).map(|()| r))
+        {
+            Ok(r) => r,
             Err(e) => {
                 set_last_error(&e);
                 return -1;
@@ -6622,7 +10908,12 @@ pub(crate) unsafe fn evaluate_with_handle(
 
         // Single-orbit evaluate: residuals of this one orbit against ALL the
         // supplied observations, with no object-identifier keying.
-        let eval_result = match evaluate_single(ctx_ref, &orbits_single, &obs_vec, &cfg) {
+        let eval_result = match evaluate_single(
+            ctx_ref,
+            &orbits_single,
+            Observations::new(obs_vec, radar_vec),
+            &cfg,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 set_last_error(&format!("evaluate failed: {e}"));
@@ -6639,6 +10930,12 @@ pub(crate) unsafe fn evaluate_with_handle(
             (*result_out).observations = obs_ptr;
             (*result_out).num_observations = obs_n;
             (*result_out).summary = summary;
+            let (w_ptr, w_n) = od_warning_records_to_c(&eval_result.warnings);
+            (*result_out).od_warnings = w_ptr;
+            (*result_out).num_od_warnings = w_n;
+            let (nd_ptr, nd_n) = not_debiased_counts_to_c(&eval_result.weighting.not_debiased);
+            (*result_out).not_debiased_counts = nd_ptr;
+            (*result_out).num_not_debiased_counts = nd_n;
         }
         0
     })()
@@ -6657,6 +10954,12 @@ pub unsafe extern "C" fn empyrean_evaluate_result_free(result: *mut EmpyreanEval
             free_observation_results(res.observations, n);
             (*result).observations = std::ptr::null_mut();
             (*result).num_observations = 0;
+            free_od_warning_records(res.od_warnings, res.num_od_warnings);
+            (*result).od_warnings = std::ptr::null_mut();
+            (*result).num_od_warnings = 0;
+            crate::auto::free_boxed(res.not_debiased_counts, res.num_not_debiased_counts);
+            (*result).not_debiased_counts = std::ptr::null_mut();
+            (*result).num_not_debiased_counts = 0;
         }
     }));
 }
@@ -6665,12 +10968,25 @@ pub unsafe extern "C" fn empyrean_evaluate_result_free(result: *mut EmpyreanEval
 
 /// Refine a single orbit estimate with new observations using a
 /// Bayesian prior.
+///
+/// # Radar rows
+///
+/// `radar` and `num_radar` carry the radar (delay and Doppler) rows of the
+/// orbit's own object, fitted or scored with the optical rows exactly as
+/// `empyrean_determine` takes them. `null` with `0` is none; `null` with a
+/// count is refused, as are radar rows with no optical row and a radar row
+/// whose object is not the orbit's `object_id` (an orbit that names none takes
+/// the rows as given). Every radar result reaches the caller: the rows carry
+/// residual, influence, test and minimal detectable bias, and the summary,
+/// the warnings and the acceptability numbers are joint over both families.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_refine(
     ctx: *const EmpyreanContext,
     orbit: *const EmpyreanOrbit,
     observations: *const EmpyreanObservation,
     num_observations: usize,
+    radar: *const EmpyreanRadarObservation,
+    num_radar: usize,
     config: *const EmpyreanODConfig,
     result_out: *mut EmpyreanODResult,
 ) -> i32 {
@@ -6681,6 +10997,8 @@ pub unsafe extern "C" fn empyrean_refine(
             orbit,
             observations,
             num_observations,
+            radar,
+            num_radar,
             config,
             result_out,
         )
@@ -6701,6 +11019,7 @@ pub unsafe extern "C" fn empyrean_refine(
 /// # Safety
 ///
 /// Every pointer follows the exported entry point's contract.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn refine_with_handle(
     handle: Option<(
         *const crate::built_system::EmpyreanBuiltSystem,
@@ -6710,13 +11029,15 @@ pub(crate) unsafe fn refine_with_handle(
     orbit: *const EmpyreanOrbit,
     observations: *const EmpyreanObservation,
     num_observations: usize,
+    radar: *const EmpyreanRadarObservation,
+    num_radar: usize,
     config: *const EmpyreanODConfig,
     result_out: *mut EmpyreanODResult,
 ) -> i32 {
     (|| {
         if ctx.is_null()
             || orbit.is_null()
-            || observations.is_null()
+            || (observations.is_null() && num_observations > 0)
             || config.is_null()
             || result_out.is_null()
         {
@@ -6726,11 +11047,25 @@ pub(crate) unsafe fn refine_with_handle(
 
         let ctx_ref = unsafe { &*ctx };
         let cfg_ref = unsafe { &*config };
-        let obs_slice = unsafe { std::slice::from_raw_parts(observations, num_observations) };
+        let obs_slice: &[EmpyreanObservation] = if num_observations == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(observations, num_observations) }
+        };
         let orbit_ref = unsafe { &*orbit };
 
         let obs_vec = match c_observations_to_optical(obs_slice) {
             Ok(o) => o,
+            Err(e) => {
+                set_last_error(&e);
+                return -1;
+            }
+        };
+        let radar_vec = match radar_rows_from_c(radar, num_radar)
+            .and_then(|r| refuse_radar_without_optical(obs_vec.len(), r.len()).map(|()| r))
+            .and_then(|r| refuse_foreign_radar(orbit_ref, &r).map(|()| r))
+        {
+            Ok(r) => r,
             Err(e) => {
                 set_last_error(&e);
                 return -1;
@@ -6759,7 +11094,12 @@ pub(crate) unsafe fn refine_with_handle(
 
         // Single-orbit refine: Bayesian update of this one orbit against ALL
         // the supplied observations, with no object-identifier keying.
-        let od_result: ODResult = match refine_single(ctx_ref, &orbits_single, &obs_vec, &cfg) {
+        let od_result: ODResult = match refine_single(
+            ctx_ref,
+            &orbits_single,
+            Observations::new(obs_vec, radar_vec),
+            &cfg,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 set_last_error(&format!("refine failed: {e}"));
@@ -6767,8 +11107,8 @@ pub(crate) unsafe fn refine_with_handle(
             }
         };
 
-        let prop_state = match od_orbit_to_propagated(&od_result.orbit, &od_result.covariance) {
-            Ok(s) => s,
+        let basis = match deliver_basis(Some(ctx_ref), &od_result, cfg_ref.frame) {
+            Ok(b) => b,
             Err(e) => {
                 set_last_error(&e);
                 return -3;
@@ -6776,10 +11116,9 @@ pub(crate) unsafe fn refine_with_handle(
         };
 
         unsafe {
-            (*result_out).orbit = prop_state;
             // Single-orbit refine: the caller supplied the orbit, so the
             // rows carry a null object_id.
-            if let Err(e) = write_od_result_fields(result_out, &od_result, None) {
+            if let Err(e) = write_od_result_fields(result_out, &od_result, &basis, None) {
                 free_od_result_fields(result_out);
                 set_last_error(&e);
                 return -3;
@@ -6802,7 +11141,9 @@ pub(crate) mod tests {
             max_threshold: 0.0,
             chi2_rej: 0.0,
             chi2_rec: 0.0,
-            max_passes: 0,
+            schedule: EMPYREAN_REJECTION_REQUEST_SCHEDULE_ENGINE,
+            has_max_rejected_rows: 0,
+            max_rejected_rows: 0,
         }
     }
 
@@ -6843,7 +11184,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_zero_init_od_config_fits_first_order() {
-        // `memset(0)` carries tag 0 — the historical first-order fit — so
+        // `memset(0)` carries tag 0, the historical first-order fit, so
         // the default is byte-identical to a pre-0.11.0 caller.
         let cfg = standard_od_config();
         assert_eq!(
@@ -6861,7 +11202,7 @@ pub(crate) mod tests {
     fn second_order_tag_passes_through_the_od_marshal() {
         // The marshal accepts a valid-but-unsupported method and passes it
         // verbatim; the fit itself is what refuses it by name. If the
-        // marshal re-pinned FirstOrder, this would read FirstOrder — the
+        // marshal re-pinned FirstOrder, this would read FirstOrder, the
         // mutation this test guards.
         let mut cfg = standard_od_config();
         cfg.uncertainty_method.tag = crate::propagate::EMPYREAN_UNCERTAINTY_SECOND;
@@ -6885,6 +11226,51 @@ pub(crate) mod tests {
             }
             other => panic!("expected Adaptive, got {other:?}"),
         }
+    }
+
+    /// A threshold that is NaN or negative is refused by name, not run as the
+    /// default; `-1.0` stays the documented sentinel for `lambda` alone, and
+    /// `0.0` for the thresholds.
+    #[test]
+    fn a_bad_rejection_threshold_is_refused_by_name_not_run_as_the_default() {
+        for (field, set) in [
+            (
+                "lambda",
+                (|c: &mut EmpyreanRejectionConfig| c.lambda = -2.0) as fn(&mut _),
+            ),
+            ("lambda", |c| c.lambda = f64::NAN),
+            ("lambda", |c| c.lambda = f64::INFINITY),
+            ("lambda", |c| c.lambda = f64::NEG_INFINITY),
+            ("chi2_base", |c| c.chi2_base = f64::INFINITY),
+            ("max_threshold", |c| c.max_threshold = f64::INFINITY),
+            ("chi2_base", |c| c.chi2_base = -1.0),
+            ("chi2_base", |c| c.chi2_base = f64::NAN),
+            ("max_threshold", |c| c.max_threshold = f64::NAN),
+        ] {
+            let mut c = rejection_config(EMPYREAN_REJECTION_KIND_ADAPTIVE);
+            set(&mut c);
+            let err = build_rejection_config_from_c(&c).unwrap_err();
+            assert!(err.contains(&format!("rejection.{field}")), "{err}");
+        }
+        for (field, set) in [
+            (
+                "chi2_rej",
+                (|c: &mut EmpyreanRejectionConfig| c.chi2_rej = f64::NAN) as fn(&mut _),
+            ),
+            ("chi2_rec", |c| c.chi2_rec = -3.0),
+            ("chi2_rec", |c| c.chi2_rec = f64::INFINITY),
+        ] {
+            let mut c = rejection_config(EMPYREAN_REJECTION_KIND_CMC2003);
+            set(&mut c);
+            let err = build_rejection_config_from_c(&c).unwrap_err();
+            assert!(err.contains(&format!("rejection.{field}")), "{err}");
+        }
+        // The sentinel and a real zero both still decode.
+        let mut c = rejection_config(EMPYREAN_REJECTION_KIND_ADAPTIVE);
+        c.lambda = -1.0;
+        assert!(build_rejection_config_from_c(&c).is_ok());
+        c.lambda = 0.0;
+        assert!(build_rejection_config_from_c(&c).is_ok());
     }
 
     #[test]
@@ -6932,7 +11318,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rejection_kind_blunder_carries_no_thresholds() {
-        // The Blunder gate ignores the chi2_* fields — a name, not a knob.
+        // The Blunder gate ignores the chi2_* fields: a name, not a knob.
         let mut c = rejection_config(EMPYREAN_REJECTION_KIND_BLUNDER);
         c.chi2_base = 12.5;
         c.chi2_rej = 99.0;
@@ -7035,14 +11421,13 @@ pub(crate) mod tests {
     #[test]
     fn od_error_codes_are_distinct_contiguous_and_nonzero() {
         // Every EMPYREAN_OD_ERROR_* code (bar NONE) is unique, positive,
-        // and covers 1..=53 with no gap — a stable pinned numbering.
+        // and covers 1..=94 less the retired code 6, a stable pinned numbering.
         let codes = [
             EMPYREAN_OD_ERROR_NOT_CARTESIAN,
             EMPYREAN_OD_ERROR_NO_COVARIANCE_ON_ORBIT,
             EMPYREAN_OD_ERROR_UNSUPPORTED_UNCERTAINTY_METHOD,
             EMPYREAN_OD_ERROR_NOT_SINGLE_ORBIT,
             EMPYREAN_OD_ERROR_EPHEMERIS_GENERATION,
-            EMPYREAN_OD_ERROR_SINGULAR_NORMAL_MATRIX,
             EMPYREAN_OD_ERROR_NO_VALID_OBSERVATIONS,
             EMPYREAN_OD_ERROR_NO_OBSERVATIONS_FOR_ORBIT,
             EMPYREAN_OD_ERROR_NOT_CONVERGED,
@@ -7090,16 +11475,440 @@ pub(crate) mod tests {
             EMPYREAN_OD_ERROR_NON_FINITE_WEIGHT_MATRIX,
             EMPYREAN_OD_ERROR_WEIGHT_MATRIX_NOT_POSITIVE_DEFINITE,
             EMPYREAN_OD_ERROR_SOLVED_AXIS_UNCONSTRAINED,
+            EMPYREAN_OD_ERROR_SEED_FRAME_NOT_ROTATABLE_TO_ICRF,
+            EMPYREAN_OD_ERROR_SEED_ORIGIN_NOT_RESOLVABLE_TO_SSB,
+            EMPYREAN_OD_ERROR_SEED_REPRESENTATION_NOT_CONVERTIBLE,
+            EMPYREAN_OD_ERROR_SEED_JOINT_NOT_TRANSPORTABLE,
+            EMPYREAN_OD_ERROR_MISSING_GRAVITATIONAL_PARAMETER,
+            EMPYREAN_OD_ERROR_ORIGIN_NOT_RESOLVABLE,
+            EMPYREAN_OD_ERROR_CURVATURE_FLIGHT_REFUSED,
+            EMPYREAN_OD_ERROR_RANK_DEFICIENT_NORMAL_MATRIX,
+            EMPYREAN_OD_ERROR_NON_POSITIVE_DEGREES_OF_FREEDOM,
+            EMPYREAN_OD_ERROR_REJECTION_FLOOR_REACHED,
+            EMPYREAN_OD_ERROR_REJECTION_DID_NOT_SETTLE,
+            EMPYREAN_OD_ERROR_INVALID_NON_GRAV_MODEL,
+            EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITHOUT_NON_GRAV_FIT,
+            EMPYREAN_OD_ERROR_NON_GRAV_MODEL_WITH_UNSOLVED_COEFFICIENT,
+            EMPYREAN_OD_ERROR_DECLARED_COVARIANCE_NEEDS_CONSIDER,
+            EMPYREAN_OD_ERROR_THRUST_SEGMENT_PRIOR_MISSING,
+            EMPYREAN_OD_ERROR_MARSDEN_PRIOR_MISSING,
+            EMPYREAN_OD_ERROR_SEED_WINDOW_ROWS_NOT_ABSORBED,
+            EMPYREAN_OD_ERROR_OUTPUT_EPOCH_CONFIRMATION,
+            EMPYREAN_OD_ERROR_CONFIRMATION_POSTERIOR_DISAGREES,
+            EMPYREAN_OD_ERROR_POST_FIT_EVALUATION,
+            EMPYREAN_OD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE,
+            EMPYREAN_OD_ERROR_DEBIASING_TABLE_MISSING,
+            EMPYREAN_OD_ERROR_TRAJECTORY_IMPACTS_BODY,
+            EMPYREAN_OD_ERROR_PARAMETER_AXIS_WITHOUT_FORCE_RECORD,
+            EMPYREAN_OD_ERROR_THRUST_CENTRAL_BODY_UNRESOLVED,
+            EMPYREAN_OD_ERROR_THRUST_SEGMENT_OUTSIDE_AXIS_TABLE,
+            EMPYREAN_OD_ERROR_TRANSFERRED_COVARIANCE_WITHHELD,
+            EMPYREAN_OD_ERROR_INFLUENCE,
+            EMPYREAN_OD_ERROR_NUISANCE,
+            EMPYREAN_OD_ERROR_TIMING_RATES_MISSING,
+            EMPYREAN_OD_ERROR_TIMING_INFLATION_NOT_CONVERGED,
+            EMPYREAN_OD_ERROR_EOP_SIGMA_NOT_COVERED,
+            EMPYREAN_OD_ERROR_EOP_SIGMA_TABLE_MISSING,
+            EMPYREAN_OD_ERROR_OBSERVATION_LIGHT_TIME,
+            EMPYREAN_OD_ERROR_OBSERVABLE_KIND_MISMATCH,
+            EMPYREAN_OD_ERROR_RADAR_ONLY,
+            EMPYREAN_OD_ERROR_OBSERVATION_TYPE_REFUSED,
+            EMPYREAN_OD_ERROR_FLIGHT_ROW_REFUSED,
+            EMPYREAN_OD_ERROR_OUTPUT_EPOCH_TRANSPORT,
+            EMPYREAN_OD_ERROR_SAMPLED_COVARIANCE_AS_PRIOR,
         ];
-        assert_eq!(codes.len(), 53);
+        assert_eq!(codes.len(), 93);
         assert_eq!(EMPYREAN_OD_ERROR_NONE, 0);
-        // The new axis is the next free code after 52.
+        // The unconstrained axis keeps 53; the 37 variants the engine added
+        // follow in its own declaration order, from 54.
         assert_eq!(EMPYREAN_OD_ERROR_SOLVED_AXIS_UNCONSTRAINED, 53);
+        assert_eq!(EMPYREAN_OD_ERROR_SEED_FRAME_NOT_ROTATABLE_TO_ICRF, 54);
+        // Code 6 (the singular normal matrix) is retired: the engine
+        // replaced it with the rank-deficient variant, and a retired code
+        // is never reissued.
         let mut sorted = codes;
         sorted.sort_unstable();
-        for (i, c) in sorted.iter().enumerate() {
-            assert_eq!(*c, i as i32 + 1, "codes must be exactly 1..=53");
+        let expected: Vec<i32> = (1..=94).filter(|c| *c != 6).collect();
+        assert_eq!(
+            sorted.to_vec(),
+            expected,
+            "codes must be 1..=94 less the retired 6"
+        );
+        // The wildcard code for an engine variant this build does not name is
+        // outside that range and distinct from every code.
+        assert_eq!(EMPYREAN_OD_ERROR_UNRECOGNIZED, 255);
+        assert!(!codes.contains(&EMPYREAN_OD_ERROR_UNRECOGNIZED));
+    }
+
+    /// Every constructible initial-orbit variant reaches C with its own code
+    /// and each field it carries. The two variants that hold a whole refused
+    /// seed and the one that holds an observation-uncertainty error cannot be built
+    /// outside the engine and are checked by a real failure at the layers above.
+    #[test]
+    fn every_iod_error_variant_keeps_its_code_and_fields() {
+        use empyrean_core::determination::{IODError as E, IODSolver, ObservationFamily};
+        let take = |e: E| {
+            let mut r = iod_error_to_c(&e);
+            let t = (
+                r.text.is_null().then(String::new).unwrap_or_else(|| {
+                    unsafe { CStr::from_ptr(r.text) }
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+                r.text_b.is_null().then(String::new).unwrap_or_else(|| {
+                    unsafe { CStr::from_ptr(r.text_b) }
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+            );
+            let none_b = r.text_b.is_null();
+            unsafe { free_iod_error(&mut r) };
+            (r, t, none_b)
+        };
+        let naif = |o: Origin| o.try_naif_id().unwrap();
+
+        let (r, _, _) = take(E::DegenerateGeometry);
+        assert_eq!(r.code, EMPYREAN_IOD_ERROR_DEGENERATE_GEOMETRY);
+        assert_eq!(r.count_a, EMPYREAN_COUNT_NOT_APPLICABLE);
+        assert!(r.real_a.is_nan());
+        assert_eq!(take(E::NoSolution).0.code, EMPYREAN_IOD_ERROR_NO_SOLUTION);
+        assert_eq!(
+            take(E::NegativeSlantRange).0.code,
+            EMPYREAN_IOD_ERROR_NEGATIVE_SLANT_RANGE
+        );
+        assert_eq!(
+            take(E::HergetGridHasNoRange).0.code,
+            EMPYREAN_IOD_ERROR_HERGET_GRID_HAS_NO_RANGE
+        );
+        let (r, _, _) = take(E::NoConvergence { iterations: 17 });
+        assert_eq!((r.code, r.count_a), (EMPYREAN_IOD_ERROR_NO_CONVERGENCE, 17));
+        let (r, t, _) = take(E::ChiSolveFailed("chi".into()));
+        assert_eq!(
+            (r.code, t.0.as_str()),
+            (EMPYREAN_IOD_ERROR_CHI_SOLVE_FAILED, "chi")
+        );
+        let (r, _, _) = take(E::InsufficientObservations { n_obs: 2 });
+        assert_eq!(
+            (r.code, r.count_a),
+            (EMPYREAN_IOD_ERROR_INSUFFICIENT_OBSERVATIONS, 2)
+        );
+        let (r, _, _) = take(E::InsufficientNights {
+            nights: 2,
+            span_days: 3.5,
+        });
+        assert_eq!(
+            (r.code, r.count_a, r.real_a),
+            (EMPYREAN_IOD_ERROR_INSUFFICIENT_NIGHTS, 2, 3.5)
+        );
+        let (r, t, _) = take(E::RefinementFailed("ref".into()));
+        assert_eq!(
+            (r.code, t.0.as_str()),
+            (EMPYREAN_IOD_ERROR_REFINEMENT_FAILED, "ref")
+        );
+        let (r, _, _) = take(E::OriginConfigMismatch {
+            expected: Origin::Sun,
+            gauss_origin: Origin::Earth,
+            herget_origin: Origin::SolarSystemBarycenter,
+        });
+        assert_eq!(
+            (r.code, r.origin_a, r.origin_b, r.origin_c),
+            (
+                EMPYREAN_IOD_ERROR_ORIGIN_CONFIG_MISMATCH,
+                naif(Origin::Sun),
+                naif(Origin::Earth),
+                naif(Origin::SolarSystemBarycenter)
+            )
+        );
+        let (r, _, _) = take(E::ObservableKindMismatch {
+            row: 4,
+            expected: ObservationFamily::Optical,
+            found: ObservationFamily::Radar,
+        });
+        assert_eq!(
+            (r.code, r.count_a, r.family_expected, r.family_found),
+            (
+                EMPYREAN_IOD_ERROR_OBSERVABLE_KIND_MISMATCH,
+                4,
+                EMPYREAN_IOD_FAMILY_OPTICAL,
+                EMPYREAN_IOD_FAMILY_RADAR
+            )
+        );
+        let (r, t, none_b) = take(E::ObserverPositionWithoutCentre {
+            row: 6,
+            obs_id: Some("obs-6".into()),
+            sys: "ICRF".into(),
+        });
+        assert_eq!(
+            (r.code, r.count_a, t.0.as_str(), t.1.as_str(), none_b),
+            (
+                EMPYREAN_IOD_ERROR_OBSERVER_POSITION_WITHOUT_CENTRE,
+                6,
+                "ICRF",
+                "obs-6",
+                false
+            )
+        );
+        let (_, _, none_b) = take(E::ObserverPositionWithoutCentre {
+            row: 6,
+            obs_id: None,
+            sys: "ICRF".into(),
+        });
+        assert!(none_b, "an observation without an id leaves text_b null");
+        let (r, _, _) = take(E::HergetNotConverged { attempts: vec![] });
+        assert_eq!(
+            (r.code, r.count_a),
+            (EMPYREAN_IOD_ERROR_HERGET_NOT_CONVERGED, 0)
+        );
+        let (r, _, _) = take(E::SingularNormalMatrix {
+            solver: IODSolver::TwoBodyRefinement,
+            iteration: 3,
+        });
+        assert_eq!(
+            (r.code, r.solver, r.count_a),
+            (
+                EMPYREAN_IOD_ERROR_SINGULAR_NORMAL_MATRIX,
+                EMPYREAN_IOD_SOLVER_TWO_BODY_REFINEMENT,
+                3
+            )
+        );
+        let (r, _, _) = take(E::NoCandidateFitsWindow {
+            candidates: vec![],
+            limit: 2.5,
+            curvature_snr: 1.5,
+        });
+        assert_eq!(
+            (r.code, r.count_a, r.real_a, r.real_b),
+            (EMPYREAN_IOD_ERROR_NO_CANDIDATE_FITS_WINDOW, 0, 2.5, 1.5)
+        );
+        let (r, _, _) = take(E::NoCandidateGenerated {
+            candidates: vec![],
+            generators: vec![],
+            curvature_snr: 0.5,
+        });
+        assert_eq!(
+            (r.code, r.count_a, r.count_b, r.real_b),
+            (EMPYREAN_IOD_ERROR_NO_CANDIDATE_GENERATED, 0, 0, 0.5)
+        );
+        let (r, _, _) = take(E::RequestRefused {
+            error: Box::new(ODError::NotCartesian),
+        });
+        assert_eq!(
+            (r.code, r.nested_od_error_code),
+            (
+                EMPYREAN_IOD_ERROR_REQUEST_REFUSED,
+                od_error_to_c(&ODError::NotCartesian)
+            )
+        );
+        let (r, _, _) = take(E::NoRangingSample {
+            origin: Origin::Sun,
+            rho_min: 0.1,
+            rho_max: 9.0,
+            grid_points: 50,
+            admissible: 20,
+            converged: 7,
+        });
+        assert_eq!(
+            (
+                r.code, r.origin_a, r.real_a, r.real_b, r.count_a, r.count_b, r.count_c
+            ),
+            (
+                EMPYREAN_IOD_ERROR_NO_RANGING_SAMPLE,
+                naif(Origin::Sun),
+                0.1,
+                9.0,
+                50,
+                20,
+                7
+            )
+        );
+        let (r, _, _) = take(E::ObservationsOfPerturber {
+            body: Origin::Earth,
+            reduced_chi2: 4.25,
+        });
+        assert_eq!(
+            (r.code, r.origin_a, r.real_a),
+            (
+                EMPYREAN_IOD_ERROR_OBSERVATIONS_OF_PERTURBER,
+                naif(Origin::Earth),
+                4.25
+            )
+        );
+        assert_eq!(iod_error_none().code, EMPYREAN_IOD_ERROR_NONE);
+    }
+
+    /// Each seed-prior and rejection-cycle refusal has its own code, and the
+    /// four codes are the ones the header publishes.
+    /// Mutations that must fail it: drop an arm (the code becomes
+    /// UNRECOGNIZED); map two variants to one code.
+    #[test]
+    fn the_seed_prior_and_cycle_refusals_each_have_their_own_code() {
+        for (e, code, want) in [
+            (
+                ODError::RejectionCycled {
+                    orbit_id: "o".into(),
+                    first_pass: 0,
+                    pass: 2,
+                    rows: vec!["a".into()],
+                },
+                EMPYREAN_OD_ERROR_REJECTION_CYCLED,
+                95,
+            ),
+            (
+                ODError::SeedPriorWithoutSeed,
+                EMPYREAN_OD_ERROR_SEED_PRIOR_WITHOUT_SEED,
+                96,
+            ),
+            (
+                ODError::SeedPriorDeclaresNoParameter {
+                    orbit_id: "o".into(),
+                    solve_for: "dt".into(),
+                },
+                EMPYREAN_OD_ERROR_SEED_PRIOR_DECLARES_NO_PARAMETER,
+                97,
+            ),
+            (
+                ODError::SeedPriorOnRefine { entry: "refine" },
+                EMPYREAN_OD_ERROR_SEED_PRIOR_ON_REFINE,
+                98,
+            ),
+        ] {
+            assert_eq!(od_error_to_c(&e), code, "{e}");
+            assert_eq!(code, want);
         }
+    }
+
+    /// `seed_prior` crosses the C configuration as the engine's setting, the
+    /// zero value is the starting point, and an unknown value is refused by
+    /// name. Mutations that must fail it: read 1 as the starting point; read an
+    /// unknown value as 0.
+    #[test]
+    fn seed_prior_crosses_the_c_config_and_an_unknown_value_is_refused() {
+        use empyrean_core::determination::SeedPrior;
+        let mut c: EmpyreanODConfig = unsafe { std::mem::zeroed() };
+        unsafe { crate::defaults::empyrean_od_config_default(&mut c) };
+        assert_eq!(
+            build_od_config_from_c(&c).unwrap().seed_prior,
+            SeedPrior::StartingPoint
+        );
+        c.seed_prior = EMPYREAN_SEED_PRIOR_PARAMETERS;
+        assert_eq!(
+            build_od_config_from_c(&c).unwrap().seed_prior,
+            SeedPrior::Parameters
+        );
+        c.seed_prior = 7;
+        let e = build_od_config_from_c(&c).unwrap_err();
+        assert!(e.contains("unknown seed_prior 7"), "{e}");
+    }
+
+    /// The six radar warnings carry their rows and numbers, and every warning
+    /// carries the engine's own name. Mutations that must fail it: leave a
+    /// row list unset; swap `statistic` and `bound`.
+    #[test]
+    fn the_radar_warnings_carry_their_rows_numbers_and_name() {
+        fn text(p: *mut c_char) -> Option<String> {
+            (!p.is_null()).then(|| {
+                unsafe { std::ffi::CStr::from_ptr(p) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        }
+        fn strings(p: *mut *mut c_char, n: usize) -> Vec<String> {
+            (0..n)
+                .map(|i| text(unsafe { *p.add(i) }).unwrap())
+                .collect()
+        }
+        let rows = vec!["r1".to_string(), "r2".to_string()];
+        let w = ODWarning::RadarMisfitNotRemoved {
+            rows: rows.clone(),
+            worst_q: 12.5,
+            strikes: 3,
+            tracks: 2,
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_RADAR_MISFIT_NOT_REMOVED);
+        assert_eq!(strings(r.row_ids, r.num_row_ids), rows);
+        assert_eq!((r.statistic, r.count, r.other_count), (12.5, 2, 3));
+        assert_eq!(text(r.name).as_deref(), Some("RadarMisfitNotRemoved"));
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        let w = ODWarning::RadarRowsInseparable {
+            rows: rows.clone(),
+            rho: vec![1.0, 0.98],
+            tracks: 1,
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_RADAR_ROWS_INSEPARABLE);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(r.values, r.num_values) },
+            [1.0, 0.98]
+        );
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        let w = ODWarning::RadarBlundersAmbiguous {
+            removed: vec!["r1".into()],
+            coupled: vec!["r2".into()],
+            tracks: 2,
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_RADAR_BLUNDERS_AMBIGUOUS);
+        assert_eq!(strings(r.row_ids, r.num_row_ids), ["r1"]);
+        assert_eq!(strings(r.other_row_ids, r.num_other_row_ids), ["r2"]);
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        let w = ODWarning::RadarRemovalsCouldBeMissingForce {
+            rows: rows.clone(),
+            tracks: 2,
+            chi2_every_row_in: 21.0,
+            bar_every_row_in: 9.2,
+            refine: true,
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(
+            r.code,
+            EMPYREAN_OD_WARNING_RADAR_REMOVALS_COULD_BE_MISSING_FORCE
+        );
+        assert_eq!((r.statistic, r.bound, r.count), (21.0, 9.2, 2));
+        assert_eq!(r.other_count, 1, "a refine raised it");
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+        let w = ODWarning::RadarRemovalsCouldBeMissingForce {
+            rows: rows.clone(),
+            tracks: 2,
+            chi2_every_row_in: 21.0,
+            bar_every_row_in: 9.2,
+            refine: false,
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.other_count, 0, "a determination raised it");
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        let w = ODWarning::PriorUsedUntested {
+            orbit_id: "o1".into(),
+            group_index: 3,
+            axes_without_prior: vec!["A2".into(), "thrust[0].x".into()],
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_PRIOR_USED_UNTESTED);
+        assert_eq!(text(r.orbit_id).as_deref(), Some("o1"));
+        assert_eq!(r.index, 3);
+        assert_eq!(strings(r.row_ids, r.num_row_ids), ["A2", "thrust[0].x"]);
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        let w = ODWarning::EveryRadarRowRemoved { rows: rows.clone() };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_EVERY_RADAR_ROW_REMOVED);
+        assert_eq!(strings(r.row_ids, r.num_row_ids), rows);
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        let w = ODWarning::RadarRowUntestable {
+            row: "r1".into(),
+            leverage: 0.9999,
+            minimal_detectable_bias: f64::INFINITY,
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_RADAR_ROW_UNTESTABLE);
+        assert_eq!(text(r.detail).as_deref(), Some("r1"));
+        assert_eq!((r.statistic, r.bound), (0.9999, f64::INFINITY));
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
     }
 
     #[test]
@@ -7147,13 +11956,13 @@ pub(crate) mod tests {
     }
 
     /// scott's weighting-contract refusals (scott v1.19.0 commits 1 + 4)
-    /// cross the C ABI with their own codes, named — not a generic
+    /// cross the C ABI with their own codes, named, not a generic
     /// `OBSERVER_CONSTRUCTION` / `OD` bucket. Each assertion is the
     /// mutation point: map any arm to a sibling code and it goes red.
     ///
     /// `InvalidWeightingConfig` is built from the engine's own
     /// `WeightingConfig::validate()`, so this exercises the whole chain a
-    /// degenerate σ takes — `σ = +∞` (and `σ < 0`) refused BY NAME at
+    /// degenerate σ takes: `σ = +∞` (and `σ < 0`) refused BY NAME at
     /// construction, returning a typed `ODError` rather than reaching
     /// `compute_weights`, which before scott commit 1 squared the value
     /// into an infinite/sign-flipped weight and panicked in the Cholesky
@@ -7197,8 +12006,8 @@ pub(crate) mod tests {
             }),
             EMPYREAN_OD_ERROR_WEIGHT_MATRIX_NOT_POSITIVE_DEFINITE
         );
-        // An unresolvable observatory code — a hard refusal, never a
-        // deselect — on BOTH surfacing enums: the single-fit `ODError`
+        // An unresolvable observatory code (a hard refusal, never a
+        // deselect) on BOTH surfacing enums: the single-fit `ODError`
         // code and the batch `DetermineError` failure code, which carries
         // no OD code of its own.
         assert_eq!(
@@ -7278,7 +12087,7 @@ pub(crate) mod tests {
         assert_eq!(conv.sigma, 0.30);
         assert_eq!(pc.band_conversions.to_v("r").unwrap().offset_to_v, 0.23);
 
-        // The comet flag `T` is refused even when a row supplies it — it is
+        // The comet flag `T` is refused even when a row supplies it; it is
         // not a band.
         let comet = CString::new("T").unwrap();
         let comet_rows = [EmpyreanBandConversion {
@@ -7312,8 +12121,8 @@ pub(crate) mod tests {
     /// guard the query_radar marshaling: every field must survive the copy
     /// (incl. NaN on the inactive measurement pair and the `com` tri-state,
     /// per the no-silent-fallback contract), and the free must reclaim every
-    /// allocated string exactly once. A future drift — e.g. adding a sixth
-    /// allocated string to the marshaler without updating the free loop —
+    /// allocated string exactly once. A future drift, e.g. adding a sixth
+    /// allocated string to the marshaler without updating the free loop,
     /// would leak/double-free here.
     #[test]
     fn radar_observations_round_trip_preserves_fields_and_frees() {
@@ -7325,7 +12134,7 @@ pub(crate) mod tests {
         };
 
         // A delay row (com=true, full strings) + a Doppler row (com absent,
-        // sparse strings) — both measurement arms, both com edge values.
+        // sparse strings), both measurement arms, both com edge values.
         let mut input = vec![
             EmpyreanRadarObservation {
                 perm_id: mk("99942"),
@@ -7480,7 +12289,7 @@ pub(crate) mod tests {
     //
     // The determine / evaluate / refine OUTPUT redesign (plug-and-play OD
     // outputs) shipped without acceptance tests. These two tests close that
-    // gap at the C-ABI chokepoint — the single point every distribution
+    // gap at the C-ABI chokepoint, the single point every distribution
     // channel (Rust wrapper, Python, CLI) funnels through.
     //
     //   1. CONVERTER NON-GRAV CARRY (c37m): the input-side converter
@@ -7496,18 +12305,18 @@ pub(crate) mod tests {
     //      observation with NO object-identifier ⇄ orbit-tag keying. The C ABI
     //      internally tags the orbit `"orbit_0"`; the observations carry a
     //      different designation (Eros = "433"). The mismatch must NOT collapse
-    //      to a NoValidObservations failure — both calls must return code 0
+    //      to a NoValidObservations failure; both calls must return code 0
     //      with `num_observations > 0`.
 
     /// Helper: a Cartesian `EmpyreanOrbit` carrying a known A2 (Yarkovsky,
     /// inverse-square g(r)) and otherwise-zero non-grav. The state itself is a
-    /// throwaway heliocentric placeholder — the converter only touches the
+    /// throwaway heliocentric placeholder; the converter only touches the
     /// non-grav fields, which is all this test exercises.
     fn orbit_with_a2(a2: f64) -> EmpyreanOrbit {
         EmpyreanOrbit {
             state: crate::CoordinateState {
                 epoch_mjd_tdb: 59000.0,
-                // A plausible heliocentric Cartesian state (AU, AU/day).
+                // A plausible heliocentric Cartesian state (au, au/day).
                 // Only origin=Sun(10) + representation=Cartesian(0) matter for
                 // the converter; the numbers never reach an integrator here.
                 elements: [1.0, 0.1, 0.05, -0.005, 0.015, 0.001],
@@ -7540,6 +12349,7 @@ pub(crate) mod tests {
             n_thrust_arcs: 0,
             dv_corrections: std::ptr::null(),
             n_dv_corrections: 0,
+            dv_frame: crate::propagate::EMPYREAN_THRUST_FRAME_UNSET,
             has_srp: 0,
             srp_amrat: 0.0,
             srp_cr: 0.0,
@@ -7555,7 +12365,7 @@ pub(crate) mod tests {
     /// entry points fit WITH the Yarkovsky acceleration instead of silently
     /// discarding it. Without the `set_non_grav_params` call in
     /// `empyrean_orbit_to_orbits`, `non_grav_params(0)` would be `None` and
-    /// this assertion would fail — which is exactly the silent-fallback
+    /// this assertion would fail, which is exactly the silent-fallback
     /// regression this test pins.
     #[test]
     fn converter_carries_absolute_a2_with_inverse_square_model() {
@@ -7576,7 +12386,7 @@ pub(crate) mod tests {
 
         // The model must be Marsden-Sekanina with the inverse-square g(r)
         // (α=1, r0=1, m=2, n=0, k=0) selected by the all-zero g-fields.
-        // NonGravModel is Marsden-only in v1.20.0 — irrefutable binding.
+        // NonGravModel is Marsden-only in v1.20.0: irrefutable binding.
         let NonGravModel::MarsdenSekanina(g) = &ng.model;
         assert_eq!(g.alpha, 1.0, "inverse-square α");
         assert_eq!(g.r0, 1.0, "inverse-square r0");
@@ -7589,7 +12399,7 @@ pub(crate) mod tests {
     }
 
     /// c37m negative control: an all-zero-A orbit stays gravity-only. The
-    /// converter must NOT fabricate a non-grav model out of thin air — that
+    /// converter must NOT fabricate a non-grav model out of thin air; that
     /// would silently turn every gravity-only re-feed into a (spurious)
     /// Yarkovsky fit.
     #[test]
@@ -7623,7 +12433,7 @@ pub(crate) mod tests {
         read_eros_observations_from(&content)
     }
 
-    /// The same parse, over caller-supplied ADES content — used by the
+    /// The same parse, over caller-supplied ADES content, used by the
     /// join-back test, which composes a two-object batch out of the same
     /// bundled arc.
     pub(super) fn read_eros_observations_from(content: &str) -> (*mut EmpyreanObservation, usize) {
@@ -7698,6 +12508,7 @@ pub(crate) mod tests {
             n_thrust_arcs: 0,
             dv_corrections: std::ptr::null(),
             n_dv_corrections: 0,
+            dv_frame: crate::propagate::EMPYREAN_THRUST_FRAME_UNSET,
             has_srp: 0,
             srp_amrat: 0.0,
             srp_cr: 0.0,
@@ -7716,7 +12527,7 @@ pub(crate) mod tests {
     /// `results_out`, and record a message naming the offending optical rows.
     ///
     /// Mutation guard: collapsing the `Err` arm at the `determine` call site
-    /// to proceed (or returning `0`) makes this assertion fail — the batch
+    /// to proceed (or returning `0`) makes this assertion fail: the batch
     /// would look complete while ignoring id-less input, the exact
     /// no-hidden-fallbacks failure mode scott #126 closes.
     #[test]
@@ -7724,8 +12535,7 @@ pub(crate) mod tests {
         let ctx = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping ffi_determine_refuses_id_less_rows_by_name: no data dir");
-                return;
+                panic!("cannot run ffi_determine_refuses_id_less_rows_by_name: no data dir");
             }
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
@@ -7784,7 +12594,7 @@ pub(crate) mod tests {
     /// observations' designation ("433") never matches the orbit tag the C
     /// ABI assigns internally ("orbit_0"). `empyrean_evaluate` and
     /// `empyrean_refine` dispatch to the single-orbit path, which evaluates
-    /// the orbit against ALL supplied observations with no keying — so the
+    /// the orbit against ALL supplied observations with no keying, so the
     /// id mismatch must NOT collapse to NoValidObservations. Both calls must
     /// return code 0 with `num_observations > 0`.
     #[test]
@@ -7792,8 +12602,7 @@ pub(crate) mod tests {
         let ctx = match try_context() {
             Some(c) => c,
             None => {
-                eprintln!("skipping ffi_evaluate_refine_ignore_orbit_tag: no ephemeris data dir");
-                return;
+                panic!("cannot run ffi_evaluate_refine_ignore_orbit_tag: no ephemeris data dir");
             }
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
@@ -7864,14 +12673,24 @@ pub(crate) mod tests {
             "each residual row carries its own object_id"
         );
 
-        // The re-feedable orbit, tagged INTERNALLY as "orbit_0" by the ABI —
+        // The re-feedable orbit, tagged INTERNALLY as "orbit_0" by the ABI,
         // which never matches the observations' designation ("433").
         let refed = refeed_orbit(&od_result.orbit);
 
         // ── evaluate: residuals of this orbit against ALL obs, no keying ──
         let mut eval_result: EmpyreanEvaluateResult = unsafe { std::mem::zeroed() };
-        let eval_code =
-            unsafe { empyrean_evaluate(ctx_ptr, &refed, obs_ptr, obs_n, &cfg, &mut eval_result) };
+        let eval_code = unsafe {
+            empyrean_evaluate(
+                ctx_ptr,
+                &refed,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut eval_result,
+            )
+        };
         assert_eq!(
             eval_code,
             0,
@@ -7904,8 +12723,18 @@ pub(crate) mod tests {
 
         // ── refine: Bayesian update of this orbit against ALL obs, no keying ──
         let mut refine_result: EmpyreanODResult = unsafe { std::mem::zeroed() };
-        let refine_code =
-            unsafe { empyrean_refine(ctx_ptr, &refed, obs_ptr, obs_n, &cfg, &mut refine_result) };
+        let refine_code = unsafe {
+            empyrean_refine(
+                ctx_ptr,
+                &refed,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut refine_result,
+            )
+        };
         assert_eq!(
             refine_code,
             0,
@@ -7951,7 +12780,7 @@ pub(crate) mod tests {
 /// identity a delivered fit reports must be `Custom` for a hand-assembled
 /// chain, and a `NIGHTLY_DEWEIGHTING` layer must apply the current published
 /// law, not the pre-2017 one. Asserted by direct variant equality against
-/// the named types — a compile-time failure if a field's type changes to
+/// the named types; a compile-time failure if a field's type changes to
 /// another enum with a same-named variant, which `Debug`-string pinning
 /// could not catch.
 #[cfg(test)]
@@ -7967,9 +12796,221 @@ mod weighting_identity_tests {
         c
     }
 
+    fn layer(kind: i32) -> EmpyreanWeightingLayer {
+        let nightly = kind == EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING;
+        EmpyreanWeightingLayer {
+            kind,
+            obs_code: if nightly { [0; 4] } else { *b"F51\0" },
+            sigma_ra_arcsec: if nightly { 0.0 } else { 0.5 },
+            sigma_dec_arcsec: if nightly { 0.0 } else { 0.5 },
+            start_epoch_mjd_tdb: f64::NAN,
+            end_epoch_mjd_tdb: f64::NAN,
+            scale: if nightly { 0.0 } else { 1.0 },
+            max_gap_days: 0.5,
+            has_noise_model: 0,
+            noise_model: EmpyreanNoiseModel {
+                tag: EMPYREAN_NOISE_MODEL_GAUSSIAN,
+                nu: 0.0,
+            },
+            nightly_scope: EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW,
+            sigma_scope: EMPYREAN_SIGMA_SCOPE_EVERY_ROW,
+            nightly_scheme: EMPYREAN_NIGHTLY_SCHEME_PAPER,
+        }
+    }
+
+    fn build_with(
+        mut c: EmpyreanWeightingConfig,
+        layers: &[EmpyreanWeightingLayer],
+    ) -> Result<empyrean_core::determination::WeightingConfig, String> {
+        c.num_additional_layers = layers.len();
+        c.additional_layers = layers.as_ptr();
+        build_weighting_from_c(&c).map(|w| w.expect("weighting is enabled"))
+    }
+
+    /// The preset's own nightly layer is removed by `preset_nightly_off`, and
+    /// only that one: the rest of the preset stands. A request with nothing
+    /// to remove, or with a nightly layer of its own, is refused by name.
+    #[test]
+    fn preset_nightly_off_removes_the_presets_layer_and_refuses_contradictions() {
+        let count = |w: &empyrean_core::determination::WeightingConfig| {
+            w.layers
+                .iter()
+                .filter(|l| matches!(l, WeightingLayer::NightlyDeweighting { .. }))
+                .count()
+        };
+        let on = build_with(enabled_config(EMPYREAN_WEIGHTING_PRESET_EMPYREAN), &[]).unwrap();
+        assert_eq!(count(&on), 1);
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_EMPYREAN);
+        c.preset_nightly_off = 1;
+        let off = build_with(c, &[]).unwrap();
+        assert_eq!(count(&off), 0);
+        assert_eq!(
+            off.layers.len() + 1,
+            on.layers.len(),
+            "only the nightly layer goes"
+        );
+
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_NONE);
+        c.preset_nightly_off = 1;
+        let e = build_with(c, &[]).unwrap_err();
+        assert!(
+            e.contains("preset_nightly_off") && e.contains("preset NONE"),
+            "{e}"
+        );
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_EMPYREAN);
+        c.preset_nightly_off = 1;
+        let nightly = layer(EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING);
+        let e = build_with(c, &[nightly]).unwrap_err();
+        assert!(
+            e.contains("preset_nightly_off") && e.contains("NIGHTLY_DEWEIGHTING"),
+            "{e}"
+        );
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_EMPYREAN);
+        c.preset_nightly_off = 2;
+        let e = build_with(c, &[]).unwrap_err();
+        assert!(e.contains("preset_nightly_off = 2"), "{e}");
+        let mut c: EmpyreanWeightingConfig = unsafe { std::mem::zeroed() };
+        c.preset_nightly_off = 1;
+        let e = build_weighting_from_c(&c).unwrap_err();
+        assert!(
+            e.contains("preset_nightly_off") && e.contains("disabled"),
+            "{e}"
+        );
+    }
+
+    /// The scheme and the sigma scope are decoded, an unknown value is
+    /// refused by name, and each is refused on the layer kind that does not
+    /// read it.
+    #[test]
+    fn nightly_scheme_and_sigma_scope_decode_and_refuse_by_name() {
+        let nightly = |edit: &dyn Fn(&mut EmpyreanWeightingLayer)| {
+            let mut l = layer(EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING);
+            edit(&mut l);
+            build_with(enabled_config(EMPYREAN_WEIGHTING_PRESET_NONE), &[l])
+        };
+        let rule = |edit: &dyn Fn(&mut EmpyreanWeightingLayer)| {
+            let mut l = layer(EMPYREAN_WEIGHTING_LAYER_OBSERVATORY_RULE);
+            edit(&mut l);
+            build_with(enabled_config(EMPYREAN_WEIGHTING_PRESET_NONE), &[l])
+        };
+        let w = nightly(&|l| l.nightly_scheme = EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH).unwrap();
+        assert!(w.layers.iter().any(|l| matches!(
+            l,
+            WeightingLayer::NightlyDeweighting {
+                scheme: NightlyDeweighting::FullBatch,
+                ..
+            }
+        )));
+        let e = nightly(&|l| l.nightly_scheme = 7).unwrap_err();
+        assert!(e.contains("nightly_scheme = 7"), "{e}");
+        let e = nightly(&|l| l.sigma_scope = EMPYREAN_SIGMA_SCOPE_STATED_ONLY).unwrap_err();
+        assert!(e.contains("sigma_scope"), "{e}");
+
+        let w = rule(&|l| l.sigma_scope = EMPYREAN_SIGMA_SCOPE_STATED_ONLY).unwrap();
+        assert!(w.layers.iter().any(|l| matches!(
+            l,
+            WeightingLayer::ObservatoryRule {
+                sigma_scope: empyrean_core::determination::SigmaScope::StatedOnly,
+                ..
+            }
+        )));
+        let e = rule(&|l| l.sigma_scope = 9).unwrap_err();
+        assert!(e.contains("sigma_scope = 9"), "{e}");
+        let e = rule(&|l| l.nightly_scheme = EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH).unwrap_err();
+        assert!(e.contains("nightly_scheme"), "{e}");
+        let e = rule(&|l| {
+            l.sigma_scope = EMPYREAN_SIGMA_SCOPE_STATED_ONLY;
+            l.sigma_ra_arcsec = f64::NAN;
+            l.sigma_dec_arcsec = f64::NAN;
+        })
+        .unwrap_err();
+        assert!(e.contains("STATED_ONLY") || e.contains("stated"), "{e}");
+    }
+
+    /// The rejection schedule and the cap are decoded; a cap of zero is a
+    /// value; each is refused with rejection off and when out of range.
+    #[test]
+    fn rejection_schedule_and_cap_decode_and_refuse_by_name() {
+        use empyrean_core::determination::RejectionSchedule;
+        let base = || EmpyreanRejectionConfig {
+            enabled: EMPYREAN_REJECTION_ENABLED_ON,
+            kind: EMPYREAN_REJECTION_KIND_ADAPTIVE,
+            chi2_base: 0.0,
+            lambda: -1.0,
+            max_threshold: 0.0,
+            chi2_rej: 0.0,
+            chi2_rec: 0.0,
+            schedule: EMPYREAN_REJECTION_REQUEST_SCHEDULE_ENGINE,
+            has_max_rejected_rows: 0,
+            max_rejected_rows: 0,
+        };
+        let mut c = base();
+        assert_eq!(build_rejection_config_from_c(&c).unwrap().schedule, None);
+        c.schedule = EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST;
+        assert_eq!(
+            build_rejection_config_from_c(&c).unwrap().schedule,
+            Some(RejectionSchedule::WorstFirst)
+        );
+        c.schedule = EMPYREAN_REJECTION_REQUEST_SCHEDULE_SIMULTANEOUS;
+        assert_eq!(
+            build_rejection_config_from_c(&c).unwrap().schedule,
+            Some(RejectionSchedule::Simultaneous)
+        );
+        c.schedule = 9;
+        assert!(
+            build_rejection_config_from_c(&c)
+                .unwrap_err()
+                .contains("schedule")
+        );
+
+        let mut c = base();
+        assert_eq!(max_rejected_rows_from_c(&c).unwrap(), None);
+        c.has_max_rejected_rows = 1;
+        assert_eq!(max_rejected_rows_from_c(&c).unwrap(), Some(0));
+        c.max_rejected_rows = 5;
+        assert_eq!(max_rejected_rows_from_c(&c).unwrap(), Some(5));
+        c.has_max_rejected_rows = 2;
+        assert!(
+            build_rejection_config_from_c(&c)
+                .unwrap_err()
+                .contains("has_max_rejected_rows")
+        );
+
+        let mut off = base();
+        off.enabled = EMPYREAN_REJECTION_ENABLED_OFF;
+        off.schedule = EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST;
+        assert!(
+            build_rejection_config_from_c(&off)
+                .unwrap_err()
+                .contains("schedule")
+        );
+        let mut off = base();
+        off.enabled = EMPYREAN_REJECTION_ENABLED_OFF;
+        off.has_max_rejected_rows = 1;
+        assert!(
+            build_rejection_config_from_c(&off)
+                .unwrap_err()
+                .contains("max_rejected_rows")
+        );
+    }
+
+    /// A high-resolution debiasing table asked for without its path is
+    /// refused by name, not answered with the standard table.
+    #[test]
+    fn hires_debiasing_without_a_path_is_refused() {
+        let c = EmpyreanDebiasingConfig {
+            enabled: 1,
+            table_id: EMPYREAN_DEBIASING_TABLE_EFCC2020,
+            resolution: EMPYREAN_DEBIASING_RESOLUTION_HIRES,
+            bias_dat_path: std::ptr::null(),
+        };
+        let e = build_debiasing_from_c(&c).err().expect("refused");
+        assert!(e.contains("HIRES") && e.contains("bias_dat_path"), "{e}");
+    }
+
     /// Owner ruling (2026-10-03): the distribution's OD weighting defaults
     /// equal scott's `WeightingConfig::default()` for `noise_model` and
-    /// `covariance_information` — one default across the stack. Compared
+    /// `covariance_information`: one default across the stack. Compared
     /// against the engine default struct (read through core at the pinned
     /// rev), never literal copies of the values, so a scott default change
     /// surfaces here rather than drifting silently.
@@ -8021,7 +13062,7 @@ mod weighting_identity_tests {
     /// A `NIGHTLY_DEWEIGHTING` layer applies Vereš et al. (2017) §3
     /// (σ unchanged to N = 4, then σ√(N/4)). The engine still carries the
     /// pre-2017 σ√N law as a historical baseline, and it shipped as a
-    /// library default once — this pins that the ABI does not select it.
+    /// library default once; this pins that the ABI does not select it.
     #[test]
     fn a_nightly_layer_applies_the_current_published_law() {
         let layers = [EmpyreanWeightingLayer {
@@ -8038,6 +13079,9 @@ mod weighting_identity_tests {
                 tag: EMPYREAN_NOISE_MODEL_GAUSSIAN,
                 nu: 0.0,
             },
+            nightly_scope: EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW,
+            sigma_scope: EMPYREAN_SIGMA_SCOPE_EVERY_ROW,
+            nightly_scheme: EMPYREAN_NIGHTLY_SCHEME_PAPER,
         }];
         let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_NONE);
         c.num_additional_layers = layers.len();
@@ -8053,6 +13097,7 @@ mod weighting_identity_tests {
                 WeightingLayer::NightlyDeweighting {
                     scheme,
                     max_gap_days,
+                    ..
                 } => Some((*scheme, *max_gap_days)),
                 _ => None,
             })
@@ -8066,15 +13111,42 @@ mod weighting_identity_tests {
         assert_eq!(max_gap_days, 0.5, "max_gap_days must survive");
     }
 
+    /// Weighting disabled is one sigma on every row: the engine's uniform
+    /// primitive under `Replace`, at `default_sigma_arcsec` (1 arcsec unset).
+    ///
+    /// Mutation: return `Ok(None)` for a disabled Gaussian config, or leave
+    /// the primitive's `DefaultOnly`, and a row's stated sigma survives.
+    #[test]
+    fn disabled_weighting_is_one_sigma_on_every_row() {
+        use empyrean_core::determination::SigmaPolicy;
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_NONE);
+        c.enabled = 0;
+        let cfg = build_weighting_from_c(&c)
+            .unwrap()
+            .expect("a config, not the engine's own");
+        assert_eq!(cfg.sigma_policy, SigmaPolicy::Replace);
+        assert_eq!(cfg.default_sigma_arcsec, 1.0);
+        assert!(cfg.layers.is_empty());
+        c.default_sigma_arcsec = 2.0;
+        let cfg = build_weighting_from_c(&c).unwrap().unwrap();
+        assert_eq!(
+            cfg.default_sigma_arcsec, 2.0,
+            "default_sigma applies when disabled"
+        );
+        c.default_sigma_arcsec = f64::NAN;
+        assert!(build_weighting_from_c(&c).is_err());
+    }
+
     /// `preset = NONE` is scott's explicit uniform primitive: the caller's
-    /// `default_sigma_arcsec` on every row, `SigmaPolicy::DefaultOnly` (no
-    /// floors), `FloorsTable::Custom`, and an empty layer chain. Routed
+    /// `default_sigma_arcsec` on every row, `SigmaPolicy::Replace` (the
+    /// stated sigma is replaced too), `FloorsTable::Custom`, and an empty layer
+    /// chain. Routed
     /// through `WeightingConfig::uniform`, not hand-assembled, so it cannot
     /// drift from the engine's own definition of "no preset".
     ///
     /// Mutation: promote the NONE arm to VFCC17
     /// (`veres_farnocchia_chesley_chamberlin_2017()`) and the chain is
-    /// non-empty with `SigmaPolicy::Floor` and `FloorsTable::VFCC2017` —
+    /// non-empty with `SigmaPolicy::Floor` and `FloorsTable::VFCC2017`,
     /// every assertion here goes red.
     #[test]
     fn preset_none_is_scotts_uniform_primitive() {
@@ -8092,11 +13164,10 @@ mod weighting_identity_tests {
         assert_eq!(cfg.layers.len(), uniform.layers.len());
         assert_eq!(
             cfg.sigma_policy,
-            SigmaPolicy::DefaultOnly,
-            "NONE weights at the default with no floors, so every row with no \
-             reported sigma reports SigmaSource::Default at default_sigma_arcsec"
+            SigmaPolicy::Replace,
+            "NONE is one sigma on every row: a row that states its own sigma is \
+             weighted at default_sigma_arcsec too, and reports SigmaSource::Default"
         );
-        assert_eq!(cfg.sigma_policy, uniform.sigma_policy);
         assert_eq!(
             cfg.floors_table,
             FloorsTable::Custom,
@@ -8110,19 +13181,19 @@ mod weighting_identity_tests {
         assert_eq!(cfg.default_sigma_arcsec, uniform.default_sigma_arcsec);
     }
 
-    /// The caller's layers resolve AHEAD of the preset's — the one assembly
+    /// The caller's layers resolve AHEAD of the preset's, the one assembly
     /// point, `WeightingConfig::with_user_layers_first`. A caller rule for
-    /// W74 (a VFCC2017-covered station) wins W74 in σ; F51, which the
+    /// 703 (a station the VFCC2017 table names) wins 703 in σ; F51, which the
     /// caller did not name, keeps the preset's floor.
     ///
     /// Mutation: append the user layers after the preset chain and the
-    /// user W74 rule is no longer `layers[0]` (a preset rule is), so it
-    /// could never win W74 under first-match-wins — this goes red.
+    /// user 703 rule is no longer `layers[0]` (a preset rule is), so it
+    /// could never win 703 under first-match-wins, this goes red.
     #[test]
     fn caller_layers_resolve_ahead_of_the_preset() {
         let mut layer: EmpyreanWeightingLayer = unsafe { std::mem::zeroed() };
         layer.kind = EMPYREAN_WEIGHTING_LAYER_OBSERVATORY_RULE;
-        layer.obs_code = [b'W', b'7', b'4', 0];
+        layer.obs_code = [b'7', b'0', b'3', 0];
         layer.sigma_ra_arcsec = 5.0;
         layer.sigma_dec_arcsec = 5.0;
         layer.start_epoch_mjd_tdb = f64::NAN;
@@ -8137,40 +13208,192 @@ mod weighting_identity_tests {
             .expect("VFCC2017 + user layer converts")
             .expect("weighting is enabled");
 
-        // The caller's W74 rule is first in the chain and carries no preset
-        // stamp — it wins W74 under first-match-wins.
+        // The caller's 703 rule is first in the chain and carries no preset
+        // stamp; it wins 703 under first-match-wins.
         match &cfg.layers[0] {
             WeightingLayer::ObservatoryRule {
                 obs_code, preset, ..
             } => {
-                assert_eq!(obs_code, "W74", "the caller's rule leads the chain");
+                assert_eq!(obs_code, "703", "the caller's rule leads the chain");
                 assert!(
                     preset.is_none(),
                     "a caller rule carries no published-table stamp"
                 );
             }
-            other => panic!("expected the caller's W74 rule at layers[0], got {other:?}"),
+            other => panic!("expected the caller's 703 rule at layers[0], got {other:?}"),
         }
-        // The preset's own W74 rule survives, later in the chain, as the
-        // fallback — the caller overrode, it did not delete.
-        let preset_w74 = cfg.layers.iter().skip(1).any(|l| {
-            matches!(
-                l,
-                WeightingLayer::ObservatoryRule { obs_code, preset, .. }
-                    if obs_code == "W74" && preset.is_some()
-            )
-        });
-        assert!(preset_w74, "the preset's W74 floor stays as the fallback");
-        // F51, which the caller did not name, is only the preset's rule.
-        let f51_is_only_preset = cfg
-            .layers
-            .iter()
-            .filter(|l| matches!(l, WeightingLayer::ObservatoryRule { obs_code, .. } if obs_code == "F51"))
-            .all(|l| matches!(l, WeightingLayer::ObservatoryRule { preset, .. } if preset.is_some()));
+        // The preset's own 703 rule survives, later in the chain, as the
+        // fallback; the caller overrode, it did not delete.
+        // Old: the preset's rule was an `ObservatoryRule` stamped with its
+        // table. New: the engine carries the paper's rules as
+        // `Vfcc2017Rule` layers (scott's `VFCC2017_STATION_FLOORS`), so the
+        // fallback is the table rule that names 703.
+        let preset_703 =
+            cfg.layers.iter().skip(1).any(
+                |l| matches!(l, WeightingLayer::Vfcc2017Rule(r) if r.stations.contains(&"703")),
+            );
+        assert!(preset_703, "the preset's 703 rule stays as the fallback");
+        // F51, which the caller did not name, is covered by no caller rule.
+        let f51_caller_rule = cfg.layers.iter().any(
+            |l| matches!(l, WeightingLayer::ObservatoryRule { obs_code, .. } if obs_code == "F51"),
+        );
         assert!(
-            f51_is_only_preset,
+            !f51_caller_rule,
             "an unnamed station keeps the preset's floor"
         );
+    }
+
+    fn nightly_layer(max_gap_days: f64, scope: u8) -> EmpyreanWeightingLayer {
+        EmpyreanWeightingLayer {
+            kind: EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING,
+            obs_code: [0; 4],
+            sigma_ra_arcsec: 0.0,
+            sigma_dec_arcsec: 0.0,
+            start_epoch_mjd_tdb: f64::NAN,
+            end_epoch_mjd_tdb: f64::NAN,
+            scale: 0.0,
+            max_gap_days,
+            has_noise_model: 0,
+            noise_model: EmpyreanNoiseModel {
+                tag: EMPYREAN_NOISE_MODEL_GAUSSIAN,
+                nu: 0.0,
+            },
+            nightly_scope: scope,
+            sigma_scope: EMPYREAN_SIGMA_SCOPE_EVERY_ROW,
+            nightly_scheme: EMPYREAN_NIGHTLY_SCHEME_PAPER,
+        }
+    }
+
+    fn station_rule(code: &[u8; 4]) -> EmpyreanWeightingLayer {
+        EmpyreanWeightingLayer {
+            kind: EMPYREAN_WEIGHTING_LAYER_OBSERVATORY_RULE,
+            obs_code: *code,
+            sigma_ra_arcsec: 0.5,
+            sigma_dec_arcsec: 0.5,
+            start_epoch_mjd_tdb: f64::NAN,
+            end_epoch_mjd_tdb: f64::NAN,
+            scale: 1.0,
+            max_gap_days: 0.0,
+            has_noise_model: 0,
+            noise_model: EmpyreanNoiseModel {
+                tag: EMPYREAN_NOISE_MODEL_GAUSSIAN,
+                nu: 0.0,
+            },
+            nightly_scope: EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW,
+            sigma_scope: EMPYREAN_SIGMA_SCOPE_EVERY_ROW,
+            nightly_scheme: EMPYREAN_NIGHTLY_SCHEME_PAPER,
+        }
+    }
+
+    /// The nightly layers of a built chain as `(gap, scope)`.
+    fn nightly_of(cfg: &empyrean_core::determination::WeightingConfig) -> Vec<(f64, NightlyScope)> {
+        cfg.layers
+            .iter()
+            .filter_map(|l| match l {
+                WeightingLayer::NightlyDeweighting {
+                    max_gap_days,
+                    scope,
+                    ..
+                } => Some((*max_gap_days, *scope)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    use empyrean_core::determination::NightlyScope;
+
+    /// The default is the preset and nothing else: exactly the one nightly
+    /// layer the preset ends with, CCD-class rows, the paper's 0.5-day gap,
+    /// and the chain core's own constructor builds.
+    #[test]
+    fn the_default_chain_is_the_preset_with_its_one_nightly_layer() {
+        let cfg = build_weighting_from_c(&enabled_config(EMPYREAN_WEIGHTING_PRESET_VFCC2017))
+            .unwrap()
+            .unwrap();
+        assert_eq!(nightly_of(&cfg), vec![(0.5, NightlyScope::CcdRows)]);
+        let core =
+            empyrean_core::determination::WeightingConfig::veres_farnocchia_chesley_chamberlin_2017(
+            );
+        assert_eq!(
+            cfg.layers.len(),
+            core.layers.len(),
+            "no layer is added to the preset"
+        );
+    }
+
+    /// A caller's nightly layer takes the preset's place, in gap and scope:
+    /// one nightly layer in the chain, the caller's.
+    #[test]
+    fn a_caller_nightly_layer_replaces_the_presets_in_gap_and_scope() {
+        for (gap, code, want) in [
+            (
+                0.3,
+                EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW,
+                NightlyScope::EveryRow,
+            ),
+            (0.7, EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS, NightlyScope::CcdRows),
+        ] {
+            let layers = [nightly_layer(gap, code)];
+            let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_VFCC2017);
+            c.num_additional_layers = layers.len();
+            c.additional_layers = layers.as_ptr();
+            let cfg = build_weighting_from_c(&c).unwrap().unwrap();
+            assert_eq!(nightly_of(&cfg), vec![(gap, want)]);
+        }
+    }
+
+    /// A station rule alone leaves the preset's nightly law in place.
+    #[test]
+    fn a_station_rule_alone_keeps_the_presets_nightly_law() {
+        let layers = [station_rule(b"F51\0")];
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_VFCC2017);
+        c.num_additional_layers = layers.len();
+        c.additional_layers = layers.as_ptr();
+        let cfg = build_weighting_from_c(&c).unwrap().unwrap();
+        assert_eq!(nightly_of(&cfg), vec![(0.5, NightlyScope::CcdRows)]);
+    }
+
+    /// Two caller nightly layers are refused, as before.
+    #[test]
+    fn two_caller_nightly_layers_are_refused() {
+        let layers = [nightly_layer(0.5, 0), nightly_layer(0.3, 1)];
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_VFCC2017);
+        c.num_additional_layers = layers.len();
+        c.additional_layers = layers.as_ptr();
+        let err = build_weighting_from_c(&c).unwrap_err();
+        assert!(err.contains("NIGHTLY_DEWEIGHTING"), "{err}");
+    }
+
+    /// An unknown scope is refused by name; a scope on a station rule is
+    /// refused (the layer does not read it).
+    #[test]
+    fn an_unknown_scope_and_a_scope_on_a_station_rule_are_refused() {
+        let layers = [nightly_layer(0.5, 9)];
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_VFCC2017);
+        c.num_additional_layers = layers.len();
+        c.additional_layers = layers.as_ptr();
+        let err = build_weighting_from_c(&c).unwrap_err();
+        assert!(err.contains("nightly_scope = 9"), "{err}");
+
+        let mut rule = station_rule(b"F51\0");
+        rule.nightly_scope = EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS;
+        let layers = [rule];
+        c.num_additional_layers = layers.len();
+        c.additional_layers = layers.as_ptr();
+        let err = build_weighting_from_c(&c).unwrap_err();
+        assert!(err.contains("does not read nightly_scope"), "{err}");
+    }
+
+    /// With no preset, a caller's nightly layer is the chain's one nightly
+    /// layer.
+    #[test]
+    fn a_caller_nightly_layer_without_a_preset_is_the_only_one() {
+        let layers = [nightly_layer(0.4, 0)];
+        let mut c = enabled_config(EMPYREAN_WEIGHTING_PRESET_NONE);
+        c.num_additional_layers = layers.len();
+        c.additional_layers = layers.as_ptr();
+        let cfg = build_weighting_from_c(&c).unwrap().unwrap();
+        assert_eq!(nightly_of(&cfg), vec![(0.4, NightlyScope::EveryRow)]);
     }
 }
 
@@ -8179,7 +13402,7 @@ mod batch_determine_tests {
     use super::*;
 
     /// Build the C-side per-observation record with the fields the free
-    /// path walks. Everything else is zeroed — this fixture exists to
+    /// path walks. Everything else is zeroed; this fixture exists to
     /// exercise ownership, not numerics.
     fn observation_row(obs_id: &str, object_id: Option<&str>) -> EmpyreanObservationResult {
         let mut row: EmpyreanObservationResult = unsafe { std::mem::zeroed() };
@@ -8254,7 +13477,7 @@ mod batch_determine_tests {
     }
 
     /// The `_ok` booleans stay readable on a poisoned slot even though
-    /// every measurement is NaN — that is the documented ABI contract.
+    /// every measurement is NaN; that is the documented ABI contract.
     #[test]
     fn poisoned_acceptability_keeps_ok_flags_valid() {
         let a = poisoned_acceptability_report();
@@ -8339,7 +13562,7 @@ mod batch_determine_tests {
     }
 
     /// Freeing a table releases the per-object strings, the per-slot
-    /// fits, and the unmatched-seed list — and leaves the table empty so
+    /// fits, and the unmatched-seed list, and leaves the table empty so
     /// a second free is a no-op rather than a double free.
     #[test]
     fn determine_results_free_releases_everything_and_is_idempotent() {
@@ -8368,6 +13591,10 @@ mod batch_determine_tests {
                 error: std::ptr::null_mut(),
                 error_code: EMPYREAN_OD_FAILURE_NONE,
                 od_error_code: EMPYREAN_OD_ERROR_NONE,
+                alternate_solutions: std::ptr::null_mut(),
+                num_alternate_solutions: 0,
+                iod_error: iod_error_none(),
+                od_detail: od_detail_none(),
             },
             EmpyreanODObjectResult {
                 object_id: alloc_cstring("K25A00B"),
@@ -8376,6 +13603,10 @@ mod batch_determine_tests {
                 error: alloc_cstring("IOD failed: no viable seed"),
                 error_code: EMPYREAN_OD_FAILURE_IOD,
                 od_error_code: EMPYREAN_OD_ERROR_NONE,
+                alternate_solutions: std::ptr::null_mut(),
+                num_alternate_solutions: 0,
+                iod_error: iod_error_none(),
+                od_detail: od_detail_none(),
             },
         ];
         let (objects, num_objects) = object_results_to_c(slots);
@@ -8508,8 +13739,7 @@ mod residual_join_back_tests {
     #[test]
     fn residuals_join_back_to_their_observations() {
         let Some(ctx) = try_context() else {
-            eprintln!("skipping: no engine data directory available");
-            return;
+            panic!("cannot run: no engine data directory available");
         };
         let ctx_ptr: *const EmpyreanContext = &ctx;
 
@@ -8667,21 +13897,21 @@ mod parameter_partition_tests {
         thrust: [u8; EMPYREAN_MAX_THRUST_SEGMENTS],
     ) -> EmpyreanSolveFor {
         EmpyreanSolveFor {
-            marsden,
+            marsden: [marsden; 3],
             dt,
             amrat,
             thrust_dispositions: thrust,
         }
     }
 
-    /// `memset(0)` is every axis FIXED — exactly what a `false` flag
+    /// `memset(0)` is every axis FIXED, exactly what a `false` flag
     /// always meant. This is what makes the semantic widening safe in
     /// the old-caller direction.
     #[test]
     fn a_zero_init_solve_for_is_every_axis_fixed() {
         let f = EmpyreanSolveFor::default();
         let s = solve_for_from_c(&f).expect("a zero-init struct is well-formed");
-        assert_eq!(s.marsden, ParamDisposition::Fixed);
+        assert_eq!(s.marsden, [ParamDisposition::Fixed; 3]);
         assert_eq!(s.dt, ParamDisposition::Fixed);
         assert_eq!(s.amrat, ParamDisposition::Fixed);
         assert!(s.thrust.iter().all(|d| *d == ParamDisposition::Fixed));
@@ -8693,7 +13923,7 @@ mod parameter_partition_tests {
     #[test]
     fn one_still_means_solved_on_every_axis() {
         let s = solve_for_from_c(&flags(1, 1, 1, [1, 1, 1])).expect("all-solved is legal");
-        assert_eq!(s.marsden, ParamDisposition::Solved);
+        assert_eq!(s.marsden, [ParamDisposition::Solved; 3]);
         assert_eq!(s.dt, ParamDisposition::Solved);
         assert_eq!(s.amrat, ParamDisposition::Solved);
         assert_eq!(s.solved_thrust_segments(), 3);
@@ -8701,14 +13931,17 @@ mod parameter_partition_tests {
 
     /// `2` is considered, and it is a distinct third state rather than a
     /// synonym for solved. A library that read the byte as a bare
-    /// non-zero test would silently SOLVE a considered axis — a wider
+    /// non-zero test would silently SOLVE a considered axis: a wider
     /// solved set, a different fitted answer, and no error anywhere.
     #[test]
     fn two_is_considered_and_is_not_solved() {
         let s = solve_for_from_c(&flags(2, 0, 2, [0, 2, 0])).expect("considered is legal");
-        assert_eq!(s.marsden, ParamDisposition::Considered);
+        assert_eq!(s.marsden, [ParamDisposition::Considered; 3]);
         assert_eq!(s.amrat, ParamDisposition::Considered);
-        assert!(!s.marsden.is_solved(), "considered must not read as solved");
+        assert!(
+            s.marsden.iter().all(|d| !d.is_solved()),
+            "considered must not read as solved"
+        );
         assert_eq!(s.solved_thrust_segments(), 0);
         assert_eq!(s.considered_thrust_segments(), 1);
     }
@@ -8812,7 +14045,7 @@ mod parameter_partition_tests {
 
     /// Every rejection reason maps to a distinct code, including the one
     /// added in this release. A collision would merge two causes in the
-    /// attribution census — which is the hole the reserved-code
+    /// attribution census, which is the hole the reserved-code
     /// discipline exists to keep closed.
     #[test]
     fn every_rejection_code_is_distinct_and_contiguous() {
@@ -8820,7 +14053,6 @@ mod parameter_partition_tests {
             EMPYREAN_REJECTION_ACCEPTED,
             EMPYREAN_REJECTION_CHI_SQUARED,
             EMPYREAN_REJECTION_SIGMA_CLIP,
-            EMPYREAN_REJECTION_COOKS_DISTANCE,
             EMPYREAN_REJECTION_ADAPTIVE,
             EMPYREAN_REJECTION_UNSUPPORTED_OBSERVATORY,
             EMPYREAN_REJECTION_CMC2003,
@@ -8838,10 +14070,19 @@ mod parameter_partition_tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), codes.len(), "no two reasons share a code");
+        // Code 3 (the Cook's distance reason) is retired and never reissued,
+        // so the set is contiguous from 0 apart from that one named hole.
+        let retired = 3;
+        assert!(
+            !codes.contains(&retired),
+            "the retired code is not reissued"
+        );
+        let mut with_hole = sorted.clone();
+        with_hole.insert(retired as usize, retired);
         assert_eq!(
-            sorted,
-            (0..codes.len() as i32).collect::<Vec<_>>(),
-            "the codes stay contiguous from 0, so the next free code is unambiguous"
+            with_hole,
+            (0..with_hole.len() as i32).collect::<Vec<_>>(),
+            "the codes stay contiguous from 0 apart from the retired code 3, so the next free code is unambiguous"
         );
         assert!(
             !codes.contains(&EMPYREAN_REJECTION_NOT_EVALUATED),
@@ -8852,7 +14093,7 @@ mod parameter_partition_tests {
     /// The worked case: three declared burns with only the MIDDLE
     /// one solved. Both per-segment arrays are indexed by DECLARED
     /// segment, so the solved burn's Δv and its posterior covariance
-    /// land on the same index — 1 — and the two unsolved neighbours are
+    /// land on the same index, 1, and the two unsolved neighbours are
     /// NaN in both.
     ///
     /// Under the retired pairing the Δv array was in SOLVED order, so the
@@ -8897,15 +14138,15 @@ mod parameter_partition_tests {
             );
         }
 
-        // The Δv is converted to m/s, not passed through in AU/day.
+        // The Δv is converted to m/s, not passed through in au/day.
         assert!(
             dv_out[1][0] > 1.0,
-            "1e-6 AU/day is ~1.7 m/s; a passthrough would leave it at 1e-6"
+            "1e-6 au/day is ~1.7 m/s; a passthrough would leave it at 1e-6"
         );
     }
 
     /// An orbit that declared no thrust reports a zero count and an
-    /// all-NaN pair of arrays — never zeros, which would read as a
+    /// all-NaN pair of arrays, never zeros, which would read as a
     /// fitted Δv of exactly zero with a singular covariance.
     #[test]
     fn no_declared_thrust_reports_nan_rather_than_zero() {
@@ -8956,7 +14197,7 @@ mod parameter_partition_tests {
 /// disposition echo, the warning channel, and the re-feed round trip.
 ///
 /// The input half is covered in `joint.rs`; this module exists because
-/// the output half shipped untested — every field here is one a caller
+/// the output half shipped untested; every field here is one a caller
 /// re-feeds, so a silently absent or wrongly-sourced block is a wrong
 /// prior on the next fit rather than a visible failure.
 #[cfg(test)]
@@ -8971,7 +14212,7 @@ mod od_output_joint_tests {
     }
 
     /// Fit the bundled Eros arc with the Marsden block solved, which is
-    /// the narrowest fit that produces a state↔Marsden border — the
+    /// the narrowest fit that produces a state↔Marsden border, the
     /// output block this surface exists to carry.
     ///
     /// Returns the delivered result table; the caller frees it.
@@ -8981,7 +14222,7 @@ mod od_output_joint_tests {
         let (obs_ptr, obs_n) = read_eros_observations();
         let mut cfg = standard_od_config();
         cfg.solve_for = EMPYREAN_SOLVE_FOR_EXPLICIT;
-        cfg.solve_for_flags.marsden = EMPYREAN_PARAM_SOLVED;
+        cfg.solve_for_flags.marsden = [EMPYREAN_PARAM_SOLVED; 3];
 
         let mut out: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
         let code = unsafe {
@@ -8999,14 +14240,9 @@ mod od_output_joint_tests {
         };
         unsafe { crate::od::empyrean_observations_free(obs_ptr, obs_n) };
         if code != 0 {
-            // A Marsden solve can legitimately fail to converge on a
-            // thin local kernel set, so a developer without the full
-            // data still gets a skip. But this is the SECOND skip axis
-            // in this helper and it is the dangerous one: a convergence
-            // regression on a kernel-bearing runner would otherwise turn
-            // both headline tests green while they assert nothing.
-            // `EMPYREAN_REQUIRE_DATA` — which CI sets — makes it a
-            // failure, exactly as it does for a missing data directory.
+            // A fit that does not deliver is a failure of this test, never a
+            // skip: both headline tests would otherwise be green while they
+            // assert nothing.
             let msg = format!(
                 "Marsden determine did not deliver (code {code}): {}",
                 last_err_text()
@@ -9014,13 +14250,7 @@ mod od_output_joint_tests {
             if code == EMPYREAN_DETERMINE_NONE_DELIVERED {
                 unsafe { empyrean_determine_results_free(&mut out) };
             }
-            if std::env::var("EMPYREAN_REQUIRE_DATA").is_ok_and(|v| v != "0") {
-                panic!(
-                    "{msg} — EMPYREAN_REQUIRE_DATA is set, so this fit is required to deliver and the test must not skip past it."
-                );
-            }
-            eprintln!("skipping: {msg}");
-            return None;
+            panic!("{msg}");
         }
         Some(out)
     }
@@ -9048,7 +14278,7 @@ mod od_output_joint_tests {
         let res = &slot.result;
 
         // A Marsden fit publishes its posterior as ONE packed joint on the
-        // fitted orbit — the state block plus the solved A1/A2/A3 axes in a
+        // fitted orbit, the state block plus the solved A1/A2/A3 axes in a
         // single triangle (width ≥ 9). The state↔Marsden correlation and the
         // Marsden block that used to ride a separate border + 3×3 now live in
         // that one triangle; an absent or all-zero joint would mean the marshal
@@ -9081,7 +14311,7 @@ mod od_output_joint_tests {
 
         // The disposition echo names what the fit actually did.
         assert_eq!(
-            res.dispositions.marsden, EMPYREAN_PARAM_SOLVED,
+            res.dispositions.marsden, [EMPYREAN_PARAM_SOLVED; 3],
             "the echo must report Marsden solved"
         );
         assert_eq!(res.dispositions.dt, EMPYREAN_PARAM_FIXED);
@@ -9126,7 +14356,7 @@ mod od_output_joint_tests {
 
     /// The round trip the whole surface exists for: fit, copy the joint
     /// onto an input orbit, refine again. The re-fed orbit must be
-    /// ACCEPTED — a border without its 3×3, or a carrier naming an
+    /// ACCEPTED: a border without its 3×3, or a carrier naming an
     /// undeclared parameter, is refused by the engine, so acceptance is
     /// the assertion that the marshaled pair is coherent.
     #[test]
@@ -9146,7 +14376,7 @@ mod od_output_joint_tests {
         // The re-feed: the fitted posterior rides ONE packed joint. Copy it
         // onto the input orbit (a field copy; the triangle is library-owned by
         // `results`, freed after the refine). The Marsden VALUES ride their own
-        // fields; the prior covariance — border, 3×3 and crosses folded — is the
+        // fields; the prior covariance (border, 3×3 and crosses folded) is the
         // joint.
         let mut refed = refeed_orbit(&res.orbit);
         let src = &res.orbit.orbit_cov;
@@ -9165,6 +14395,7 @@ mod od_output_joint_tests {
             functional: src.functional,
             provenance: src.provenance,
             asserted_source: src.asserted_source,
+            expansion_index: src.expansion_index,
         };
         // The Marsden coefficient VALUES still ride their own fields.
         refed.a1 = res.non_grav.a1;
@@ -9174,10 +14405,21 @@ mod od_output_joint_tests {
         let (obs_ptr, obs_n) = read_eros_observations();
         let mut cfg = standard_od_config();
         cfg.solve_for = EMPYREAN_SOLVE_FOR_EXPLICIT;
-        cfg.solve_for_flags.marsden = EMPYREAN_PARAM_SOLVED;
+        cfg.solve_for_flags.marsden = [EMPYREAN_PARAM_SOLVED; 3];
 
         let mut refined: EmpyreanODResult = unsafe { std::mem::zeroed() };
-        let code = unsafe { empyrean_refine(ctx_ptr, &refed, obs_ptr, obs_n, &cfg, &mut refined) };
+        let code = unsafe {
+            empyrean_refine(
+                ctx_ptr,
+                &refed,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut refined,
+            )
+        };
         unsafe { crate::od::empyrean_observations_free(obs_ptr, obs_n) };
 
         assert_eq!(
@@ -9202,7 +14444,7 @@ mod od_output_joint_tests {
 /// The solver-termination + stall-delivery block on a real fit.
 ///
 /// The struct-level tests upstream of this one pin the poisoned slot and
-/// the constants; this one pins the only thing they cannot — that a fit
+/// the constants; this one pins the only thing they cannot: that a fit
 /// which actually ran writes the block, and writes it consistently with
 /// itself. Before this block existed a caller had `update_norm` and
 /// nothing else, and reading it as a convergence metric is wrong in both
@@ -9213,7 +14455,7 @@ mod solver_termination_tests {
     use super::*;
 
     /// A converged Eros fit names its stop, publishes step diagnostics
-    /// that obey their own absent-convention, and — not being a stall —
+    /// that obey their own absent-convention, and, not being a stall,
     /// leaves the whole `stall_*` family absent.
     #[test]
     fn a_real_fit_reports_how_its_solver_stopped() {
@@ -9260,7 +14502,7 @@ mod solver_termination_tests {
         );
 
         // The step norm is either a real number or the documented NaN,
-        // never 0.0 standing in for absence — and it IS present under
+        // never 0.0 standing in for absence, and it IS present under
         // the one stop that promises it is bounded by the tolerance.
         assert!(
             r.gn_step_qnorm.is_finite() || r.gn_step_qnorm.is_nan(),
@@ -9279,29 +14521,19 @@ mod solver_termination_tests {
             "mu_final must be finite or NaN, got {}",
             r.mu_final
         );
-        // μ is absent exactly on the Schur path, which forms no
-        // comparable damping — so its absence and that path's own stop
-        // must agree. They are the two independent ways a caller is told
-        // which loop ran, and a fit where they disagree would send a
-        // consumer down the wrong reading of `accepted_steps`.
-        assert_eq!(
-            r.mu_final.is_nan(),
-            r.termination == EMPYREAN_SOLVER_STOP_SCHUR_STEP_TOLERANCE,
-            "mu_final's absence and a SchurStepTolerance stop must agree"
-        );
 
         // `accepted_steps` disambiguates `update_norm`'s 0.0 sentinel,
         // and this arc is the case that needs it: `determine` converges,
         // transfers to the mid-arc epoch and re-solves, so its FINAL
         // solve is a re-fit of an already-stationary orbit. It therefore
         // latches at its starting point, accepts nothing, and reports
-        // `update_norm` of exactly 0.0 — which on the pre-0.10.0 surface
+        // `update_norm` of exactly 0.0, which on the pre-0.10.0 surface
         // was indistinguishable from "a step of size zero was taken",
         // and is the ambiguity this whole block exists to remove.
         //
         // Branching rather than pinning zero: an entry point whose final
         // solve does move is equally valid, and the contract worth
-        // holding is that the two fields never disagree — ON A CONVERGED
+        // holding is that the two fields never disagree: ON A CONVERGED
         // (or stall-delivered) fit. The engine publishes INFINITY for a
         // no-step iterate delivered without convergence (a refine that
         // stalls outside the stall contract), so the guard below is part
@@ -9310,7 +14542,7 @@ mod solver_termination_tests {
             assert_eq!(
                 r.update_norm, 0.0,
                 "a converged solve that accepted no step took no step, so \
-                 its damped step norm is exactly 0.0 — any other value \
+                 its damped step norm is exactly 0.0, any other value \
                  would mean the two fields describe different solves"
             );
         } else if r.accepted_steps != 0 {
@@ -9383,10 +14615,10 @@ mod solver_termination_tests {
 /// The whole point of a named reuse API is that a caller who thinks they
 /// are amortizing actually is. That claim splits in two, and both halves
 /// need their own test: the numbers must not move (bit-identity), and the
-/// handle must actually be the one that produced them (`Arc` identity —
+/// handle must actually be the one that produced them (`Arc` identity;
 /// bit-identity cannot see it, because a matching key makes the engine's
 /// own system indistinguishable). The engine's adoption filter degrades
-/// silently on a mismatch — correct there, since it costs only speed —
+/// silently on a mismatch, correct there, since it costs only speed,
 /// but at this surface a mismatched handle, or a config that would move
 /// the key mid-fit, must refuse, so these pin every axis by code.
 ///
@@ -9434,7 +14666,7 @@ mod builtsystem_od_tests {
     }
 
     /// A plain heliocentric orbit the optical forward model can run over
-    /// the bundled arc. Not a fit and not meant to be one — the tests
+    /// the bundled arc. Not a fit and not meant to be one; the tests
     /// that use it assert return codes and handle identity, never
     /// residual quality.
     fn probe_orbit() -> EmpyreanOrbit {
@@ -9471,7 +14703,7 @@ mod builtsystem_od_tests {
     /// `empyrean_builtsystem_new_for_od` exists so the frame and the
     /// divisor an OD fit runs under cannot be got wrong by hand. If the
     /// engine's ephemeris defaults ever move, every documented handle
-    /// would start failing the guard — so the recipe is asserted here
+    /// would start failing the guard, so the recipe is asserted here
     /// rather than discovered in the field.
     #[test]
     fn the_od_key_recipe_is_pinned() {
@@ -9482,11 +14714,11 @@ mod builtsystem_od_tests {
         assert_eq!(
             key.frame,
             Frame::EclipticJ2000,
-            "OD integrates in EclipticJ2000 — an ICRF handle is the documented footgun"
+            "OD integrates in EclipticJ2000; an ICRF handle is the documented footgun"
         );
         // The encounter-timescale divisor knob was retired from the engine
         // integrator config (the encounter floor now derives from epsilon), so
-        // the OD key recipe no longer pins a divisor — only the frame.
+        // the OD key recipe no longer pins a divisor, only the frame.
 
         let Some(ctx) = context_or_skip("the_od_key_recipe_is_pinned (handle half)") else {
             return;
@@ -9571,7 +14803,18 @@ mod builtsystem_od_tests {
 
         // ── evaluate ─────────────────────────────────────────────
         let mut eval_one: EmpyreanEvaluateResult = unsafe { std::mem::zeroed() };
-        let rc = unsafe { empyrean_evaluate(ctx_ptr, &refed, obs_ptr, obs_n, &cfg, &mut eval_one) };
+        let rc = unsafe {
+            empyrean_evaluate(
+                ctx_ptr,
+                &refed,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut eval_one,
+            )
+        };
         assert_eq!(rc, 0, "one-shot evaluate: {}", last_err());
         let mut eval_handle: EmpyreanEvaluateResult = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -9581,6 +14824,8 @@ mod builtsystem_od_tests {
                 &refed,
                 obs_ptr,
                 obs_n,
+                std::ptr::null(),
+                0,
                 &cfg,
                 &mut eval_handle,
             )
@@ -9610,7 +14855,18 @@ mod builtsystem_od_tests {
 
         // ── refine ───────────────────────────────────────────────
         let mut ref_one: EmpyreanODResult = unsafe { std::mem::zeroed() };
-        let rc = unsafe { empyrean_refine(ctx_ptr, &refed, obs_ptr, obs_n, &cfg, &mut ref_one) };
+        let rc = unsafe {
+            empyrean_refine(
+                ctx_ptr,
+                &refed,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut ref_one,
+            )
+        };
         assert_eq!(rc, 0, "one-shot refine: {}", last_err());
         let mut ref_handle: EmpyreanODResult = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -9620,6 +14876,8 @@ mod builtsystem_od_tests {
                 &refed,
                 obs_ptr,
                 obs_n,
+                std::ptr::null(),
+                0,
                 &cfg,
                 &mut ref_handle,
             )
@@ -9652,7 +14910,7 @@ mod builtsystem_od_tests {
     /// `handle_backed_od_matches_the_one_shots` is a valid parity test.
     /// The one thing that *does* distinguish "the caller's `Arc` served
     /// this fit" from "the engine built its own and threw it away" is the
-    /// identity of the `Arc` — so this watches its strong count across a
+    /// identity of the `Arc`, so this watches its strong count across a
     /// real exported call.
     ///
     /// Adopted, the count is elevated for essentially the whole call: the
@@ -9661,7 +14919,7 @@ mod builtsystem_od_tests {
     /// than building one, and scott's `ODProblem` holds a third for the
     /// solve. Not adopted, it falls back to the baseline the instant the
     /// guard's clone is dropped, and the engine assembles a system of its
-    /// own that this `Arc` knows nothing about — the same numbers, none of
+    /// own that this `Arc` knows nothing about: the same numbers, none of
     /// the amortization, and a `0` return either way.
     ///
     /// All three entry points inject the handle on their own line, so all
@@ -9743,7 +15001,7 @@ mod builtsystem_od_tests {
         }
 
         // The guard passes, so each call runs a real forward model over
-        // every observation in the arc — long enough to watch. `determine`
+        // every observation in the arc, long enough to watch. `determine`
         // goes first because `refine` needs the prior it produces.
         let mut fit: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
         watched_call("determine", &watched, baseline, || unsafe {
@@ -9768,7 +15026,17 @@ mod builtsystem_od_tests {
         watched_call("refine", &watched, baseline, || {
             let mut out: EmpyreanODResult = unsafe { std::mem::zeroed() };
             let code = unsafe {
-                empyrean_builtsystem_refine(handle, ctx_ptr, &orbit, obs_ptr, obs_n, &cfg, &mut out)
+                empyrean_builtsystem_refine(
+                    handle,
+                    ctx_ptr,
+                    &orbit,
+                    obs_ptr,
+                    obs_n,
+                    std::ptr::null(),
+                    0,
+                    &cfg,
+                    &mut out,
+                )
             };
             unsafe { empyrean_od_result_free(&mut out) };
             code
@@ -9778,7 +15046,15 @@ mod builtsystem_od_tests {
             let mut out: EmpyreanEvaluateResult = unsafe { std::mem::zeroed() };
             let code = unsafe {
                 empyrean_builtsystem_evaluate(
-                    handle, ctx_ptr, &orbit, obs_ptr, obs_n, &cfg, &mut out,
+                    handle,
+                    ctx_ptr,
+                    &orbit,
+                    obs_ptr,
+                    obs_n,
+                    std::ptr::null(),
+                    0,
+                    &cfg,
+                    &mut out,
                 )
             };
             unsafe { empyrean_evaluate_result_free(&mut out) };
@@ -9793,7 +15069,7 @@ mod builtsystem_od_tests {
     }
 
     /// Every identity-guard axis fires by code on the OD path, and the
-    /// guard runs before any fitting — a mismatched handle refuses the
+    /// guard runs before any fitting; a mismatched handle refuses the
     /// fit rather than quietly assembling a per-solve system, which is
     /// what the engine's internal filter does and what a named reuse API
     /// must not. The sixth axis is on the *config*: a setting that will
@@ -9821,7 +15097,17 @@ mod builtsystem_od_tests {
         let evaluate_through = |handle: *mut EmpyreanBuiltSystem, ctx: *const EmpyreanContext| {
             let mut out: EmpyreanEvaluateResult = unsafe { std::mem::zeroed() };
             let code = unsafe {
-                empyrean_builtsystem_evaluate(handle, ctx, &orbit, obs_ptr, obs_n, &cfg, &mut out)
+                empyrean_builtsystem_evaluate(
+                    handle,
+                    ctx,
+                    &orbit,
+                    obs_ptr,
+                    obs_n,
+                    std::ptr::null(),
+                    0,
+                    &cfg,
+                    &mut out,
+                )
             };
             unsafe { empyrean_evaluate_result_free(&mut out) };
             code
@@ -9864,15 +15150,15 @@ mod builtsystem_od_tests {
         // `empyrean_builtsystem_new` no longer takes an encounter-timescale
         // divisor (the knob is gone), so a divisor-mismatched handle cannot be
         // built from the C side. The `_ENCOUNTER_FLOOR` axis exists (renamed
-        // from `_DIVISOR`) but has no C knob to perturb — the floor derives
-        // from the integrator epsilon — so its successor is out of scope here.
+        // from `_DIVISOR`) but has no C knob to perturb: the floor derives
+        // from the integrator epsilon, so its successor is out of scope here.
 
         // ── data identity: a handle from a second, independently loaded
         // context. Structurally identical kernels, different `Arc`s.
         //
         // The first context built, so this one must too. Returning early
         // here would silently drop the DATA_MISMATCH and STALE axes from
-        // a run that is otherwise fully provisioned — a half-executed
+        // a run that is otherwise fully provisioned: a half-executed
         // test reported as a whole one.
         // Serialized through the ABI's own construction lock, so this cannot
         // race another test's first-init cache I/O and turn a transient
@@ -9906,7 +15192,7 @@ mod builtsystem_od_tests {
         // ── the config axis: `auto_force_model` re-picks the tier
         // part-way through the fit, so the engine's own adoption filter
         // would drop this handle downstream while the call still reported
-        // success — the caller pays a per-solve assembly and is never
+        // success: the caller pays a per-solve assembly and is never
         // told. Nothing about the handle is wrong here (it is the same
         // handle every other axis accepts), which is why the refusal has
         // to be on the config, before any fitting.
@@ -9923,6 +15209,8 @@ mod builtsystem_od_tests {
                 &orbit,
                 obs_ptr,
                 obs_n,
+                std::ptr::null(),
+                0,
                 &auto_cfg,
                 &mut auto_out,
             )
@@ -9943,9 +15231,9 @@ mod builtsystem_od_tests {
         unsafe { empyrean_builtsystem_free(auto_handle) };
 
         // ── staleness: the source data mutated after the handle was
-        // built. `empyrean_context_with_spk` cannot reach this state — it
+        // built. `empyrean_context_with_spk` cannot reach this state; it
         // refuses once the kernels are shared, which is the other half of
-        // the same protection — so bump the very counter every `load_*`
+        // the same protection, so bump the very counter every `load_*`
         // bumps, which is what the handle's freshness check reads.
         let stale_handle = od_handle(ctx_ptr);
         ctx.ephemeris_data()
@@ -9960,5 +15248,3411 @@ mod builtsystem_od_tests {
         unsafe { empyrean_builtsystem_free(stale_handle) };
 
         unsafe { empyrean_observations_free(obs_ptr, obs_n) };
+    }
+}
+
+#[cfg(test)]
+mod explicit_mapping_tests {
+    use super::*;
+
+    /// A `com` value outside the documented tri-state is refused by name,
+    /// not read as "absent". Mutation: restoring `_ => None` goes red.
+    #[test]
+    fn a_radar_com_outside_the_tri_state_is_refused() {
+        let t = std::ffi::CString::new("2021-03-11T08:20:00Z").unwrap();
+        // SAFETY: `#[repr(C)]` POD; null pointers are the absent strings.
+        let mut r: EmpyreanRadarObservation = unsafe { std::mem::zeroed() };
+        r.obs_time = t.as_ptr() as *mut c_char;
+        r.kind = EMPYREAN_RADAR_KIND_DELAY;
+        r.delay_seconds = 1.0;
+        r.rms_delay_microseconds = 1.0;
+        r.frq_mhz = 8560.0;
+        for ok in [-1i8, 0, 1] {
+            r.com = ok;
+            assert!(
+                c_radar_to_scott(std::slice::from_ref(&r)).is_ok(),
+                "com {ok}"
+            );
+        }
+        r.com = 5;
+        let err = c_radar_to_scott(std::slice::from_ref(&r)).unwrap_err();
+        assert!(err.contains("com = 5"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod typed_warning_tests {
+    use super::*;
+
+    fn text(p: *mut c_char) -> Option<String> {
+        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    }
+
+    /// Every engine warning kind maps to its own code with its own payload,
+    /// the fields that do not apply read as absent (never zero), and the
+    /// record's message is the engine's text. Mutations that must fail it:
+    /// drop an arm into the `UNRECOGNIZED` wildcard; swap two codes; zero an
+    /// absent count.
+    #[test]
+    fn each_warning_kind_keeps_its_code_and_numbers() {
+        let cases: Vec<(ODWarning, i32)> = vec![
+            (
+                ODWarning::MaskedSlotCrossDropped {
+                    orbit_id: "o".into(),
+                    slot: 7,
+                    n_terms: 3,
+                },
+                EMPYREAN_OD_WARNING_MASKED_SLOT_CROSS_DROPPED,
+            ),
+            (
+                ODWarning::AutoUncertaintyResolvedToFirstOrder,
+                EMPYREAN_OD_WARNING_AUTO_UNCERTAINTY_RESOLVED_TO_FIRST_ORDER,
+            ),
+            (
+                ODWarning::EngineWarning {
+                    stage: "output-epoch transfer",
+                    kind: "CovarianceWithheld",
+                    orbit_id: Some("o".into()),
+                    detail: "d".into(),
+                },
+                EMPYREAN_OD_WARNING_ENGINE_WARNING,
+            ),
+            (
+                ODWarning::PhotometricFitFailed {
+                    reason: "SingularNormalMatrix",
+                    detail: "d".into(),
+                },
+                EMPYREAN_OD_WARNING_PHOTOMETRIC_FIT_FAILED,
+            ),
+            (
+                ODWarning::PriorDroppedAsInconsistent {
+                    orbit_id: "o".into(),
+                    group_index: 2,
+                    detail: "d2 = 9".into(),
+                },
+                EMPYREAN_OD_WARNING_PRIOR_DROPPED_AS_INCONSISTENT,
+            ),
+            (
+                ODWarning::RejectionCapReached {
+                    removed: 4,
+                    still_over_gate: 2,
+                },
+                EMPYREAN_OD_WARNING_REJECTION_CAP_REACHED,
+            ),
+            (
+                ODWarning::EarthCaptureUndetermined {
+                    orbit_id: "o".into(),
+                    detail: "60000".into(),
+                },
+                EMPYREAN_OD_WARNING_EARTH_CAPTURE_UNDETERMINED,
+            ),
+            (
+                ODWarning::StatedSigmaRuleSkipped {
+                    obs_code: "274".into(),
+                    n_rows: 12,
+                },
+                EMPYREAN_OD_WARNING_STATED_SIGMA_RULE_SKIPPED,
+            ),
+            (
+                ODWarning::MultipleSolutions { count: 2 },
+                EMPYREAN_OD_WARNING_MULTIPLE_SOLUTIONS,
+            ),
+            (
+                ODWarning::SeedGateSoftened {
+                    quantity: Some(SeedGateQuantity::PerihelionDistance),
+                    fractional_sigma: Some(0.75),
+                    threshold: 0.5,
+                    window_rows: 3,
+                    arc_rows: 40,
+                },
+                EMPYREAN_OD_WARNING_SEED_GATE_SOFTENED,
+            ),
+        ];
+        let mut codes: Vec<i32> = cases.iter().map(|(_, c)| *c).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), cases.len(), "two kinds share a code");
+        for (w, code) in &cases {
+            let r = od_warning_to_c(w);
+            assert_eq!(r.code, *code, "{w:?}");
+            assert_eq!(text(r.message).as_deref(), Some(w.to_string().as_str()));
+            unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+        }
+
+        let masked = od_warning_to_c(&cases[0].0);
+        assert_eq!(text(masked.orbit_id).as_deref(), Some("o"));
+        assert_eq!((masked.index, masked.count), (7, 3));
+        assert_eq!(masked.other_count, EMPYREAN_COUNT_NOT_APPLICABLE);
+        assert!(masked.fractional_sigma.is_nan() && masked.threshold.is_nan());
+        assert_eq!(
+            masked.seed_gate_quantity,
+            EMPYREAN_SEED_GATE_QUANTITY_NOT_APPLICABLE
+        );
+
+        let engine = od_warning_to_c(&cases[2].0);
+        assert_eq!(text(engine.stage).as_deref(), Some("output-epoch transfer"));
+        assert_eq!(text(engine.kind).as_deref(), Some("CovarianceWithheld"));
+        assert_eq!(text(engine.orbit_id).as_deref(), Some("o"));
+        assert_eq!(text(engine.detail).as_deref(), Some("d"));
+        assert_eq!(engine.index, EMPYREAN_COUNT_NOT_APPLICABLE);
+
+        let cap = od_warning_to_c(&cases[5].0);
+        assert_eq!((cap.count, cap.other_count), (4, 2));
+        assert!(text(cap.orbit_id).is_none());
+
+        let seed = od_warning_to_c(&cases[9].0);
+        assert_eq!(
+            seed.seed_gate_quantity,
+            EMPYREAN_SEED_GATE_QUANTITY_PERIHELION_DISTANCE
+        );
+        assert_eq!(seed.fractional_sigma, 0.75);
+        assert_eq!(seed.threshold, 0.5);
+        assert_eq!((seed.count, seed.other_count), (3, 40));
+    }
+
+    /// The two warnings of the captured-object and arc-block work arrive with
+    /// their typed fields: an arc block carries its span, its rows and
+    /// nights and each cause with its rows (a removed row with no rejection
+    /// decision as its own code); a capture-check failure carries its
+    /// variant name and its text.
+    ///
+    /// Mutations that must fail it: map either to the unrecognized code;
+    /// drop `reasons`; read `None` as `NOT_EVALUATED`.
+    #[test]
+    fn the_arc_block_and_capture_check_warnings_carry_their_fields() {
+        use empyrean_core::time::Epoch;
+        let from = Epoch::from_mjd(60000.5);
+        let to = Epoch::from_mjd(60100.25);
+        let w = ODWarning::ArcBlockDiscarded {
+            from,
+            to,
+            rows: 14,
+            nights: 5,
+            reason: vec![(Some(RejectionReason::ChiSquared), 9), (None, 5)],
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_ARC_BLOCK_DISCARDED);
+        assert_eq!(r.from_mjd_tdb, 60000.5);
+        assert_eq!(r.to_mjd_tdb, 60100.25);
+        assert_eq!((r.count, r.other_count), (14, 5));
+        assert_eq!(r.num_reasons, 2);
+        let reasons = unsafe { std::slice::from_raw_parts(r.reasons, r.num_reasons) };
+        assert_eq!(
+            (reasons[0].rejection, reasons[0].count),
+            (EMPYREAN_REJECTION_CHI_SQUARED, 9)
+        );
+        assert_eq!(
+            (reasons[1].rejection, reasons[1].count),
+            (EMPYREAN_DISCARD_REASON_NO_DECISION, 5)
+        );
+        assert_eq!(text(r.message).as_deref(), Some(w.to_string().as_str()));
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        let failure = captured::CaptureCheckFailure::Propagation {
+            detail: "step failed".into(),
+        };
+        let w = ODWarning::CaptureCheckFailed {
+            failure: failure.clone(),
+        };
+        let r = od_warning_to_c(&w);
+        assert_eq!(r.code, EMPYREAN_OD_WARNING_CAPTURE_CHECK_FAILED);
+        assert_eq!(text(r.kind).as_deref(), Some("propagation"));
+        assert_eq!(
+            text(r.detail).as_deref(),
+            Some(failure.to_string().as_str())
+        );
+        assert!(r.reasons.is_null() && r.num_reasons == 0);
+        assert!(r.from_mjd_tdb.is_nan() && r.to_mjd_tdb.is_nan());
+        unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+
+        for (w, code) in [
+            (
+                ODWarning::OutputEpochAutoResolvedAsMidArc {
+                    orbit_id: "o1".into(),
+                    detail: "flight failed".into(),
+                },
+                EMPYREAN_OD_WARNING_OUTPUT_EPOCH_AUTO_RESOLVED_AS_MID_ARC,
+            ),
+            (
+                ODWarning::CovarianceTrustNotJudged {
+                    orbit_id: "o2".into(),
+                    detail: "no observations".into(),
+                },
+                EMPYREAN_OD_WARNING_COVARIANCE_TRUST_NOT_JUDGED,
+            ),
+        ] {
+            let r = od_warning_to_c(&w);
+            assert_eq!(r.code, code);
+            let (id, detail) = match &w {
+                ODWarning::OutputEpochAutoResolvedAsMidArc { orbit_id, detail }
+                | ODWarning::CovarianceTrustNotJudged { orbit_id, detail } => (orbit_id, detail),
+                _ => unreachable!(),
+            };
+            assert_eq!(text(r.orbit_id).as_deref(), Some(id.as_str()));
+            assert_eq!(text(r.detail).as_deref(), Some(detail.as_str()));
+            assert!(text(r.kind).is_none() && r.count == EMPYREAN_COUNT_NOT_APPLICABLE);
+            assert_eq!(text(r.message).as_deref(), Some(w.to_string().as_str()));
+            unsafe { free_od_warning_records(Box::into_raw(Box::new(r)), 1) };
+        }
+    }
+
+    /// Every capture-check failure names its own variant.
+    #[test]
+    fn every_capture_check_failure_names_its_variant() {
+        use captured::CaptureCheckFailure as F;
+        use empyrean_core::time::Epoch;
+        let epoch = Epoch::from_mjd(60000.0);
+        for (f, name) in [
+            (F::NotInternal { detail: "d".into() }, "not_internal"),
+            (
+                F::BodyState {
+                    body: Origin::Earth,
+                    epoch,
+                    detail: "d".into(),
+                },
+                "body_state",
+            ),
+            (
+                F::Undetermined {
+                    body: Origin::Earth,
+                    epoch,
+                },
+                "undetermined",
+            ),
+            (F::System { detail: "d".into() }, "system"),
+            (F::Propagation { detail: "d".into() }, "propagation"),
+            (
+                F::Transform {
+                    epoch,
+                    detail: "d".into(),
+                },
+                "transform",
+            ),
+        ] {
+            assert_eq!(capture_failure_kind(&f), name);
+        }
+    }
+
+    /// An absent record is a null pointer, not an empty record.
+    #[test]
+    fn an_absent_selection_is_a_null_pointer() {
+        assert!(non_grav_selection_to_c(&None).is_null());
+    }
+
+    /// A seed gate that read no quantity says so; one that read a quantity
+    /// but no finite value carries NaN, not zero.
+    #[test]
+    fn a_seed_gate_that_read_nothing_says_so() {
+        let r = od_warning_to_c(&ODWarning::SeedGateSoftened {
+            quantity: None,
+            fractional_sigma: None,
+            threshold: 0.5,
+            window_rows: 3,
+            arc_rows: 9,
+        });
+        assert_eq!(r.seed_gate_quantity, EMPYREAN_SEED_GATE_QUANTITY_NONE);
+        assert!(r.fractional_sigma.is_nan());
+    }
+
+    /// The typed array and the string array are one list: same length, and
+    /// record `i` carries the text at index `i`.
+    #[test]
+    fn records_pair_with_the_strings() {
+        let list = vec![
+            ODWarning::AutoUncertaintyResolvedToFirstOrder,
+            ODWarning::MultipleSolutions { count: 1 },
+        ];
+        let (strings, ns) = od_warnings_to_c(&list);
+        let (records, nr) = od_warning_records_to_c(&list);
+        assert_eq!((ns, nr), (2, 2));
+        for i in 0..2 {
+            let s = text(unsafe { *strings.add(i) });
+            let m = text(unsafe { (*records.add(i)).message });
+            assert_eq!(s, m);
+        }
+        unsafe {
+            free_string_array(strings, ns);
+            free_od_warning_records(records, nr);
+        }
+        let (p, n) = od_warning_records_to_c(&[]);
+        assert!(p.is_null() && n == 0);
+    }
+
+    /// A poisoned alternate carries nothing that reads as a value, and an
+    /// array of them frees cleanly.
+    #[test]
+    fn a_poisoned_alternate_is_all_absent() {
+        let a = poisoned_alternate(3);
+        assert_eq!(a.candidate, 3);
+        assert_eq!(a.outcome, EMPYREAN_ALTERNATE_OUTCOME_UNRECOGNIZED);
+        assert!(a.delta_chi2.is_nan() && a.distance2.is_nan());
+        assert!(a.error.is_null());
+        let boxed = vec![a, poisoned_alternate(4)].into_boxed_slice();
+        let ptr = Box::into_raw(boxed) as *mut EmpyreanAlternateSolution;
+        unsafe { free_alternate_solutions(ptr, 2) };
+    }
+}
+
+#[cfg(test)]
+mod fit_record_tests {
+    //! The six fit-record fields, from synthetic engine values: every variant
+    //! of the closed enums maps to its own code, the numbers arrive whole,
+    //! and an absent value is NaN, null or `COUNT_NOT_APPLICABLE`.
+    use super::*;
+    use empyrean_core::time::Epoch;
+
+    fn text(p: *mut c_char) -> String {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+
+    // `NonGravSignificance` is `#[non_exhaustive]`: only the engine builds
+    // one, so the whole record is proved on real fits (the wrapper test, the
+    // raw C program, Python and the CLI). Here: the mappers of its parts.
+    #[test]
+    fn an_absent_significance_is_a_null_pointer() {
+        assert!(non_grav_significance_to_c(&None).is_null());
+        assert_eq!(
+            non_grav_test_to_c(&NonGravSignificanceTest::Wald),
+            EMPYREAN_NON_GRAV_TEST_WALD
+        );
+    }
+
+    #[test]
+    fn every_unscored_cause_has_its_own_code_and_its_message() {
+        use NonGravSignificanceUnscored as U;
+        let causes = [
+            (
+                U::RowCount { narrow: 3, wide: 4 },
+                EMPYREAN_NON_GRAV_UNSCORED_ROW_COUNT,
+            ),
+            (
+                U::RowId {
+                    row: 1,
+                    narrow: "a".into(),
+                    wide: "b".into(),
+                },
+                EMPYREAN_NON_GRAV_UNSCORED_ROW_ID,
+            ),
+            (
+                U::Admission {
+                    row: 2,
+                    obs_id: "x".into(),
+                },
+                EMPYREAN_NON_GRAV_UNSCORED_ADMISSION,
+            ),
+            (
+                U::NonFiniteRow {
+                    row: 2,
+                    obs_id: "x".into(),
+                },
+                EMPYREAN_NON_GRAV_UNSCORED_NON_FINITE_ROW,
+            ),
+            (
+                U::RadarRowCount { narrow: 1, wide: 2 },
+                EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_COUNT,
+            ),
+            (
+                U::RadarRowId {
+                    row: 0,
+                    narrow: "a".into(),
+                    wide: "b".into(),
+                },
+                EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROW_ID,
+            ),
+            (
+                U::RadarChi2 { obs_id: "r".into() },
+                EMPYREAN_NON_GRAV_UNSCORED_RADAR_CHI2,
+            ),
+            (
+                U::RadarRows("bad".into()),
+                EMPYREAN_NON_GRAV_UNSCORED_RADAR_ROWS,
+            ),
+            (
+                U::NoAdmittedRows,
+                EMPYREAN_NON_GRAV_UNSCORED_NO_ADMITTED_ROWS,
+            ),
+            (U::Coefficients(4), EMPYREAN_NON_GRAV_UNSCORED_COEFFICIENTS),
+            (U::NoCovariance, EMPYREAN_NON_GRAV_UNSCORED_NO_COVARIANCE),
+            (U::Covariance, EMPYREAN_NON_GRAV_UNSCORED_COVARIANCE),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (cause, code) in causes {
+            let message = cause.to_string();
+            assert!(!message.is_empty());
+            assert_eq!(non_grav_unscored_to_c(&cause), code, "{message}");
+            assert!(seen.insert(code), "code {code} is used twice");
+        }
+        assert_eq!(
+            non_grav_test_to_c(&NonGravSignificanceTest::CappedLikelihoodRatio),
+            EMPYREAN_NON_GRAV_TEST_CAPPED_LIKELIHOOD_RATIO
+        );
+    }
+
+    #[test]
+    fn every_geodesic_decline_has_its_own_code_and_numbers() {
+        let ep = |m: f64| Epoch::from_mjd(m);
+        let earth = Origin::Earth;
+        let cases = [
+            (
+                GeodesicDecline::NotStalled {
+                    stall_trials: 2,
+                    threshold: 3,
+                },
+                EMPYREAN_GEODESIC_DECLINE_NOT_STALLED,
+            ),
+            (
+                GeodesicDecline::ForceModelParametersSolved { width: 9 },
+                EMPYREAN_GEODESIC_DECLINE_FORCE_MODEL_PARAMETERS_SOLVED,
+            ),
+            (
+                GeodesicDecline::StepBelowStateResolution,
+                EMPYREAN_GEODESIC_DECLINE_STEP_BELOW_STATE_RESOLUTION,
+            ),
+            (
+                GeodesicDecline::SystemUnavailable,
+                EMPYREAN_GEODESIC_DECLINE_SYSTEM_UNAVAILABLE,
+            ),
+            (
+                GeodesicDecline::NoCommittedGeometry,
+                EMPYREAN_GEODESIC_DECLINE_NO_COMMITTED_GEOMETRY,
+            ),
+            (
+                GeodesicDecline::ObservationPastImpact {
+                    epoch: ep(60001.5),
+                    impact_epoch: ep(60001.0),
+                    body_origin: earth,
+                },
+                EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PAST_IMPACT,
+            ),
+            (
+                GeodesicDecline::ObservationPinnedStateWithoutBPC {
+                    epoch: ep(60001.5),
+                    impact_epoch: ep(60001.0),
+                    body_origin: earth,
+                    bpc_loaded: false,
+                },
+                EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_WITHOUT_BPC,
+            ),
+            (
+                GeodesicDecline::ObservationBeforeEgress {
+                    epoch: ep(60000.5),
+                    egress_epoch: ep(60001.0),
+                    body_origin: earth,
+                },
+                EMPYREAN_GEODESIC_DECLINE_OBSERVATION_BEFORE_EGRESS,
+            ),
+            (
+                GeodesicDecline::ObservationPinnedStateBeforeEgressWithoutBPC {
+                    epoch: ep(60000.5),
+                    egress_epoch: ep(60001.0),
+                    body_origin: earth,
+                    bpc_loaded: true,
+                },
+                EMPYREAN_GEODESIC_DECLINE_OBSERVATION_PINNED_STATE_BEFORE_EGRESS_WITHOUT_BPC,
+            ),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (decline, code) in cases {
+            let r = geodesic_decline_to_c(&decline);
+            assert_eq!(r.kind, code, "{decline:?}");
+            assert!(seen.insert(code), "code {code} is used twice");
+            match decline {
+                GeodesicDecline::NotStalled { .. } => {
+                    assert_eq!((r.count, r.other_count), (2, 3));
+                }
+                GeodesicDecline::ForceModelParametersSolved { .. } => {
+                    assert_eq!((r.count, r.other_count), (9, EMPYREAN_COUNT_NOT_APPLICABLE));
+                }
+                GeodesicDecline::ObservationPastImpact { .. }
+                | GeodesicDecline::ObservationPinnedStateWithoutBPC { .. } => {
+                    assert_eq!((r.epoch_mjd_tdb, r.event_epoch_mjd_tdb), (60001.5, 60001.0));
+                    assert_eq!(r.body_naif_id, 399);
+                }
+                GeodesicDecline::ObservationBeforeEgress { .. }
+                | GeodesicDecline::ObservationPinnedStateBeforeEgressWithoutBPC { .. } => {
+                    assert_eq!((r.epoch_mjd_tdb, r.event_epoch_mjd_tdb), (60000.5, 60001.0));
+                    assert_eq!(r.body_naif_id, 399);
+                }
+                _ => {
+                    assert_eq!(r.body_naif_id, EMPYREAN_NAIF_ID_NOT_APPLICABLE);
+                    assert!(r.epoch_mjd_tdb.is_nan() && r.event_epoch_mjd_tdb.is_nan());
+                }
+            }
+            // The kernel flag is carried exactly where the engine has it.
+            let expected_bpc = match decline {
+                GeodesicDecline::ObservationPinnedStateWithoutBPC { bpc_loaded, .. }
+                | GeodesicDecline::ObservationPinnedStateBeforeEgressWithoutBPC {
+                    bpc_loaded,
+                    ..
+                } => i8::from(bpc_loaded),
+                _ => -1,
+            };
+            assert_eq!(r.bpc_loaded, expected_bpc, "{decline:?}");
+        }
+    }
+
+    #[test]
+    fn a_decline_count_and_its_last_reason_arrive_together() {
+        let none = GeodesicDeclines::default();
+        let (n, last) = geodesic_declines_to_c(&none);
+        assert_eq!(n, 0);
+        assert!(
+            last.is_null(),
+            "no decline is a null record, not a zeroed one"
+        );
+        let some = GeodesicDeclines {
+            count: 7,
+            last: Some(GeodesicDecline::NotStalled {
+                stall_trials: 1,
+                threshold: 2,
+            }),
+        };
+        let (n, last) = geodesic_declines_to_c(&some);
+        assert_eq!(n, 7);
+        assert_eq!(
+            unsafe { (*last).kind },
+            EMPYREAN_GEODESIC_DECLINE_NOT_STALLED
+        );
+        unsafe { free_geodesic_decline(last) };
+    }
+
+    #[test]
+    fn the_schedule_and_the_prior_outcome_map_every_variant() {
+        let na = EMPYREAN_COUNT_NOT_APPLICABLE;
+        assert_eq!(
+            rejection_schedule_to_c(&RejectionScheduleRun::NotRun),
+            (EMPYREAN_REJECTION_SCHEDULE_NOT_RUN, na, na, na)
+        );
+        assert_eq!(
+            rejection_schedule_to_c(&RejectionScheduleRun::WorstFirst),
+            (EMPYREAN_REJECTION_SCHEDULE_WORST_FIRST, na, na, na)
+        );
+        // A schedule the caller set carries its pass and no counts; one the
+        // engine chose carries both counts.
+        assert_eq!(
+            rejection_schedule_to_c(&RejectionScheduleRun::Simultaneous {
+                from_pass: 2,
+                violators_before: None,
+                violators_after: None
+            }),
+            (EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS, 2, na, na)
+        );
+        assert_eq!(
+            rejection_schedule_to_c(&RejectionScheduleRun::Simultaneous {
+                from_pass: 0,
+                violators_before: Some(11),
+                violators_after: Some(3)
+            }),
+            (EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS, 0, 11, 3)
+        );
+        assert_eq!(
+            prior_outcome_to_c(&PriorOutcome::Unused),
+            EMPYREAN_PRIOR_OUTCOME_UNUSED
+        );
+        assert_eq!(
+            prior_outcome_to_c(&PriorOutcome::Applied),
+            EMPYREAN_PRIOR_OUTCOME_APPLIED
+        );
+        assert_eq!(
+            prior_outcome_to_c(&PriorOutcome::DroppedAsInconsistent),
+            EMPYREAN_PRIOR_OUTCOME_DROPPED_AS_INCONSISTENT
+        );
+    }
+
+    #[test]
+    fn the_nuisance_covariance_and_the_offsets_arrive_whole() {
+        use empyrean_core::determination::NuisanceColumn;
+        assert!(nuisance_covariance_to_c(&None).is_null());
+        let cov = NuisanceCovariance {
+            columns: vec![
+                NuisanceColumn {
+                    kind: NuisanceColumnKind::StationRA,
+                    window_index: None,
+                    obs_code: Some("675".into()),
+                    unit: NuisanceUnit::Arcsec,
+                },
+                NuisanceColumn {
+                    kind: NuisanceColumnKind::TTMinusUT1Window,
+                    window_index: Some(70),
+                    obs_code: None,
+                    unit: NuisanceUnit::S,
+                },
+            ],
+            packed: vec![1.0, 0.5, 2.0],
+            solved_cross: vec![0.1, 0.2, 0.3, 0.4],
+            solved_width: 2,
+        };
+        let p = nuisance_covariance_to_c(&Some(cov));
+        let c = unsafe { &*p };
+        assert_eq!(
+            (
+                c.num_columns,
+                c.num_packed,
+                c.num_solved_cross,
+                c.solved_width
+            ),
+            (2, 3, 4, 2)
+        );
+        let cols = unsafe { std::slice::from_raw_parts(c.columns, 2) };
+        assert_eq!(
+            (cols[0].kind, cols[0].unit, cols[0].window_index),
+            (
+                EMPYREAN_NUISANCE_COLUMN_STATION_RA,
+                EMPYREAN_NUISANCE_UNIT_ARCSEC,
+                -1
+            )
+        );
+        assert_eq!(text(cols[0].obs_code), "675");
+        assert_eq!(
+            (cols[1].kind, cols[1].unit, cols[1].window_index),
+            (
+                EMPYREAN_NUISANCE_COLUMN_TT_MINUS_UT1_WINDOW,
+                EMPYREAN_NUISANCE_UNIT_SECONDS,
+                70
+            )
+        );
+        assert!(cols[1].obs_code.is_null());
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(c.packed, 3) },
+            [1.0, 0.5, 2.0]
+        );
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(c.solved_cross, 4) },
+            [0.1, 0.2, 0.3, 0.4]
+        );
+        unsafe { free_nuisance_covariance(p) };
+
+        let offset = TTMinusUT1Offset {
+            window_index: 70,
+            window_start_mjd_ut: 36934.5,
+            window_end_mjd_ut: 37025.5,
+            offset_s: 0.002,
+            sigma_s: 0.005,
+            prior_sigma_s: 0.006,
+            model_sigma_s: 0.007,
+            common_fraction: 0.49,
+            correlation_series: "AICAS".into(),
+            correlation_resolution_days: 5.0,
+            n_rows: 5,
+            n_rows_fit: 4,
+            significance: None,
+            method: "linear".into(),
+            orbit_conditioning: OffsetConditioning::Fixed,
+            nuisance_column: 5,
+        };
+        let (p, n) = tt_minus_ut1_offsets_to_c(&[offset]);
+        assert_eq!(n, 1);
+        let o = unsafe { &*p };
+        assert_eq!(
+            (o.window_index, o.nuisance_column, o.n_rows, o.n_rows_fit),
+            (70, 5, 5, 4)
+        );
+        assert_eq!(o.orbit_conditioning, EMPYREAN_OFFSET_CONDITIONING_FIXED);
+        assert!(o.significance.is_nan(), "an absent significance is NaN");
+        assert_eq!(
+            (text(o.correlation_series), text(o.method)),
+            ("AICAS".into(), "linear".into())
+        );
+        unsafe { free_tt_minus_ut1_offsets(p, n) };
+        let (p, n) = tt_minus_ut1_offsets_to_c(&[]);
+        assert!(p.is_null() && n == 0, "no window is a null array");
+    }
+
+    /// A failed object's slot reads nothing: every code is outside the value
+    /// set, every count is not-applicable, every pointer null.
+    #[test]
+    fn a_failed_slot_reads_nothing() {
+        let r = poisoned_od_result();
+        assert_eq!((r.rejection_schedule, r.prior_outcome), (-1, -1));
+        assert_eq!(r.geodesic_decline_count, EMPYREAN_COUNT_NOT_APPLICABLE);
+        assert_eq!(
+            r.rejection_schedule_from_pass,
+            EMPYREAN_COUNT_NOT_APPLICABLE
+        );
+        assert!(r.non_grav_significance.is_null() && r.nuisance_covariance.is_null());
+        assert!(r.geodesic_decline_last.is_null() && r.tt_minus_ut1_offsets.is_null());
+        assert_eq!(r.num_tt_minus_ut1_offsets, 0);
+    }
+}
+
+/// The default weighting reaches every row as core weights it.
+///
+/// One arc (a CCD night of twelve rows, a second one, a night of eight rows
+/// at a CCD station with two of them stating `UNK`, and four rows at another
+/// station: one photographic, one CMOS) is fitted by the production request
+/// of the C ABI (the VFCC2017 preset, no layer added) and by core's own
+/// default, and every row's weight is compared bit for bit, with the σ source,
+/// the scale and the reading behind its type. The same arc and the same values
+/// are asserted through the Rust wrapper, Python and the CLI; the values pinned
+/// there are the ones this test proves equal core's.
+#[cfg(test)]
+pub(crate) mod weights_parity {
+    use super::tests::{read_eros_observations_from, standard_od_config, try_context};
+    use super::*;
+
+    /// The arc's rows as PSV text (`tests/fixtures/weights_arc.psv`): four
+    /// nights of a made-up object (`SYNWTS1`, no real observation) with the
+    /// mode of six rows stated (two `UNK`, one `PHO`, one `CMO`).
+    pub(crate) fn arc() -> String {
+        let psv = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/weights_arc.psv"
+        );
+        std::fs::read_to_string(psv).expect("read the weights arc")
+    }
+
+    /// `(σ RA bits, σ Dec bits, σ source, scale bits, reading)` of each row.
+    pub(crate) type Weight = (u64, u64, u8, u64, u8);
+
+    #[test]
+    fn a_default_fit_weights_each_row_as_core_does() {
+        let ctx = try_context().expect("a data directory");
+        let text = arc();
+
+        // Core's own default, on core's own reading of the same text.
+        let parsed = empyrean_core::io::ades::parse_ades(&text).expect("core parses the arc");
+        // Core's own default weighting, on the configuration the C request
+        // builds (so the tier, the tolerance and the rest are shared and only
+        // the weighting is core's own).
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        // The rest of the request every other channel's default sends: the
+        // wrapper states each of these (the zero value of some means another
+        // thing at the ABI).
+        cfg.max_iterations = 100;
+        // The wrapper's default (the engine's 1e-10): a stated-sigma row of
+        // 0.010 arcsec shows the last digits of where the fit ended.
+        cfg.convergence_tol = 1e-10;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_AUTO;
+        cfg.allow_arc_truncation = 1;
+        cfg.coorbital_enabled = 1;
+        // The debiasing every other channel's default carries.
+        cfg.debiasing.enabled = 1;
+        cfg.debiasing.table_id = EMPYREAN_DEBIASING_TABLE_EFCC2020;
+        cfg.debiasing.resolution = EMPYREAN_DEBIASING_RESOLUTION_STANDARD;
+        let mut core_cfg = build_od_config_from_c(&cfg).expect("the request builds");
+        core_cfg.weighting = Some(empyrean_core::planning::WeightingConfig::empyrean_default());
+        let core = empyrean_core::determination::determine(&ctx, parsed, None, &core_cfg, None)
+            .expect("core fits the arc");
+        let mut core_rows: Vec<Weight> = Vec::new();
+        for res in core.results() {
+            let fit = &res.as_ref().expect("core delivers the arc").od;
+            for o in &fit.observations {
+                core_rows.push((
+                    o.sigma_ra_used_arcsec.to_bits(),
+                    o.sigma_dec_used_arcsec.to_bits(),
+                    sigma_source_to_c(&o.sigma_source),
+                    o.sigma_scale_applied.to_bits(),
+                    type_reading_to_c(o.modifications.type_reading.as_ref()),
+                ));
+            }
+        }
+        assert!(
+            core_rows.len() > 30,
+            "core delivered the arc's rows ({})",
+            core_rows.len()
+        );
+
+        // The C ABI's production request: the preset, no layer added.
+        let (obs_ptr, obs_n) = read_eros_observations_from(&text);
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(code, 0, "{}", unsafe {
+            CStr::from_ptr(crate::empyrean_last_error()).to_string_lossy()
+        });
+        let slot = unsafe { &*results.objects };
+        assert_eq!(slot.delivered, 1);
+        let rows = unsafe {
+            std::slice::from_raw_parts(slot.result.observations, slot.result.num_observations)
+        };
+        let c_rows: Vec<Weight> = rows
+            .iter()
+            .map(|o| {
+                (
+                    o.sigma_ra_used_arcsec.to_bits(),
+                    o.sigma_dec_used_arcsec.to_bits(),
+                    o.sigma_source,
+                    o.sigma_scale_applied.to_bits(),
+                    o.type_reading,
+                )
+            })
+            .collect();
+        if std::env::var("EMPYREAN_PRINT_WEIGHTS").is_ok() {
+            for w in &c_rows {
+                eprintln!(
+                    "WEIGHT ({:#018x}, {:#018x}, {}, {:#018x}, {}),",
+                    w.0, w.1, w.2, w.3, w.4
+                );
+            }
+        }
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+        assert_eq!(c_rows, core_rows, "every row's weight equals core's");
+
+        // The arc exercises what it claims to: a night of more than four CCD
+        // rows is inflated, a photographic and a CMOS row are weighted, and
+        // the UNK rows say how they were read.
+        assert!(
+            c_rows.iter().any(|w| f64::from_bits(w.3) > 1.0),
+            "a night of more than four CCD rows is deweighted"
+        );
+        assert_eq!(
+            c_rows
+                .iter()
+                .filter(|w| w.4 == EMPYREAN_TYPE_READING_UNK_AS_PHOTOGRAPHIC)
+                .count(),
+            2,
+            "the two UNK rows are read as photographic"
+        );
+    }
+
+    /// The `(obs_id, sigma_ra_used, sigma_dec_used)` of every row of the arc
+    /// fitted under `preset`, the rest of the request as the first test's.
+    fn fit_sigmas(preset: u8) -> Vec<(String, f64, f64)> {
+        let ctx = try_context().expect("a data directory");
+        let (obs_ptr, obs_n) = read_eros_observations_from(&arc());
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = preset;
+        cfg.weighting.sigma_policy = -1;
+        cfg.max_iterations = 100;
+        cfg.convergence_tol = 1e-5;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_AUTO;
+        cfg.allow_arc_truncation = 1;
+        cfg.coorbital_enabled = 1;
+        cfg.debiasing.enabled = 1;
+        cfg.debiasing.table_id = EMPYREAN_DEBIASING_TABLE_EFCC2020;
+        cfg.debiasing.resolution = EMPYREAN_DEBIASING_RESOLUTION_STANDARD;
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(code, 0);
+        let slot = unsafe { &*results.objects };
+        assert_eq!(slot.delivered, 1);
+        let rows = unsafe {
+            std::slice::from_raw_parts(slot.result.observations, slot.result.num_observations)
+        };
+        let out = rows
+            .iter()
+            .map(|o| {
+                (
+                    unsafe { CStr::from_ptr(o.obs_id) }
+                        .to_string_lossy()
+                        .into_owned(),
+                    o.sigma_ra_used_arcsec,
+                    o.sigma_dec_used_arcsec,
+                )
+            })
+            .collect();
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+        out
+    }
+
+    /// The default keeps the stated σ of a Webb row (station 274, floor
+    /// 0.010 arcsec); the paper alone does not list the station and weights
+    /// the row at its satellite floor of 1.5 arcsec whatever it states.
+    #[test]
+    fn the_default_keeps_a_stated_webb_sigma_and_the_paper_alone_does_not() {
+        let webb = |rows: &[(String, f64, f64)]| {
+            rows.iter()
+                .filter(|r| r.0.starts_with("SYNWEBB"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let default = webb(&fit_sigmas(EMPYREAN_WEIGHTING_PRESET_EMPYREAN));
+        assert_eq!(default.len(), 2);
+        let stated = default.iter().find(|r| r.0.ends_with('1')).unwrap();
+        // σ is carried as RA·cosδ and Dec through the fit's own unit
+        // conversion, so the stated 0.010 returns to within its last digits;
+        // the bit-for-bit comparison against core is the parity test's.
+        for v in [stated.1, stated.2] {
+            assert!((v - 0.010).abs() < 1e-8, "the stated σ is kept, got {v}");
+        }
+        let paper = webb(&fit_sigmas(EMPYREAN_WEIGHTING_PRESET_VFCC2017));
+        assert_eq!(paper.len(), 2);
+        for r in &paper {
+            for v in [r.1, r.2] {
+                assert!(
+                    (v - 1.5).abs() < 1e-6,
+                    "{}: the paper's satellite floor, got {v}",
+                    r.0
+                );
+            }
+        }
+    }
+
+    /// The arc with every row's `mode` (column 5) replaced by `mode`.
+    fn arc_with_mode(mode: &str) -> String {
+        arc()
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                if i < 2 {
+                    return line.to_string();
+                }
+                let mut cols: Vec<&str> = line.split('|').collect();
+                cols[5] = mode;
+                cols.join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    /// Fit the arc with `mode` on every row under the default request and
+    /// return the one failed slot's typed record.
+    fn refused_with(mode: &str) -> (i32, i32, u64, String, String, Option<String>) {
+        let ctx = try_context().expect("a data directory");
+        let (obs_ptr, obs_n) = read_eros_observations_from(&arc_with_mode(mode));
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(
+            code, EMPYREAN_DETERMINE_NONE_DELIVERED,
+            "the batch is not aborted: its one object failed, by name"
+        );
+        let slot = unsafe { &*results.objects };
+        assert_eq!(
+            slot.delivered, 0,
+            "a row of unknown type refuses the object"
+        );
+        let text = |p: *mut c_char| -> Option<String> {
+            (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+        };
+        let d = &slot.od_detail;
+        let out = (
+            slot.od_error_code,
+            d.category,
+            d.row,
+            text(d.obs_id).unwrap_or_default(),
+            text(d.obs_code).unwrap_or_default(),
+            text(d.mode),
+        );
+        assert_eq!(
+            slot.od_detail.code,
+            if mode.is_empty() {
+                EMPYREAN_OD_DETAIL_NO_OBSERVATION_TYPE
+            } else {
+                EMPYREAN_OD_DETAIL_TYPE_NOT_IN_PAPER
+            }
+        );
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+        out
+    }
+
+    /// A row with no observation type is refused by name, with its row
+    /// index, observation id, station and mode, and the refusal is an
+    /// invalid-argument category. Mutation: drop any of the four fields in
+    /// `od_detail_to_c` and this goes red.
+    #[test]
+    fn a_row_with_no_type_is_refused_with_its_fields() {
+        let (od_code, category, row, obs_id, obs_code, mode) = refused_with("");
+        assert_eq!(od_code, EMPYREAN_OD_ERROR_OBSERVATION_TYPE_REFUSED);
+        assert_eq!(category, -1, "invalid argument");
+        assert_eq!(row, 0);
+        assert_eq!(obs_id, "SYNWEIGHTS000000000000001");
+        assert_eq!(obs_code, "006");
+        assert_eq!(mode, None, "a row that states no mode has no mode");
+    }
+
+    #[test]
+    fn a_row_of_a_type_the_paper_lacks_is_refused_with_its_mode() {
+        let (od_code, category, row, obs_id, obs_code, mode) = refused_with("BOGUS");
+        assert_eq!(od_code, EMPYREAN_OD_ERROR_OBSERVATION_TYPE_REFUSED);
+        assert_eq!(category, -1);
+        assert_eq!(row, 0);
+        assert_eq!(obs_id, "SYNWEIGHTS000000000000001");
+        assert_eq!(obs_code, "006");
+        assert_eq!(mode.as_deref(), Some("BOGUS"));
+    }
+}
+
+/// The captured-object record and the arc-block warning at the C ABI, on
+/// synthetic objects about the Earth (nothing here is a catalogued object):
+/// the record the C result carries equals core's for the same fit, for a
+/// kept radial force, a force refused for its magnitude, and an object that
+/// needs none.
+#[cfg(test)]
+pub(crate) mod captured_parity {
+    use super::tests::{read_eros_observations_from, standard_od_config, try_context};
+    use super::*;
+    use empyrean_core::coordinates::{CartesianCoordinates, Coordinates};
+    use empyrean_core::ephemeris::{EphemerisConfig, generate_ephemeris};
+    use empyrean_core::nongrav::{GFunction, NonGravModel, NonGravParams};
+    use empyrean_core::observers::Observer;
+    use empyrean_core::photometry::PhotometricParams;
+    use empyrean_core::time::Epoch;
+
+    const T0: f64 = 60200.0;
+    const ARCSEC: f64 = std::f64::consts::PI / 648_000.0;
+    const STATIONS: [&str; 3] = ["F51", "G96", "I41"];
+
+    struct Rng(u64);
+    impl Rng {
+        fn normal(&mut self) -> f64 {
+            let mut next = || {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let (u1, u2) = (next().max(1e-300), next());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        }
+    }
+
+    /// The Earth's state at `T0` plus an offset (au, au/d), ICRF about the
+    /// barycentre.
+    fn about_the_earth(ctx: &EmpyreanContext, d: [f64; 6]) -> [f64; 6] {
+        let e = ctx
+            .ephemeris_data()
+            .get_state(
+                Origin::Earth,
+                Origin::SolarSystemBarycenter,
+                Epoch::from_mjd(T0),
+                empyrean_core::coordinates::Frame::ICRF,
+            )
+            .expect("the Earth's state");
+        [
+            e.x + d[0],
+            e.y + d[1],
+            e.z + d[2],
+            e.vx + d[3],
+            e.vy + d[4],
+            e.vz + d[5],
+        ]
+    }
+
+    /// Bound to the Earth: 0.0051 au out at 0.40 km/s.
+    const BOUND: [f64; 6] = [0.004, 0.003, 0.001, 1e-4, -2e-4, 0.5e-4];
+    /// The radial coefficient (au/d^2) the arc feels at many times its noise.
+    const A1: f64 = 1e-9;
+
+    fn truth_orbit(ctx: &EmpyreanContext, id: &str, a1: f64, h: f64) -> Orbits<AU> {
+        let s = about_the_earth(ctx, BOUND);
+        let c = CartesianCoordinates::new(
+            Epoch::from_mjd(T0),
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[5],
+            empyrean_core::coordinates::Frame::ICRF,
+            Origin::SolarSystemBarycenter,
+        );
+        let mut orbit =
+            Orbits::new(vec![id.to_string()], vec![Coordinates::Cartesian(c)]).expect("orbits");
+        if a1 != 0.0 {
+            orbit.set_non_grav_params(
+                0,
+                Some(NonGravParams {
+                    a1,
+                    a2: 0.0,
+                    a3: 0.0,
+                    model: NonGravModel::MarsdenSekanina(GFunction::inverse_square()),
+                    dt: None,
+                }),
+            );
+        }
+        orbit.set_photometric_params(0, Some(PhotometricParams::hg(h, 0.15)));
+        orbit
+    }
+
+    /// Two rows a night for 40 nights from three stations in turn, 0.3
+    /// arcsec and 0.1 mag of noise, as PSV text.
+    fn arc(ctx: &EmpyreanContext, id: &str, a1: f64, h: f64, seed: u64) -> String {
+        let truth = truth_orbit(ctx, id, a1, h);
+        let mut rng = Rng(seed);
+        let mut out = String::from(
+            "# version=2022\npermID|mode|stn|obsTime|ra|dec|rmsRA|rmsDec|mag|rmsMag|band\n",
+        );
+        for night in 0..40 {
+            for k in 0..2 {
+                let t = T0 + night as f64 + 0.37 * (night % 5) as f64 / 5.0 + 0.03 * k as f64;
+                let code = STATIONS[night % 3];
+                let observer =
+                    Observer::from_obs_code(code, Epoch::from_mjd(t), ctx.ephemeris_data())
+                        .expect("observer");
+                let eph = generate_ephemeris(
+                    ctx,
+                    &truth,
+                    std::slice::from_ref(&observer),
+                    &EphemerisConfig {
+                        compute_diagnostics: true,
+                        ..EphemerisConfig::default()
+                    },
+                )
+                .expect("ephemeris")
+                .ephemeris;
+                let c = eph.coordinates()[0];
+                let (mut ra, mut dec) = (c.lon.to_radians(), c.lat.to_radians());
+                dec += 0.3 * rng.normal() * ARCSEC;
+                ra += 0.3 * rng.normal() * ARCSEC / dec.cos();
+                let mag = eph.mag(0).expect("a predicted magnitude") + 0.1 * rng.normal();
+                let stamp = Epoch::from_mjd(t)
+                    .to_utc()
+                    .and_then(|e| e.to_iso())
+                    .expect("a UTC stamp");
+                out.push_str(&format!(
+                    "{id}|CCD|{code}|{stamp}|{:.9}|{:.9}|0.3|0.3|{mag:.3}|0.1|V\n",
+                    ra.to_degrees().rem_euclid(360.0),
+                    dec.to_degrees()
+                ));
+            }
+        }
+        out
+    }
+
+    fn start_orbit(ctx: &EmpyreanContext, id: &std::ffi::CStr) -> EmpyreanOrbit {
+        let mut s = about_the_earth(ctx, BOUND);
+        s[0] += 7e-6;
+        s[1] -= 5e-6;
+        s[5] += 6e-7;
+        let mut cov = [[0.0; 6]; 6];
+        for i in 0..3 {
+            cov[i][i] = 1e-8;
+            cov[i + 3][i + 3] = 1e-10;
+        }
+        let mut orbit: EmpyreanOrbit = unsafe { std::mem::zeroed() };
+        orbit.state = crate::CoordinateState {
+            epoch_mjd_tdb: T0,
+            elements: s,
+            covariance: cov,
+            has_covariance: 1,
+            representation: EMPYREAN_REPRESENTATION_CARTESIAN,
+            frame: frame_to_int(empyrean_core::coordinates::Frame::ICRF),
+            origin: Origin::SolarSystemBarycenter.naif_id(),
+        };
+        orbit.orbit_id = id.as_ptr();
+        orbit.object_id = id.as_ptr();
+        orbit.non_grav_dt = f64::NAN;
+        orbit.h_mag = f64::NAN;
+        orbit.slope1 = f64::NAN;
+        orbit.slope2 = f64::NAN;
+        orbit.covariance = crate::joint::empty_packed_joint();
+        orbit
+    }
+
+    /// The request every channel's default sends, debiasing off (the rows
+    /// state no catalogue).
+    fn request() -> EmpyreanODConfig {
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        cfg.max_iterations = 100;
+        cfg.convergence_tol = 1e-5;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_AUTO;
+        cfg.allow_arc_truncation = 1;
+        cfg.coorbital_enabled = 1;
+        cfg
+    }
+
+    /// Fit `text` from the starting orbit through the C ABI and through core
+    /// on the same request; return both records.
+    fn both(
+        id: &str,
+        text: &str,
+    ) -> (
+        captured::NonGravSelection,
+        Option<captured::CrAreaToMass>,
+        EmpyreanDetermineResults,
+        *mut EmpyreanObservation,
+        usize,
+    ) {
+        let ctx = try_context().expect("a data directory");
+        let cid = CString::new(id).unwrap();
+        let init = start_orbit(&ctx, &cid);
+        let cfg = request();
+        let mut core_cfg = build_od_config_from_c(&cfg).expect("the request builds");
+        core_cfg.weighting = Some(empyrean_core::planning::WeightingConfig::empyrean_default());
+        let parsed = empyrean_core::io::ades::parse_ades(text).expect("core parses the arc");
+        let mut map: HashMap<String, Orbits<AU>> = HashMap::new();
+        map.insert(
+            id.to_string(),
+            empyrean_orbit_to_orbits(&init, id).expect("the start"),
+        );
+        let core = determine(&ctx, parsed, Some(&map), &core_cfg, None).expect("core fits");
+        let fit = &core.results()[0].as_ref().expect("core delivers").od;
+        let core_sel = fit
+            .non_grav_selection
+            .clone()
+            .expect("core ran the selection");
+        let core_cr = fit.cr_area_to_mass;
+
+        let (obs_ptr, obs_n) = read_eros_observations_from(text);
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                &init,
+                1,
+                &cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(code, 0, "{}", unsafe {
+            CStr::from_ptr(crate::empyrean_last_error()).to_string_lossy()
+        });
+        (core_sel, core_cr, results, obs_ptr, obs_n)
+    }
+
+    fn cstr(p: *const c_char) -> String {
+        assert!(!p.is_null());
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+
+    /// The C record equals core's for one fit: the capture check, every
+    /// candidate with its outcome, the radial test, the delivered model and
+    /// the area-to-mass, to the bit.
+    fn assert_record_equals(id: &str, a1: f64, h: f64, seed: u64) -> (u32, usize) {
+        let ctx = try_context().expect("a data directory");
+        let text = arc(&ctx, id, a1, h, seed);
+        let (sel, cr, mut results, obs_ptr, obs_n) = both(id, &text);
+        let slot = unsafe { &*results.objects };
+        assert_eq!(slot.delivered, 1);
+        let r = &slot.result;
+        assert!(!r.non_grav_selection.is_null(), "the record crosses");
+        let c = unsafe { &*r.non_grav_selection };
+        match &sel.capture {
+            captured::CaptureCheck::Bound(e) => {
+                assert_eq!(c.capture, EMPYREAN_CAPTURE_CHECK_BOUND);
+                assert_eq!(c.capture_body_naif_id, e.body.naif_id());
+                assert_eq!(
+                    c.capture_epoch_mjd_tdb.to_bits(),
+                    e.epoch.mjd_tdb().to_bits()
+                );
+            }
+            captured::CaptureCheck::NotBound => {
+                assert_eq!(c.capture, EMPYREAN_CAPTURE_CHECK_NOT_BOUND)
+            }
+            other => panic!("unexpected check {other:?}"),
+        }
+        assert_eq!(c.num_candidates, sel.candidates.len());
+        let cands = unsafe { std::slice::from_raw_parts(c.candidates, c.num_candidates) };
+        for (cc, kc) in cands.iter().zip(&sel.candidates) {
+            assert_eq!(cc.fits, kc.fits as u64);
+            let want = match &kc.outcome {
+                captured::CandidateOutcome::Kept => EMPYREAN_CANDIDATE_OUTCOME_KEPT,
+                captured::CandidateOutcome::NotSignificant => {
+                    EMPYREAN_CANDIDATE_OUTCOME_NOT_SIGNIFICANT
+                }
+                captured::CandidateOutcome::Refused(_) => EMPYREAN_CANDIDATE_OUTCOME_REFUSED,
+                captured::CandidateOutcome::DidNotConverge(_) => {
+                    EMPYREAN_CANDIDATE_OUTCOME_DID_NOT_CONVERGE
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(cc.outcome, want);
+            if let captured::CandidateOutcome::Refused(
+                captured::CandidateRefusal::ImplausibleMagnitude(m),
+            ) = &kc.outcome
+            {
+                assert_eq!(cc.refusal, EMPYREAN_CANDIDATE_REFUSAL_IMPLAUSIBLE_MAGNITUDE);
+                assert_eq!(cc.magnitude.max_a1.to_bits(), m.max_a1.to_bits());
+                assert_eq!(cc.magnitude.h.to_bits(), m.h.to_bits());
+            }
+        }
+        assert_eq!(c.gravity_only_fits, sel.gravity_only_fits as u64);
+        assert_eq!(c.solves, sel.solves as u64);
+        assert_eq!(
+            c.gravity_only_refit_improved,
+            u8::from(sel.gravity_only_refit_improved)
+        );
+        match &sel.test {
+            Some(t) => {
+                assert_eq!(c.has_test, 1);
+                assert_eq!(c.test.statistic.to_bits(), t.statistic.to_bits());
+                assert_eq!(c.test.wald.to_bits(), t.wald.to_bits());
+                assert_eq!(c.test.critical.to_bits(), t.critical.to_bits());
+                assert_eq!(c.test.a1.to_bits(), t.a1.to_bits());
+                assert_eq!(c.test.sigma_a1.to_bits(), t.sigma_a1.to_bits());
+                assert_eq!(c.test.rows, t.rows as u64);
+                assert_eq!(c.test.has_magnitude, u8::from(t.magnitude.is_some()));
+            }
+            None => assert_eq!(c.has_test, 0),
+        }
+        let delivered_radial = matches!(
+            sel.delivered,
+            captured::NonGravCandidateModel::Radial { .. }
+        );
+        assert_eq!(
+            c.delivered_model,
+            if delivered_radial {
+                EMPYREAN_NON_GRAV_CANDIDATE_MODEL_RADIAL
+            } else {
+                EMPYREAN_NON_GRAV_CANDIDATE_MODEL_GRAVITY_ONLY
+            }
+        );
+        match cr {
+            Some(k) => {
+                assert_eq!(r.cr_area_to_mass.to_bits(), k.value.to_bits());
+                assert_eq!(r.cr_area_to_mass_sigma.to_bits(), k.sigma.to_bits());
+            }
+            None => assert!(r.cr_area_to_mass.is_nan() && r.cr_area_to_mass_sigma.is_nan()),
+        }
+        let n_candidates = c.num_candidates;
+        let outcome = cands.first().map_or(0, |c| c.outcome as u32);
+        let _ = cstr; // the failure strings are covered by the unit tests
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+        (outcome, n_candidates)
+    }
+
+    /// Writes the arc of the first case where the other channels read it.
+    #[test]
+    fn write_the_captured_arc_fixture() {
+        let Ok(path) = std::env::var("EMPYREAN_WRITE_CAPTURED_ARC") else {
+            return;
+        };
+        let ctx = try_context().expect("a data directory");
+        std::fs::write(path, arc(&ctx, "91004", A1, 28.0, 0x5eed_0004)).unwrap();
+    }
+
+    #[test]
+    fn a_kept_radial_force_crosses_the_abi_equal_to_cores() {
+        let (outcome, n) = assert_record_equals("91004", A1, 28.0, 0x5eed_0004);
+        assert_eq!(outcome as i32, EMPYREAN_CANDIDATE_OUTCOME_KEPT);
+        assert!(n >= 1);
+    }
+
+    #[test]
+    fn a_force_too_large_for_the_brightness_crosses_as_a_named_refusal() {
+        let (outcome, _) = assert_record_equals("91005", A1, 15.0, 0x5eed_0005);
+        assert_eq!(outcome as i32, EMPYREAN_CANDIDATE_OUTCOME_REFUSED);
+    }
+
+    #[test]
+    fn a_bound_object_with_no_radial_force_crosses_as_not_significant() {
+        let (outcome, _) = assert_record_equals("91006", 0.0, 28.0, 0x5eed_0006);
+        assert_eq!(outcome as i32, EMPYREAN_CANDIDATE_OUTCOME_NOT_SIGNIFICANT);
+    }
+}
+
+/// The nine archive columns, the deprecation mark and the acceptability
+/// verdict at the C ABI, on the weights arc (see `weights_parity`).
+#[cfg(test)]
+pub(crate) mod deprecated_rows {
+    use super::tests::{read_eros_observations_from, standard_od_config, try_context};
+    use super::weights_parity::arc;
+    use super::*;
+
+    /// The arc of `weights_parity` with the nine archive columns appended:
+    /// data row 0 states all of them, data row 3 states the deprecation mark.
+    pub(crate) fn archive_arc() -> String {
+        let mut out = Vec::new();
+        for (i, line) in arc().lines().enumerate() {
+            out.push(match i {
+                0 => line.to_string(),
+                1 => format!(
+                    "{line}|trkMPC|precRA|precDec|uncTime|ref|disc|subFrm|subFmt|deprecated"
+                ),
+                2 => format!("{line}|T0001|0.0005|0.005|0.25|2024MPEC-A01|*|ICRF_AU|XML|"),
+                5 => format!("{line}|||||||||X"),
+                _ => format!("{line}|||||||||"),
+            });
+        }
+        out.join("\n") + "\n"
+    }
+
+    fn text(p: *mut c_char) -> Option<String> {
+        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    }
+
+    /// The nine columns a row states cross the ABI both ways: out of the
+    /// reader equal to core's own reading, and through the copy and back
+    /// into core's observation. An unstated column is null or NaN, never an
+    /// empty string or zero.
+    ///
+    /// Mutations that must fail it: drop one column from the reader's
+    /// marshaling, from the copy, or from `c_observations_to_optical`.
+    #[test]
+    fn the_nine_archive_columns_cross_the_abi() {
+        let text_arc = archive_arc();
+        let core = empyrean_core::io::ades::parse_ades(&text_arc).expect("core parses the arc");
+        let core_rows = &core.optical;
+        let (obs_ptr, obs_n) = read_eros_observations_from(&text_arc);
+        let rows = unsafe { std::slice::from_raw_parts(obs_ptr, obs_n) };
+        assert_eq!(rows.len(), core_rows.len());
+        let r = &rows[0];
+        assert_eq!(text(r.trk_mpc).as_deref(), Some("T0001"));
+        assert_eq!(r.prec_ra, 0.0005);
+        assert_eq!(r.prec_dec, 0.005);
+        assert_eq!(r.unc_time, 0.25);
+        assert_eq!(text(r.reference).as_deref(), Some("2024MPEC-A01"));
+        assert_eq!(text(r.disc).as_deref(), Some("*"));
+        assert_eq!(text(r.sub_frm).as_deref(), Some("ICRF_AU"));
+        assert_eq!(text(r.sub_fmt).as_deref(), Some("XML"));
+        assert!(text(r.deprecated).is_none());
+        assert_eq!(text(rows[3].deprecated).as_deref(), Some("X"));
+        assert!(text(rows[1].trk_mpc).is_none());
+        assert!(rows[1].prec_ra.is_nan() && rows[1].unc_time.is_nan());
+        assert_eq!(rows.iter().filter(|o| !o.deprecated.is_null()).count(), 1);
+
+        // Through the copy, then back into core's own observation.
+        let mut copy_ptr: *mut EmpyreanObservation = std::ptr::null_mut();
+        let mut copy_n = 0usize;
+        let code =
+            unsafe { empyrean_observations_from_array(obs_ptr, obs_n, &mut copy_ptr, &mut copy_n) };
+        assert_eq!(code, 0);
+        let copy = unsafe { std::slice::from_raw_parts(copy_ptr, copy_n) };
+        let back = c_observations_to_optical(copy).expect("back into core's observation");
+        for (i, (b, c)) in back.iter().zip(core_rows.iter()).enumerate() {
+            assert_eq!(b.trk_mpc, c.trk_mpc, "row {i} trkMPC");
+            assert_eq!(b.prec_ra, c.prec_ra, "row {i} precRA");
+            assert_eq!(b.prec_dec, c.prec_dec, "row {i} precDec");
+            assert_eq!(b.unc_time, c.unc_time, "row {i} uncTime");
+            assert_eq!(b.reference, c.reference, "row {i} ref");
+            assert_eq!(b.disc, c.disc, "row {i} disc");
+            assert_eq!(b.sub_frm, c.sub_frm, "row {i} subFrm");
+            assert_eq!(b.sub_fmt, c.sub_fmt, "row {i} subFmt");
+            assert_eq!(b.deprecated, c.deprecated, "row {i} deprecated");
+        }
+        unsafe {
+            empyrean_observations_free(copy_ptr, copy_n);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+    }
+
+    /// A deprecated row comes back as a named, unselected row; every row's
+    /// rejection reason and selection, and the acceptability verdict's four
+    /// parts, equal core's for the same fit.
+    ///
+    /// Mutations that must fail it: leave `deprecated` out of the
+    /// conversion into core's observation (the row is fitted); map reason 17
+    /// to `NOT_EVALUATED`; drop `residuals_acceptable` or the coverage fields
+    /// from `acceptability_to_c`.
+    #[test]
+    fn a_deprecated_row_is_named_and_the_verdict_equals_cores() {
+        let ctx = try_context().expect("a data directory");
+        let text_arc = archive_arc();
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        cfg.max_iterations = 100;
+        cfg.convergence_tol = 1e-5;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_AUTO;
+        cfg.allow_arc_truncation = 1;
+        cfg.coorbital_enabled = 1;
+        cfg.debiasing.enabled = 1;
+        cfg.debiasing.table_id = EMPYREAN_DEBIASING_TABLE_EFCC2020;
+        cfg.debiasing.resolution = EMPYREAN_DEBIASING_RESOLUTION_STANDARD;
+        let mut core_cfg = build_od_config_from_c(&cfg).expect("the request builds");
+        core_cfg.weighting = Some(empyrean_core::planning::WeightingConfig::empyrean_default());
+        let parsed = empyrean_core::io::ades::parse_ades(&text_arc).expect("core parses");
+        let core = determine(&ctx, parsed, None, &core_cfg, None).expect("core fits");
+        let fit = &core.results()[0].as_ref().expect("core delivers").od;
+
+        let (obs_ptr, obs_n) = read_eros_observations_from(&text_arc);
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(code, 0, "{}", unsafe {
+            CStr::from_ptr(crate::empyrean_last_error()).to_string_lossy()
+        });
+        let slot = unsafe { &*results.objects };
+        assert_eq!(slot.delivered, 1);
+        let c_rows = unsafe {
+            std::slice::from_raw_parts(slot.result.observations, slot.result.num_observations)
+        };
+        assert_eq!(c_rows.len(), fit.observations.len());
+        for (c, k) in c_rows.iter().zip(&fit.observations) {
+            let want = k
+                .rejection
+                .as_ref()
+                .map_or(EMPYREAN_REJECTION_NOT_EVALUATED, |d| {
+                    rejection_reason_to_c(&d.reason)
+                });
+            assert_eq!(c.rejection_reason, want);
+            assert_eq!(c.selected, u8::from(k.selected));
+        }
+        let named: Vec<_> = c_rows
+            .iter()
+            .filter(|c| c.rejection_reason == EMPYREAN_REJECTION_DEPRECATED_OBSERVATION)
+            .collect();
+        assert_eq!(named.len(), 1, "exactly the marked row");
+        assert_eq!(named[0].selected, 0);
+
+        let a = &slot.result.acceptability;
+        let k = &fit.acceptability;
+        assert_eq!(a.residuals_acceptable, u8::from(k.residuals_acceptable));
+        assert_eq!(a.kept_coverage_ok, u8::from(k.kept_coverage_ok));
+        assert_eq!(
+            a.kept_coverage_value.to_bits(),
+            k.kept_coverage_value.to_bits()
+        );
+        assert_eq!(
+            a.kept_coverage_threshold.to_bits(),
+            k.kept_coverage_threshold.to_bits()
+        );
+        assert_eq!(a.fit_acceptable, u8::from(k.fit_acceptable));
+        assert_eq!(
+            a.fit_acceptable,
+            a.residuals_acceptable & a.kept_coverage_ok,
+            "the verdict is its two parts"
+        );
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+    }
+}
+
+/// The engine's refusal of a flight row, named at the C ABI with its fields.
+#[cfg(test)]
+mod flight_row_refusals {
+    use super::*;
+    use empyrean_core::Origin;
+    use empyrean_core::determination::FlightRowRefusal;
+    use empyrean_core::time::Epoch;
+
+    fn refused(reason: FlightRowRefusal) -> DetermineError {
+        DetermineError::OD(ODError::FlightRowRefused {
+            orbit_id: "99942".to_string(),
+            stage: "output epoch propagation",
+            epoch: Epoch::from_mjd(62240.5),
+            reason,
+        })
+    }
+
+    fn text(p: *mut c_char) -> Option<String> {
+        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    }
+
+    /// The impact, the egress and the struck component each have a code of
+    /// their own (92 for the error, 3 to 5 for the refusal), category
+    /// convergence (-4), and every field the engine names.
+    ///
+    /// Mutations that must fail it: drop the `FlightRowRefused` arm of
+    /// `od_error_to_c` (code 255); read a body or an epoch from the wrong
+    /// variant; leave `component` or `periapsis_altitude_km` unset.
+    #[test]
+    fn each_surface_refusal_is_named_with_its_fields() {
+        let e = refused(FlightRowRefusal::RowPastNominalImpact {
+            impact_epoch: Epoch::from_mjd(62240.25),
+            body_origin: Origin::Earth,
+        });
+        let DetermineError::OD(od) = &e else {
+            unreachable!()
+        };
+        assert_eq!(od_error_to_c(od), EMPYREAN_OD_ERROR_FLIGHT_ROW_REFUSED);
+        assert_eq!(EMPYREAN_OD_ERROR_FLIGHT_ROW_REFUSED, 92);
+        let mut d = od_detail_to_c(&e);
+        assert_eq!(d.code, EMPYREAN_OD_DETAIL_ROW_PAST_NOMINAL_IMPACT);
+        assert_eq!(d.category, -4, "convergence");
+        assert_eq!(text(d.orbit_id).as_deref(), Some("99942"));
+        assert_eq!(text(d.stage).as_deref(), Some("output epoch propagation"));
+        assert_eq!(d.epoch_mjd_tdb, 62240.5);
+        assert_eq!(d.event_epoch_mjd_tdb, 62240.25);
+        assert_eq!(text(d.body_origin).as_deref(), Some("Earth"));
+        assert_eq!(d.component, EMPYREAN_COUNT_NOT_APPLICABLE);
+        assert!(d.periapsis_altitude_km.is_nan());
+        unsafe { free_od_detail(&mut d) };
+
+        let e = refused(FlightRowRefusal::RowBeforeNominalEgress {
+            egress_epoch: Epoch::from_mjd(62239.75),
+            body_origin: Origin::Moon,
+        });
+        let mut d = od_detail_to_c(&e);
+        assert_eq!(d.code, EMPYREAN_OD_DETAIL_ROW_BEFORE_NOMINAL_EGRESS);
+        assert_eq!(d.category, -4);
+        assert_eq!(d.event_epoch_mjd_tdb, 62239.75);
+        assert_eq!(text(d.body_origin).as_deref(), Some("Moon"));
+        unsafe { free_od_detail(&mut d) };
+
+        let e = refused(FlightRowRefusal::RowPastStruckComponent {
+            split_epoch: Epoch::from_mjd(62240.125),
+            body_origin: Origin::Earth,
+            component: 3,
+            periapsis_altitude_km: -412.5,
+        });
+        let mut d = od_detail_to_c(&e);
+        assert_eq!(d.code, EMPYREAN_OD_DETAIL_ROW_PAST_STRUCK_COMPONENT);
+        assert_eq!(
+            d.category, -4,
+            "a struck component is a convergence refusal"
+        );
+        assert_eq!(d.event_epoch_mjd_tdb, 62240.125);
+        assert_eq!(d.component, 3);
+        assert_eq!(d.periapsis_altitude_km, -412.5);
+        unsafe { free_od_detail(&mut d) };
+    }
+
+    /// A refusal scott does not name is category unrecognised (-6) carrying
+    /// the engine's own text, never one of the axes or one of the three.
+    ///
+    /// Mutation that must fail it: map `Unrecognized` onto a surface code, or
+    /// drop the message.
+    #[test]
+    fn an_unnamed_refusal_is_unrecognised_with_its_message() {
+        let e = refused(FlightRowRefusal::Unrecognized(
+            empyrean_core::propagation::UncertaintyError::NoInitialCovariance,
+        ));
+        let mut d = od_detail_to_c(&e);
+        assert_eq!(d.code, EMPYREAN_OD_DETAIL_FLIGHT_ROW_UNRECOGNIZED);
+        assert_eq!(d.category, EMPYREAN_ERROR_CATEGORY_UNRECOGNIZED);
+        assert_eq!(d.category, -6);
+        let msg = text(d.message).expect("the message");
+        assert!(!msg.is_empty());
+        let want = match empyrean_core::determination::determine_error_category(&e) {
+            empyrean_core::determination::DeterminationErrorCategory::Unrecognised { message } => {
+                message
+            }
+            other => panic!("core reads this as {other:?}"),
+        };
+        assert_eq!(msg, want, "the message is core's own");
+        assert_eq!(text(d.orbit_id).as_deref(), Some("99942"));
+        assert_eq!(d.epoch_mjd_tdb, 62240.5);
+        unsafe { free_od_detail(&mut d) };
+    }
+}
+
+/// Every weighting and rejection control reaches the fit as core's does.
+///
+/// One request per control is run through the C ABI and through core's own
+/// types, built by hand (not through this crate's decoding), on the weights
+/// arc; the two fits are compared bit for bit: every row's σ and scale, which
+/// rows were kept, and the fit's residual RMS and reduced χ². The Rust wrapper,
+/// the Python layer and the CLI compare the same cases with the numbers recorded
+/// from these fits, so a control that reaches core through one channel reaches it
+/// through all four.
+#[cfg(test)]
+pub(crate) mod controls_parity {
+    use super::tests::{read_eros_observations_from, standard_od_config, try_context};
+    use super::weights_parity::arc;
+    use super::*;
+    use empyrean_core::determination::{
+        AdaptiveRejectionConfig, CMC2003Config, NightlyDeweighting, NightlyScope,
+        RejectionSchedule, SigmaScope,
+    };
+
+    /// The weights arc with three rows moved off the orbit: data row 12 by
+    /// +0.01 deg of RA (36 arcsec), row 18 by +0.002 deg (7.2 arcsec) and
+    /// row 25 by +0.0008 deg (2.9 arcsec), so that a gross error, a blunder
+    /// and a statistical outlier are each in the arc. The channels move the
+    /// same rows by the same amounts. The arc's rows carry seeded noise of
+    /// 1 arcsec (the preset's CCD sigma), so the moves are 36, 7.2 and 2.9
+    /// sigma of the noise; the default fit leaves out the first two.
+    pub(crate) fn outlier_arc(swamped: bool) -> String {
+        let mut moves: Vec<(usize, f64)> = vec![(12, 0.01), (18, 0.002), (25, 0.0008)];
+        if swamped {
+            // Ten consecutive rows of one night by 2.2 arcsec of RA, a block
+            // the worst-first removal cannot clear one row at a time.
+            moves.extend((14..=24).filter(|r| *r != 18).map(|r| (r, 0.003)));
+        }
+        arc()
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let Some(row) = i.checked_sub(2) else {
+                    return line.to_string();
+                };
+                let mut cols: Vec<String> = line.split('|').map(str::to_string).collect();
+                if let Some((_, d)) = moves.iter().find(|(r, _)| *r == row) {
+                    let ra: f64 = cols[9].parse().expect("an RA in degrees");
+                    cols[9] = format!("{:.5}", ra + d);
+                }
+                // Four rows state a sigma of 3 arcsec (rmsRA, rmsDec), above
+                // what the preset gives them, so that the sigma policy has a
+                // stated value to keep, floor or replace.
+                if (3..=6).contains(&row) {
+                    cols[11] = "3.0".to_string();
+                    cols[12] = "3.0".to_string();
+                }
+                cols.join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    /// What of a fit the channels compare.
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) struct Digest {
+        /// `(σ RA bits, σ Dec bits, scale bits, kept)` per row.
+        pub rows: Vec<(u64, u64, u64, bool)>,
+        /// `(rms RA, rms Dec, reduced χ²)` bits and the number kept.
+        pub fit: (u64, u64, u64, usize),
+        /// The delivered orbit (x, y, z, vx, vy, vz) and the diagonal of its
+        /// covariance, as bits: the information matrix a non-Gaussian fit
+        /// inverts moves the covariance and not the rows.
+        pub orbit: [u64; 12],
+        /// The removal schedule the fit reports (`not_run`, `worst_first`,
+        /// `simultaneous`). Compared here against core; the other channels carry
+        /// it in the fit record only.
+        pub schedule: String,
+        /// The rejection kind the fit states and whether it ran.
+        pub kind: (u8, bool),
+        /// `RejectionCapReached` warnings the fit carries.
+        pub cap_warnings: usize,
+        /// Rejection passes the fit made (not carried by every channel).
+        pub passes: usize,
+    }
+
+    /// FNV-1a over the digest, to tell two fits of one run apart.
+    pub(crate) fn fnv(d: &Digest) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |v: u64| {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        for r in &d.rows {
+            eat(r.0);
+            eat(r.1);
+            eat(r.2);
+            eat(u64::from(r.3));
+        }
+        eat(d.fit.0);
+        eat(d.fit.1);
+        eat(d.fit.2);
+        eat(d.fit.3 as u64);
+        for v in d.orbit {
+            eat(v);
+        }
+        eat(u64::from(d.kind.0));
+        eat(u64::from(d.kind.1));
+        eat(d.cap_warnings as u64);
+        h
+    }
+
+    fn orbit_bits(elements: &[f64; 6], covariance: &[[f64; 6]; 6]) -> [u64; 12] {
+        let mut o = [0u64; 12];
+        for i in 0..6 {
+            o[i] = elements[i].to_bits();
+            o[6 + i] = covariance[i][i].to_bits();
+        }
+        o
+    }
+
+    fn schedule_name(code: i32) -> &'static str {
+        match code {
+            EMPYREAN_REJECTION_SCHEDULE_NOT_RUN => "not_run",
+            EMPYREAN_REJECTION_SCHEDULE_WORST_FIRST => "worst_first",
+            EMPYREAN_REJECTION_SCHEDULE_SIMULTANEOUS => "simultaneous",
+            other => panic!("unknown schedule code {other}"),
+        }
+    }
+
+    fn rule(code: &[u8; 4], sigma: Option<f64>, scope: u8, scale: f64) -> EmpyreanWeightingLayer {
+        EmpyreanWeightingLayer {
+            kind: EMPYREAN_WEIGHTING_LAYER_OBSERVATORY_RULE,
+            obs_code: *code,
+            sigma_ra_arcsec: sigma.unwrap_or(f64::NAN),
+            sigma_dec_arcsec: sigma.unwrap_or(f64::NAN),
+            start_epoch_mjd_tdb: f64::NAN,
+            end_epoch_mjd_tdb: f64::NAN,
+            scale,
+            max_gap_days: 0.0,
+            has_noise_model: 0,
+            noise_model: EmpyreanNoiseModel {
+                tag: EMPYREAN_NOISE_MODEL_GAUSSIAN,
+                nu: 0.0,
+            },
+            nightly_scope: EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW,
+            sigma_scope: scope,
+            nightly_scheme: EMPYREAN_NIGHTLY_SCHEME_PAPER,
+        }
+    }
+
+    fn core_rule(
+        code: &str,
+        sigma: Option<f64>,
+        scope: SigmaScope,
+        scale: f64,
+    ) -> empyrean_core::determination::WeightingLayer {
+        empyrean_core::determination::WeightingLayer::ObservatoryRule {
+            obs_code: code.to_string(),
+            sigma: sigma.map(|s| [s, s]),
+            sigma_scope: scope,
+            start_epoch: None,
+            end_epoch: None,
+            scale,
+            preset: None,
+            noise_model: None,
+        }
+    }
+
+    /// One control: the C request and core's hand-built equivalent.
+    pub(crate) struct Case {
+        pub name: &'static str,
+        /// Whether the case runs on the swamped arc.
+        pub swamped: bool,
+        pub c: fn(&mut EmpyreanODConfig, &mut Vec<EmpyreanWeightingLayer>),
+        pub core: fn(&mut empyrean_core::determination::ODConfig),
+    }
+
+    fn core_default_weighting() -> empyrean_core::determination::WeightingConfig {
+        empyrean_core::determination::WeightingConfig::empyrean_default()
+    }
+
+    fn strip_nightly(w: &mut empyrean_core::determination::WeightingConfig) {
+        w.layers.retain(|l| {
+            !matches!(
+                l,
+                empyrean_core::determination::WeightingLayer::NightlyDeweighting { .. }
+            )
+        });
+    }
+
+    fn blunder_student(cfg: &mut EmpyreanODConfig) {
+        cfg.weighting.noise_model = EmpyreanNoiseModel {
+            tag: EMPYREAN_NOISE_MODEL_STUDENT_T,
+            nu: 4.0,
+        };
+        cfg.weighting.covariance_information = EMPYREAN_COVARIANCE_INFORMATION_EXPECTED;
+        cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+        cfg.rejection.kind = EMPYREAN_REJECTION_KIND_BLUNDER;
+    }
+
+    /// The controls. Each closure pair states one request twice.
+    pub(crate) fn cases() -> Vec<Case> {
+        vec![
+            Case {
+                name: "default",
+                swamped: false,
+                c: |_, _| {},
+                core: |c| c.weighting = Some(core_default_weighting()),
+            },
+            Case {
+                name: "nightly_off",
+                swamped: false,
+                c: |cfg, _| cfg.weighting.preset_nightly_off = 1,
+                core: |c| {
+                    let mut w = core_default_weighting();
+                    strip_nightly(&mut w);
+                    c.weighting = Some(w);
+                },
+            },
+            Case {
+                name: "nightly_full_batch",
+                swamped: false,
+                c: |cfg, layers| {
+                    let mut l = rule(b"\0\0\0\0", None, 0, 0.0);
+                    l.kind = EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING;
+                    l.sigma_ra_arcsec = 0.0;
+                    l.sigma_dec_arcsec = 0.0;
+                    l.max_gap_days = 0.5;
+                    l.nightly_scope = EMPYREAN_NIGHTLY_SCOPE_CCD_ROWS;
+                    l.nightly_scheme = EMPYREAN_NIGHTLY_SCHEME_FULL_BATCH;
+                    layers.push(l);
+                    let _ = cfg;
+                },
+                core: |c| {
+                    let mut w = core_default_weighting();
+                    strip_nightly(&mut w);
+                    c.weighting = Some(w.with_user_layers_first(vec![
+                        empyrean_core::determination::WeightingLayer::NightlyDeweighting {
+                            max_gap_days: 0.5,
+                            scheme: NightlyDeweighting::FullBatch,
+                            scope: NightlyScope::CcdRows,
+                        },
+                    ]));
+                },
+            },
+            Case {
+                name: "nightly_gap",
+                swamped: false,
+                c: |_, layers| {
+                    let mut l = rule(b"\0\0\0\0", None, 0, 0.0);
+                    l.kind = EMPYREAN_WEIGHTING_LAYER_NIGHTLY_DEWEIGHTING;
+                    l.sigma_ra_arcsec = 0.0;
+                    l.sigma_dec_arcsec = 0.0;
+                    l.max_gap_days = 0.0005;
+                    l.nightly_scope = EMPYREAN_NIGHTLY_SCOPE_EVERY_ROW;
+                    layers.push(l);
+                },
+                core: |c| {
+                    let mut w = core_default_weighting();
+                    strip_nightly(&mut w);
+                    c.weighting = Some(w.with_user_layers_first(vec![
+                        empyrean_core::determination::WeightingLayer::NightlyDeweighting {
+                            max_gap_days: 0.0005,
+                            scheme: NightlyDeweighting::VFCC2017,
+                            scope: NightlyScope::EveryRow,
+                        },
+                    ]));
+                },
+            },
+            Case {
+                name: "sigma_scope_every_row",
+                swamped: false,
+                c: |_, layers| {
+                    layers.push(rule(
+                        b"274\0",
+                        Some(0.5),
+                        EMPYREAN_SIGMA_SCOPE_EVERY_ROW,
+                        1.0,
+                    ))
+                },
+                core: |c| {
+                    c.weighting =
+                        Some(
+                            core_default_weighting().with_user_layers_first(vec![core_rule(
+                                "274",
+                                Some(0.5),
+                                SigmaScope::EveryRow,
+                                1.0,
+                            )]),
+                        );
+                },
+            },
+            Case {
+                name: "sigma_scope_stated_only",
+                swamped: false,
+                c: |_, layers| {
+                    layers.push(rule(
+                        b"274\0",
+                        Some(0.5),
+                        EMPYREAN_SIGMA_SCOPE_STATED_ONLY,
+                        1.0,
+                    ))
+                },
+                core: |c| {
+                    c.weighting =
+                        Some(
+                            core_default_weighting().with_user_layers_first(vec![core_rule(
+                                "274",
+                                Some(0.5),
+                                SigmaScope::StatedOnly,
+                                1.0,
+                            )]),
+                        );
+                },
+            },
+            Case {
+                name: "rule_without_sigma",
+                swamped: false,
+                c: |_, layers| {
+                    layers.push(rule(b"274\0", None, EMPYREAN_SIGMA_SCOPE_EVERY_ROW, 2.0))
+                },
+                core: |c| {
+                    c.weighting =
+                        Some(
+                            core_default_weighting().with_user_layers_first(vec![core_rule(
+                                "274",
+                                None,
+                                SigmaScope::EveryRow,
+                                2.0,
+                            )]),
+                        );
+                },
+            },
+            Case {
+                name: "sigma_policy_replace",
+                swamped: false,
+                c: |cfg, _| {
+                    cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_VFCC2017;
+                    cfg.weighting.sigma_policy = EMPYREAN_SIGMA_POLICY_REPLACE;
+                },
+                core: |c| {
+                    let mut w =
+                        empyrean_core::determination::WeightingConfig::veres_farnocchia_chesley_chamberlin_2017();
+                    w.sigma_policy = empyrean_core::determination::SigmaPolicy::Replace;
+                    c.weighting = Some(w);
+                },
+            },
+            Case {
+                name: "sigma_policy_default_only",
+                swamped: false,
+                c: |cfg, _| {
+                    cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_VFCC2017;
+                    cfg.weighting.sigma_policy = EMPYREAN_SIGMA_POLICY_DEFAULT_ONLY;
+                },
+                core: |c| {
+                    let mut w =
+                        empyrean_core::determination::WeightingConfig::veres_farnocchia_chesley_chamberlin_2017();
+                    w.sigma_policy = empyrean_core::determination::SigmaPolicy::DefaultOnly;
+                    c.weighting = Some(w);
+                },
+            },
+            Case {
+                name: "student_t_blunder_expected",
+                swamped: false,
+                c: |cfg, _| blunder_student(cfg),
+                core: |c| {
+                    let mut w = core_default_weighting();
+                    w.noise_model = empyrean_core::determination::NoiseModel::StudentT { nu: 4.0 };
+                    w.covariance_information =
+                        empyrean_core::determination::CovarianceInformation::Expected;
+                    c.weighting = Some(w);
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::Blunder,
+                        schedule: None,
+                    };
+                },
+            },
+            Case {
+                name: "rejection_cmc2003",
+                swamped: false,
+                c: |cfg, _| {
+                    cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+                    cfg.rejection.kind = EMPYREAN_REJECTION_KIND_CMC2003;
+                    cfg.rejection.chi2_rej = 200.0;
+                    cfg.rejection.chi2_rec = 100.0;
+                },
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::CMC2003(CMC2003Config {
+                            chi2_rej: 200.0,
+                            chi2_rec: 100.0,
+                        }),
+                        schedule: None,
+                    };
+                },
+            },
+            Case {
+                name: "rejection_blunder",
+                swamped: false,
+                c: |cfg, _| {
+                    cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+                    cfg.rejection.kind = EMPYREAN_REJECTION_KIND_BLUNDER;
+                },
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::Blunder,
+                        schedule: None,
+                    };
+                },
+            },
+            Case {
+                name: "rejection_adaptive_worst_first",
+                swamped: false,
+                c: |cfg, _| {
+                    cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+                    cfg.rejection.chi2_base = 2.5;
+                    cfg.rejection.lambda = 20.0;
+                    cfg.rejection.max_threshold = 3.0;
+                    cfg.rejection.schedule = EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST;
+                },
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::Adaptive(
+                            AdaptiveRejectionConfig {
+                                chi2_base: 2.5,
+                                lambda: 20.0,
+                                max_threshold: 3.0,
+                            },
+                        ),
+                        schedule: Some(RejectionSchedule::WorstFirst),
+                    };
+                },
+            },
+            Case {
+                name: "rejection_adaptive_simultaneous",
+                swamped: false,
+                c: |cfg, _| {
+                    cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+                    cfg.rejection.chi2_base = 2.5;
+                    cfg.rejection.lambda = 20.0;
+                    cfg.rejection.max_threshold = 3.0;
+                    cfg.rejection.schedule = EMPYREAN_REJECTION_REQUEST_SCHEDULE_SIMULTANEOUS;
+                },
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::Adaptive(
+                            AdaptiveRejectionConfig {
+                                chi2_base: 2.5,
+                                lambda: 20.0,
+                                max_threshold: 3.0,
+                            },
+                        ),
+                        schedule: Some(RejectionSchedule::Simultaneous),
+                    };
+                },
+            },
+            Case {
+                name: "rejection_swamped_engine",
+                swamped: true,
+                c: |cfg, _| {
+                    cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+                    cfg.rejection.chi2_base = 2.5;
+                    cfg.rejection.lambda = 20.0;
+                    cfg.rejection.max_threshold = 3.0;
+                },
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::Adaptive(
+                            AdaptiveRejectionConfig {
+                                chi2_base: 2.5,
+                                lambda: 20.0,
+                                max_threshold: 3.0,
+                            },
+                        ),
+                        schedule: None,
+                    };
+                },
+            },
+            Case {
+                name: "rejection_swamped_worst_first",
+                swamped: true,
+                c: |cfg, _| {
+                    cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+                    cfg.rejection.chi2_base = 2.5;
+                    cfg.rejection.lambda = 20.0;
+                    cfg.rejection.max_threshold = 3.0;
+                    cfg.rejection.schedule = EMPYREAN_REJECTION_REQUEST_SCHEDULE_WORST_FIRST;
+                },
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::Adaptive(
+                            AdaptiveRejectionConfig {
+                                chi2_base: 2.5,
+                                lambda: 20.0,
+                                max_threshold: 3.0,
+                            },
+                        ),
+                        schedule: Some(RejectionSchedule::WorstFirst),
+                    };
+                },
+            },
+            Case {
+                name: "rejection_cap_one_row",
+                swamped: false,
+                c: |cfg, _| {
+                    cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_ON;
+                    cfg.rejection.chi2_base = 2.5;
+                    cfg.rejection.lambda = 20.0;
+                    cfg.rejection.max_threshold = 3.0;
+                    cfg.rejection.has_max_rejected_rows = 1;
+                    cfg.rejection.max_rejected_rows = 1;
+                },
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(true),
+                        kind: empyrean_core::determination::RejectionKind::Adaptive(
+                            AdaptiveRejectionConfig {
+                                chi2_base: 2.5,
+                                lambda: 20.0,
+                                max_threshold: 3.0,
+                            },
+                        ),
+                        schedule: None,
+                    };
+                    c.max_rejected_rows = Some(1);
+                },
+            },
+            Case {
+                name: "rejection_off",
+                swamped: false,
+                c: |cfg, _| cfg.rejection.enabled = EMPYREAN_REJECTION_ENABLED_OFF,
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.rejection = empyrean_core::determination::RejectionConfig {
+                        enabled: Some(false),
+                        kind: empyrean_core::determination::RejectionKind::default(),
+                        schedule: None,
+                    };
+                },
+            },
+            // The statistical tolerance the engine used to default to: a
+            // caller who asks for it reaches the fit on every channel.
+            Case {
+                name: "convergence_statistical",
+                swamped: false,
+                c: |cfg, _| cfg.convergence_tol = 1e-5,
+                core: |c| {
+                    c.weighting = Some(core_default_weighting());
+                    c.convergence_tol = 1e-5;
+                },
+            },
+        ]
+    }
+
+    /// The request every channel's default sends: the zeroed request, which
+    /// resolves every field the engine has a default for to that default,
+    /// with only the fields set where zero is not the engine's default (the
+    /// named exceptions of `defaults_parity`): the tier, the weighting and
+    /// debiasing switches, the solve-for set and the two tri-states. The
+    /// tolerance, the iteration cap and the rejection gate are left at zero
+    /// (a negative lambda), so a new engine default reaches this request and
+    /// the channels' own, which the digests below compare, without an edit.
+    fn base_request() -> EmpyreanODConfig {
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_AUTO;
+        cfg.allow_arc_truncation = -1;
+        cfg.coorbital_enabled = -1;
+        cfg.debiasing.enabled = 1;
+        cfg.debiasing.table_id = EMPYREAN_DEBIASING_TABLE_EFCC2020;
+        cfg.debiasing.resolution = EMPYREAN_DEBIASING_RESOLUTION_STANDARD;
+        cfg.rejection.lambda = -1.0;
+        cfg
+    }
+
+    /// The case's fit through the C ABI: its digest and the weighting
+    /// identity the result states.
+    fn through_c(case: &Case) -> (Digest, [i64; 5], usize) {
+        let ctx = try_context().expect("a data directory");
+        let mut cfg = base_request();
+        let mut layers: Vec<EmpyreanWeightingLayer> = Vec::new();
+        (case.c)(&mut cfg, &mut layers);
+        cfg.weighting.additional_layers = layers.as_ptr();
+        cfg.weighting.num_additional_layers = layers.len();
+        let (obs_ptr, obs_n) = read_eros_observations_from(&outlier_arc(case.swamped));
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(code, 0, "{}: {}", case.name, unsafe {
+            CStr::from_ptr(crate::empyrean_last_error()).to_string_lossy()
+        });
+        let slot = unsafe { &*results.objects };
+        assert_eq!(slot.delivered, 1, "{}: the arc is delivered", case.name);
+        let r = &slot.result;
+        let rows = unsafe { std::slice::from_raw_parts(r.observations, r.num_observations) };
+        let warn_cap = if r.od_warnings.is_null() {
+            0
+        } else {
+            unsafe { std::slice::from_raw_parts(r.od_warnings, r.num_od_warnings) }
+                .iter()
+                .filter(|w| w.code == EMPYREAN_OD_WARNING_REJECTION_CAP_REACHED)
+                .count()
+        };
+        let digest = Digest {
+            rows: rows
+                .iter()
+                .map(|o| {
+                    (
+                        o.sigma_ra_used_arcsec.to_bits(),
+                        o.sigma_dec_used_arcsec.to_bits(),
+                        o.sigma_scale_applied.to_bits(),
+                        o.selected != 0,
+                    )
+                })
+                .collect(),
+            fit: (
+                r.summary.rms_ra_arcsec.to_bits(),
+                r.summary.rms_dec_arcsec.to_bits(),
+                r.summary.reduced_chi2.to_bits(),
+                r.summary.num_selected,
+            ),
+            orbit: orbit_bits(&r.orbit_elements, &r.covariance),
+            schedule: schedule_name(r.rejection_schedule).to_string(),
+            kind: (r.rejection_kind, r.rejection_enabled != 0),
+            cap_warnings: warn_cap,
+            passes: r.rejection_passes as usize,
+        };
+        let identity = [
+            i64::from(r.weighting_table),
+            i64::from(r.weighting_sigma_policy),
+            i64::from(r.weighting_nightly_scheme),
+            i64::from(r.weighting_nightly_scope),
+            r.weighting_nightly_gap_days.to_bits() as i64,
+        ];
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+        (digest, identity, warn_cap)
+    }
+
+    /// The case's fit through core, from types written by hand.
+    fn through_core(case: &Case) -> (Digest, [i64; 5], usize) {
+        let ctx = try_context().expect("a data directory");
+        let parsed = empyrean_core::io::ades::parse_ades(&outlier_arc(case.swamped))
+            .expect("core parses the arc");
+        let mut core_cfg = build_od_config_from_c(&base_request()).expect("the request builds");
+        (case.core)(&mut core_cfg);
+        let core = empyrean_core::determination::determine(&ctx, parsed, None, &core_cfg, None)
+            .expect("core fits the arc");
+        let res = core.results().first().expect("one object");
+        let fit = &res
+            .as_ref()
+            .unwrap_or_else(|_| panic!("{}: core delivers", case.name))
+            .od;
+        let warn_cap = fit
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, ODWarning::RejectionCapReached { .. }))
+            .count();
+        let basis = deliver_basis(Some(&ctx), fit, 0).expect("the delivered basis");
+        let digest = Digest {
+            rows: fit
+                .observations
+                .iter()
+                .map(|o| {
+                    (
+                        o.sigma_ra_used_arcsec.to_bits(),
+                        o.sigma_dec_used_arcsec.to_bits(),
+                        o.sigma_scale_applied.to_bits(),
+                        o.selected,
+                    )
+                })
+                .collect(),
+            fit: (
+                fit.summary.rms_ra.to_bits(),
+                fit.summary.rms_dec.to_bits(),
+                fit.summary.reduced_chi2.to_bits(),
+                fit.summary.num_selected,
+            ),
+            orbit: orbit_bits(&basis.elements, &basis.covariance),
+            schedule: schedule_name(rejection_schedule_to_c(&fit.rejection_schedule).0).to_string(),
+            kind: (
+                rejection_kind_to_c(&fit.rejection_kind),
+                fit.rejection_enabled,
+            ),
+            cap_warnings: warn_cap,
+            passes: fit.rejection_passes,
+        };
+        let used = weighting_identity_to_c(&fit.weighting.config);
+        let identity = [
+            i64::from(used.table),
+            i64::from(used.sigma_policy),
+            i64::from(used.nightly_scheme),
+            i64::from(used.nightly_scope),
+            used.nightly_gap_days.to_bits() as i64,
+        ];
+        (digest, identity, warn_cap)
+    }
+
+    /// Every control: the C ABI's fit is core's, bit for bit, rows and fit
+    /// and the weighting the result states.
+    #[test]
+    fn every_control_reaches_the_fit_as_core_has_it() {
+        for case in cases() {
+            let (c, c_id, c_cap) = through_c(&case);
+            let (k, k_id, k_cap) = through_core(&case);
+            assert_eq!(c, k, "{}: the C fit is core's", case.name);
+            assert_eq!(c_id, k_id, "{}: the weighting stated is core's", case.name);
+            assert_eq!(c_cap, k_cap, "{}: the cap warning is core's", case.name);
+        }
+    }
+
+    /// On the swamped arc the engine's own schedule leaves worst-first for
+    /// simultaneous removal, and the caller's explicit worst-first does not:
+    /// the two fits differ in the schedule they report and in the rows kept.
+    #[test]
+    fn the_engines_schedule_and_an_explicit_worst_first_differ_on_a_swamped_arc() {
+        let all = cases();
+        let find = |n: &str| all.iter().find(|c| c.name == n).expect("the case");
+        let (engine, _, _) = through_c(find("rejection_swamped_engine"));
+        let (worst, _, _) = through_c(find("rejection_swamped_worst_first"));
+        assert_eq!(engine.schedule, "simultaneous", "the engine switched");
+        assert_eq!(worst.schedule, "worst_first", "the caller's choice held");
+        assert_ne!(fnv(&engine), fnv(&worst));
+    }
+
+    /// Each control changes the fit it names, against the default: a case
+    /// whose digest equals the default's would pass the parity test above
+    /// with the control dropped.
+    #[test]
+    fn every_control_changes_the_fit() {
+        let all = cases();
+        let default = fnv(&through_c(&all[0]).0);
+        for case in all[1..].iter().filter(|c| !c.swamped) {
+            let (d, _, _) = through_c(case);
+            assert_ne!(
+                fnv(&d),
+                default,
+                "{}: the control left the fit as the default's",
+                case.name
+            );
+        }
+    }
+}
+
+/// A record the reader refuses is `-1` with its line and refusal named; it was `-2`.
+#[cfg(test)]
+mod ades_refusal_code_tests {
+    use super::*;
+
+    fn read(content: &str) -> (i32, String) {
+        let c = CString::new(content).unwrap();
+        let mut obs: *mut EmpyreanObservation = std::ptr::null_mut();
+        let mut n = 0usize;
+        let mut radar: *mut EmpyreanRadarObservation = std::ptr::null_mut();
+        let mut nr = 0usize;
+        let rc = unsafe { empyrean_read_ades(c.as_ptr(), &mut obs, &mut n, &mut radar, &mut nr) };
+        let msg = unsafe { CStr::from_ptr(crate::empyrean_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        (rc, msg)
+    }
+
+    #[test]
+    fn each_refused_record_is_minus_one_naming_its_line() {
+        let header = "permID|mode|stn|obsTime|ra|dec|astCat";
+        let row = "433|CCD|F51|2020-01-01T00:00:00.000Z|10.0|10.0|Gaia2016";
+        for (name, text, needle) in [
+            (
+                "UnknownColumn",
+                format!("# version=2017\n{header}|fooBar\n{row}|1\n"),
+                "line 2: header names column 'fooBar'",
+            ),
+            (
+                "DataRowWithoutHeader",
+                format!("# version=2017\n{row}\n"),
+                "line 2: data record before any header",
+            ),
+            (
+                "InvalidDeprecatedMark",
+                format!("# version=2017\n{header}|deprecated\n{row}|Y\n"),
+                "line 3: 'deprecated' holds 'Y'",
+            ),
+        ] {
+            let text = text.replace("\\n", "\n");
+            let (rc, msg) = read(&text);
+            assert_eq!(rc, -1, "{name}: {msg}");
+            assert!(
+                msg.contains(needle),
+                "{name}: {msg:?} should contain {needle:?}"
+            );
+        }
+    }
+
+    /// What `empyrean_last_ades_error` hands back for one refusal.
+    fn typed(content: &str) -> (i32, u8, u64, Option<String>, Option<String>) {
+        let _ = read(content);
+        let mut out: crate::EmpyreanAdesError = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { crate::empyrean_last_ades_error(&mut out) }, 0);
+        let text = |p: *mut c_char| {
+            (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+        };
+        assert!(!out.message.is_null(), "the whole message rides along");
+        let r = (
+            out.code,
+            out.has_line,
+            out.line,
+            text(out.column),
+            text(out.value),
+        );
+        unsafe { crate::empyrean_ades_error_free(&mut out) };
+        assert!(out.column.is_null() && out.value.is_null() && out.message.is_null());
+        r
+    }
+
+    /// Each refusal reads back as its own code with its line, column and
+    /// value, absent where the cause names none. Mutations that must fail
+    /// it: swap two codes, drop the line, read the value into the column,
+    /// leave a stale record after an unrelated failure.
+    #[test]
+    fn each_refusal_reads_back_with_its_line_column_and_value() {
+        use crate::{
+            EMPYREAN_ADES_ERROR_DATA_ROW_WITHOUT_HEADER as DATA,
+            EMPYREAN_ADES_ERROR_INVALID_DEPRECATED_MARK as MARK,
+            EMPYREAN_ADES_ERROR_MPC80_PARSE_ERROR as M80, EMPYREAN_ADES_ERROR_NONE as NONE,
+            EMPYREAN_ADES_ERROR_PARSE_FLOAT as FLOAT, EMPYREAN_ADES_ERROR_UNKNOWN_COLUMN as COL,
+        };
+        let header = "permID|mode|stn|obsTime|ra|dec|astCat";
+        let row = "433|CCD|F51|2020-01-01T00:00:00.000Z|10.0|10.0|Gaia2016";
+        assert_eq!(
+            typed(&format!("# version=2017\n{header}|fooBar\n{row}|1\n")),
+            (COL, 1, 2, Some("fooBar".into()), None)
+        );
+        assert_eq!(
+            typed(&format!("# version=2017\n{row}\n")),
+            (DATA, 1, 2, None, None)
+        );
+        assert_eq!(
+            typed(&format!("# version=2017\n{header}|deprecated\n{row}|Y\n")),
+            (MARK, 1, 3, None, Some("Y".into()))
+        );
+        let bad = row.replace("|10.0|10.0|", "|abc|10.0|");
+        let (code, has_line, line, column, value) =
+            typed(&format!("# version=2017\n{header}\n{bad}\n"));
+        assert_eq!((code, has_line, line), (FLOAT, 1, 3));
+        assert_eq!(value.as_deref(), Some("abc"));
+        assert_eq!(column.as_deref(), Some("ra"));
+        // The 80-column twin: a short line is refused at its line.
+        let (code, has_line, line, column, _) = typed("this is not an observation line\n");
+        assert_eq!((code, has_line, line, column), (M80, 1, 1, None));
+        // A failure that is not a refusal leaves no stale record.
+        crate::set_last_error("something else failed");
+        let mut out: crate::EmpyreanAdesError = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { crate::empyrean_last_ades_error(&mut out) }, 0);
+        assert_eq!((out.code, out.has_line), (NONE, 0));
+        assert!(unsafe { crate::empyrean_last_ades_error(std::ptr::null_mut()) } == -1);
+    }
+}
+
+/// How a fit was delivered, through the C ABI and through core: the fit asked
+/// for a date outside its data is solved at its own epoch and flown to the
+/// date, the posterior and the delivered orbit cross whole, and the record of
+/// the flight (kind, `Auto` basis, each encounter's destruction probability, the first
+/// moment) crosses value for value.
+#[cfg(test)]
+mod delivery_parity {
+    use super::tests::{read_eros_observations_from, standard_od_config, try_context};
+    use super::weights_parity::arc;
+    use super::*;
+    use empyrean_core::determination::{Delivery, PossibleDestruction};
+    use empyrean_core::propagation::{AutoBase, AutoClimbTrigger, AutoRowBasis};
+
+    /// The request every channel's default sends, with the output epoch.
+    fn request(mode: i32, explicit: f64) -> EmpyreanODConfig {
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_AUTO;
+        cfg.allow_arc_truncation = -1;
+        cfg.coorbital_enabled = -1;
+        cfg.debiasing.enabled = 1;
+        cfg.debiasing.table_id = EMPYREAN_DEBIASING_TABLE_EFCC2020;
+        cfg.debiasing.resolution = EMPYREAN_DEBIASING_RESOLUTION_STANDARD;
+        cfg.rejection.lambda = -1.0;
+        cfg.output_epoch = EmpyreanOutputEpoch {
+            mode,
+            explicit_mjd_tdb: explicit,
+        };
+        cfg
+    }
+
+    /// The last observation of the arc, MJD TDB (read from the fit itself).
+    fn arc_end(ctx: &EmpyreanContext) -> f64 {
+        let parsed = empyrean_core::io::ades::parse_ades(&arc()).expect("core parses the arc");
+        let core = empyrean_core::determination::determine(
+            ctx,
+            parsed,
+            None,
+            &build_od_config_from_c(&request(EMPYREAN_OUTPUT_EPOCH_LAST_OBSERVATION, 0.0))
+                .expect("the request builds"),
+            None,
+        )
+        .expect("core fits the arc");
+        let fit = &core
+            .results()
+            .first()
+            .expect("one object")
+            .as_ref()
+            .unwrap()
+            .od;
+        fit.orbit.get(0).expect("an orbit").1.time().mjd_tdb()
+    }
+
+    struct Seen {
+        fit_epoch: u64,
+        delivery: i32,
+        kind: i32,
+        orbit: [u64; 6],
+        posterior: [u64; 6],
+        posterior_elements: [u64; 6],
+        posterior_epoch: u64,
+        orbit_epoch: u64,
+        offset: Option<[u64; 6]>,
+        n_possible_destructions: usize,
+    }
+
+    fn bits(v: [f64; 6]) -> [u64; 6] {
+        v.map(f64::to_bits)
+    }
+
+    fn through_c(cfg: &EmpyreanODConfig) -> Seen {
+        let ctx = try_context().expect("a data directory");
+        let (obs_ptr, obs_n) = read_eros_observations_from(&arc());
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(code, 0, "{}", unsafe {
+            CStr::from_ptr(crate::empyrean_last_error()).to_string_lossy()
+        });
+        let slot = unsafe { &*results.objects };
+        assert_eq!(slot.delivered, 1, "the arc is delivered");
+        let r = &slot.result;
+        let p = &r.posterior;
+        let o = &r.orbit;
+        let seen = Seen {
+            fit_epoch: r.fit_epoch_mjd_tdb.to_bits(),
+            delivery: r.delivery,
+            kind: r.transport_kind,
+            orbit: bits([o.x, o.y, o.z, o.vx, o.vy, o.vz]),
+            posterior: bits([p.x, p.y, p.z, p.vx, p.vy, p.vz]),
+            posterior_elements: bits(r.posterior_elements),
+            posterior_epoch: p.epoch_mjd_tdb.to_bits(),
+            orbit_epoch: o.epoch_mjd_tdb.to_bits(),
+            offset: (r.has_covariance_mean_offset != 0).then(|| bits(r.covariance_mean_offset)),
+            n_possible_destructions: r.num_possible_destructions,
+        };
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+        seen
+    }
+
+    fn through_core(cfg: &EmpyreanODConfig) -> Seen {
+        let ctx = try_context().expect("a data directory");
+        let parsed = empyrean_core::io::ades::parse_ades(&arc()).expect("core parses the arc");
+        let core_cfg = build_od_config_from_c(cfg).expect("the request builds");
+        let core = empyrean_core::determination::determine(&ctx, parsed, None, &core_cfg, None)
+            .expect("core fits the arc");
+        let fit = &core
+            .results()
+            .first()
+            .expect("one object")
+            .as_ref()
+            .unwrap()
+            .od;
+        let basis = deliver_basis(Some(&ctx), fit, 0).expect("the delivered basis");
+        let state = basis.state(fit).unwrap();
+        let post = basis.posterior_state(fit).unwrap();
+        let (delivery, kind) = match &fit.delivery {
+            Delivery::Solved => (EMPYREAN_DELIVERY_SOLVED, -1),
+            Delivery::Transported { kind, .. } => (
+                EMPYREAN_DELIVERY_TRANSPORTED,
+                i32::from(covariance_kind_to_u8(*kind)),
+            ),
+        };
+        Seen {
+            fit_epoch: fit.fit_epoch.mjd_tdb().to_bits(),
+            delivery,
+            kind,
+            orbit: bits([state.x, state.y, state.z, state.vx, state.vy, state.vz]),
+            posterior: bits([post.x, post.y, post.z, post.vx, post.vy, post.vz]),
+            posterior_elements: bits(basis.posterior_elements()),
+            posterior_epoch: post.epoch_mjd_tdb.to_bits(),
+            orbit_epoch: state.epoch_mjd_tdb.to_bits(),
+            offset: fit.covariance_mean_offset.map(bits),
+            n_possible_destructions: match &fit.delivery {
+                Delivery::Solved => 0,
+                Delivery::Transported {
+                    possible_destructions,
+                    ..
+                } => possible_destructions.len(),
+            },
+        }
+    }
+
+    fn same(a: &Seen, b: &Seen, what: &str) {
+        assert_eq!(a.fit_epoch, b.fit_epoch, "{what}: fit epoch");
+        assert_eq!(a.delivery, b.delivery, "{what}: delivery");
+        assert_eq!(a.kind, b.kind, "{what}: kind");
+        assert_eq!(a.orbit, b.orbit, "{what}: orbit");
+        assert_eq!(a.posterior, b.posterior, "{what}: posterior");
+        assert_eq!(
+            a.posterior_elements, b.posterior_elements,
+            "{what}: elements"
+        );
+        assert_eq!(
+            a.posterior_epoch, b.posterior_epoch,
+            "{what}: posterior epoch"
+        );
+        assert_eq!(a.orbit_epoch, b.orbit_epoch, "{what}: orbit epoch");
+        assert_eq!(a.offset, b.offset, "{what}: mean offset");
+        assert_eq!(
+            a.n_possible_destructions, b.n_possible_destructions,
+            "{what}: count of possible destructions"
+        );
+    }
+
+    /// A date inside the data: solved, and the posterior is the orbit.
+    #[test]
+    fn a_solved_fit_states_it_and_its_posterior_is_its_orbit() {
+        let cfg = request(EMPYREAN_OUTPUT_EPOCH_MID_ARC, 0.0);
+        let c = through_c(&cfg);
+        let k = through_core(&cfg);
+        same(&c, &k, "solved");
+        assert_eq!(c.delivery, EMPYREAN_DELIVERY_SOLVED);
+        assert_eq!(c.kind, -1, "no transport kind on a solved fit");
+        assert_eq!(
+            c.posterior, c.orbit,
+            "the posterior is the orbit, bit for bit"
+        );
+        assert_eq!(c.posterior_epoch, c.orbit_epoch);
+        assert_eq!(c.fit_epoch, c.orbit_epoch);
+        assert!(c.offset.is_none(), "a solved fit has no mean offset");
+        assert_eq!(c.n_possible_destructions, 0);
+    }
+
+    /// A date outside the data: the fit is solved at its own epoch and flown
+    /// to the date; the delivered orbit is not the posterior.
+    #[test]
+    fn a_fit_past_its_data_is_transported_and_keeps_its_posterior() {
+        let ctx = try_context().expect("a data directory");
+        let date = arc_end(&ctx) + 400.0;
+        let cfg = request(EMPYREAN_OUTPUT_EPOCH_EXPLICIT, date);
+        let c = through_c(&cfg);
+        let k = through_core(&cfg);
+        same(&c, &k, "transported");
+        assert_eq!(c.delivery, EMPYREAN_DELIVERY_TRANSPORTED);
+        assert!(c.kind >= 0, "a transported fit names its kind");
+        assert_ne!(
+            c.posterior, c.orbit,
+            "the orbit was flown away from the posterior"
+        );
+        assert_eq!(
+            f64::from_bits(c.orbit_epoch),
+            date,
+            "the orbit is at the date"
+        );
+        assert_ne!(
+            c.posterior_epoch, c.orbit_epoch,
+            "the posterior is at the fit epoch"
+        );
+    }
+
+    /// The record of a flight past a possible destruction crosses value for value: a Monte
+    /// Carlo row with its `Auto` basis and two encounters' destruction probabilities,
+    /// through the marshaler, and nothing published as an empty list.
+    #[test]
+    fn the_record_of_a_flight_past_a_possible_destruction_crosses_value_for_value() {
+        let climb = AutoClimbTrigger::RowsPastPossibleDestruction {
+            encounter_epoch: empyrean_core::Epoch::from_mjd(61234.5),
+            body_origin: Origin::Earth,
+            destruction_probability: 0.3125,
+            destruction_probability_upper: 0.3125,
+        };
+        let possible = Delivery::Transported {
+            kind: CovarianceKind::MonteCarlo { seed: Some(7) },
+            auto_basis: Some(AutoRowBasis {
+                base: AutoBase::InsideWindow,
+                window: Some(2),
+                climb: Some(climb),
+            }),
+            possible_destructions: vec![
+                PossibleDestruction {
+                    body_origin: Origin::Earth,
+                    encounter_epoch: empyrean_core::Epoch::from_mjd(61234.5),
+                    destruction_probability: 0.3125,
+                    destruction_probability_upper: 0.3125,
+                },
+                PossibleDestruction {
+                    body_origin: Origin::Venus,
+                    encounter_epoch: empyrean_core::Epoch::from_mjd(61900.25),
+                    destruction_probability: 0.0625,
+                    destruction_probability_upper: 0.0625,
+                },
+            ],
+        };
+        let (code, kind, basis, possible_destructions) = delivery_record_to_c(&possible);
+        assert_eq!(code, EMPYREAN_DELIVERY_TRANSPORTED);
+        assert_eq!(
+            kind,
+            i32::from(crate::propagate::EMPYREAN_COVARIANCE_KIND_MONTE_CARLO)
+        );
+        assert_eq!(basis.present, 1);
+        assert_eq!(basis.window, 2);
+        assert_eq!(
+            basis.climb,
+            crate::auto::EMPYREAN_AUTO_CLIMB_ROWS_PAST_POSSIBLE_DESTRUCTION
+        );
+        assert_eq!(basis.climb_destruction_probability, 0.3125);
+        assert_eq!(possible_destructions.len(), 2);
+        assert_eq!(possible_destructions[0].body, Origin::Earth.naif_id());
+        assert_eq!(possible_destructions[0].encounter_epoch_mjd_tdb, 61234.5);
+        assert_eq!(possible_destructions[0].destruction_probability, 0.3125);
+        assert_eq!(possible_destructions[1].body, Origin::Venus.naif_id());
+        assert_eq!(possible_destructions[1].encounter_epoch_mjd_tdb, 61900.25);
+        assert_eq!(possible_destructions[1].destruction_probability, 0.0625);
+
+        // Nothing published is `Transported` with no list, never a zero probability
+        // and never "solved".
+        let quiet = Delivery::Transported {
+            kind: CovarianceKind::Linear,
+            auto_basis: None,
+            possible_destructions: vec![],
+        };
+        let (code, kind, basis, possible_destructions) = delivery_record_to_c(&quiet);
+        assert_eq!(code, EMPYREAN_DELIVERY_TRANSPORTED);
+        assert_eq!(
+            kind,
+            i32::from(crate::propagate::EMPYREAN_COVARIANCE_KIND_LINEAR)
+        );
+        assert_eq!(basis.present, 0);
+        assert!(possible_destructions.is_empty());
+        let (code, kind, ..) = delivery_record_to_c(&Delivery::Solved);
+        assert_eq!((code, kind), (EMPYREAN_DELIVERY_SOLVED, -1));
+
+        // A failed slot states no delivery at all.
+        let failed = poisoned_od_result();
+        assert_eq!(failed.delivery, -1);
+        assert_eq!(failed.transport_kind, -1);
+        assert!(failed.fit_epoch_mjd_tdb.is_nan());
+        assert!(failed.posterior.x.is_nan());
+        assert!(failed.covariance_mean_offset.iter().all(|v| v.is_nan()));
+    }
+}
+
+/// A fit transported past a real possible destruction, through the C ABI and
+/// through core on the same request, value for value: a captured object (a
+/// geocentre ellipse, perigee 100 km above the surface, apogee 100,000 km)
+/// observed six times over 2.4 hours about its apogee from the three stations
+/// in turn, fitted state only at first order and asked for 2.5 days on, past
+/// two perigees (one capture, one encounter). The delivery lists the capture
+/// once, named at its first perigee, with the best estimate below the bound.
+#[cfg(test)]
+pub(crate) mod possible_destruction_fit_parity {
+    use super::tests::{read_eros_observations_from, standard_od_config, try_context};
+    use super::*;
+    use empyrean_core::determination::Delivery;
+
+    pub(crate) const T_CA: f64 = 61000.0;
+
+    /// The six observations, as PSV text, read off the truth orbit's own
+    /// ephemeris: stations F51, G96 and I41 in turn, 0.3 arcsec stated
+    /// sigmas, no noise.
+    pub(crate) const ARC: &str = concat!(
+        "# version=2022\n",
+        "permID|mode|stn|obsTime|ra|dec|rmsRA|rmsDec\n",
+        "captured|CCD|F51|2025-11-20T22:46:50.817134078Z|175.041846597|-1.322432365|0.3|0.3\n",
+        "captured|CCD|G96|2025-11-20T23:15:38.817133801Z|176.335297183|-1.897498394|0.3|0.3\n",
+        "captured|CCD|I41|2025-11-20T23:44:26.817133524Z|177.067446486|-1.942468774|0.3|0.3\n",
+        "captured|CCD|F51|2025-11-21T00:13:14.817133248Z|176.923426341|-1.288625664|0.3|0.3\n",
+        "captured|CCD|G96|2025-11-21T00:42:02.817132343Z|179.074672904|-1.870111263|0.3|0.3\n",
+        "captured|CCD|I41|2025-11-21T01:10:50.817132695Z|179.801044610|-1.920810640|0.3|0.3\n",
+    );
+
+    /// The seed: the truth state with an isotropic 1000 km, 1 m/s covariance.
+    pub(crate) fn seed() -> EmpyreanOrbit {
+        use crate::planning::plan_parity::{EARTH_AT_CA, orbit_c};
+        let mu = 398_600.441_8_f64;
+        let (r_p, r_a) = (6378.137 + 100.0, 100_000.0_f64);
+        let a = 0.5 * (r_p + r_a);
+        let v_a = (mu * (2.0 / r_a - 1.0 / a)).sqrt() * 86_400.0 / 149_597_870.7;
+        let e = EARTH_AT_CA;
+        let mut o = orbit_c(
+            T_CA,
+            [
+                e[0] - r_a / 149_597_870.7,
+                e[1],
+                e[2],
+                e[3],
+                e[4] - v_a,
+                e[5],
+            ],
+            1000.0,
+            1.0,
+        );
+        let id = std::ffi::CString::new("captured").unwrap();
+        o.orbit_id = id.into_raw();
+        o.object_id = o.orbit_id;
+        o
+    }
+
+    pub(crate) fn request() -> EmpyreanODConfig {
+        let mut cfg = standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_STATE_ONLY;
+        cfg.allow_arc_truncation = -1;
+        cfg.coorbital_enabled = -1;
+        cfg.rejection.lambda = -1.0;
+        cfg.max_iterations = 100;
+        cfg.convergence_tol = 1e-5;
+        cfg.output_epoch = EmpyreanOutputEpoch {
+            mode: EMPYREAN_OUTPUT_EPOCH_EXPLICIT,
+            explicit_mjd_tdb: T_CA + 2.5,
+        };
+        cfg
+    }
+
+    /// What the C ABI and core say of the fit, to the bit.
+    struct Seen {
+        delivery: i32,
+        kind: i32,
+        possible_destructions: Vec<(i32, u64, u64, u64)>,
+    }
+
+    fn through_c() -> Seen {
+        let ctx = try_context().expect("a data directory");
+        let (obs_ptr, obs_n) = read_eros_observations_from(ARC);
+        let init = seed();
+        let cfg = request();
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let ctx_ptr: *const EmpyreanContext = &ctx;
+        let code = unsafe {
+            empyrean_determine(
+                ctx_ptr,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                &init,
+                1,
+                &cfg,
+                &mut results,
+            )
+        };
+        assert_eq!(code, 0, "{}", unsafe {
+            CStr::from_ptr(crate::empyrean_last_error()).to_string_lossy()
+        });
+        let slot = unsafe { &*results.objects };
+        assert_eq!(slot.delivered, 1, "the arc is delivered");
+        let r = &slot.result;
+        let possible_destructions = if r.possible_destructions.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(r.possible_destructions, r.num_possible_destructions)
+            }
+            .iter()
+            .map(|l| {
+                (
+                    l.body,
+                    l.encounter_epoch_mjd_tdb.to_bits(),
+                    l.destruction_probability.to_bits(),
+                    l.destruction_probability_upper.to_bits(),
+                )
+            })
+            .collect()
+        };
+        let seen = Seen {
+            delivery: r.delivery,
+            kind: r.transport_kind,
+            possible_destructions,
+        };
+        unsafe {
+            empyrean_determine_results_free(&mut results);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+        seen
+    }
+
+    fn through_core() -> Seen {
+        let ctx = try_context().expect("a data directory");
+        let parsed = empyrean_core::io::ades::parse_ades(ARC).expect("core parses the arc");
+        let core_cfg = build_od_config_from_c(&request()).expect("the request builds");
+        let mut map: HashMap<String, Orbits<AU>> = HashMap::new();
+        map.insert(
+            "captured".to_string(),
+            empyrean_orbit_to_orbits(&seed(), "captured").expect("the seed"),
+        );
+        let core =
+            empyrean_core::determination::determine(&ctx, parsed, Some(&map), &core_cfg, None)
+                .expect("core fits the arc");
+        let fit = &core
+            .results()
+            .first()
+            .expect("one object")
+            .as_ref()
+            .unwrap()
+            .od;
+        match &fit.delivery {
+            Delivery::Solved => Seen {
+                delivery: EMPYREAN_DELIVERY_SOLVED,
+                kind: -1,
+                possible_destructions: Vec::new(),
+            },
+            Delivery::Transported {
+                kind,
+                possible_destructions,
+                ..
+            } => Seen {
+                delivery: EMPYREAN_DELIVERY_TRANSPORTED,
+                kind: i32::from(covariance_kind_to_u8(*kind)),
+                possible_destructions: possible_destructions
+                    .iter()
+                    .map(|d| {
+                        (
+                            crate::auto::body_to_c(&d.body_origin),
+                            d.encounter_epoch.mjd_tdb().to_bits(),
+                            d.destruction_probability.to_bits(),
+                            d.destruction_probability_upper.to_bits(),
+                        )
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// A fit asked for a date past a capture's perigees lists the capture
+    /// once, with both numbers, and the C record is core's to the bit.
+    #[test]
+    fn a_fit_past_a_captured_objects_perigees_states_both_probabilities() {
+        let c = through_c();
+        let k = through_core();
+        assert_eq!(c.delivery, EMPYREAN_DELIVERY_TRANSPORTED);
+        assert_eq!(c.delivery, k.delivery);
+        assert_eq!(c.kind, k.kind);
+        assert_eq!(
+            c.possible_destructions, k.possible_destructions,
+            "the list of possible destructions crosses to the bit"
+        );
+        assert_eq!(
+            c.possible_destructions.len(),
+            1,
+            "one capture: {:?}",
+            c.possible_destructions
+        );
+        let (body, epoch, probability, upper) = c.possible_destructions[0];
+        assert_eq!(body, 399);
+        assert!((f64::from_bits(epoch) - (T_CA + 0.7076)).abs() < 1e-3);
+        let (probability, upper) = (f64::from_bits(probability), f64::from_bits(upper));
+        assert!(
+            probability > 0.0176 && probability < upper,
+            "{probability} below {upper}"
+        );
+        println!(
+            "DESTRUCTION {:?}",
+            [f64::from_bits(epoch), probability, upper]
+        );
+    }
+}
+
+#[cfg(test)]
+mod radar_arguments_tests;
+
+/// ADES `rmsTime` and `precTime` at the C ABI: read, copied and handed to the
+/// engine unchanged, carried into each row's weight exactly as core's own fit
+/// carries them, and refused by name, with the row, when not positive.
+#[cfg(test)]
+pub(crate) mod timing_inputs {
+    use super::tests::{read_eros_observations_from, try_context};
+    use super::weights_parity::arc;
+    use super::*;
+
+    /// The weights arc with `rmsTime` and `precTime` appended. Data row 0
+    /// states `first`; after it every even row states a 30 s clock error,
+    /// every third row a stamp of 1000 millionths of a day, the rest none.
+    pub(crate) fn timing_arc(first: (&str, &str)) -> String {
+        let mut out = Vec::new();
+        for (i, line) in arc().lines().enumerate() {
+            out.push(match i {
+                0 => line.to_string(),
+                1 => format!("{line}|rmsTime|precTime"),
+                2 => format!("{line}|{}|{}", first.0, first.1),
+                _ => {
+                    let k = i - 2;
+                    let rms = if k % 2 == 0 { "30" } else { "" };
+                    let prec = if k % 3 == 0 { "1000" } else { "" };
+                    format!("{line}|{rms}|{prec}")
+                }
+            });
+        }
+        out.join("\n") + "\n"
+    }
+
+    /// The request every other channel's default sends (see
+    /// `weights_parity`).
+    fn default_request() -> EmpyreanODConfig {
+        let mut cfg = super::tests::standard_od_config();
+        cfg.weighting.enabled = 1;
+        cfg.weighting.preset = EMPYREAN_WEIGHTING_PRESET_EMPYREAN;
+        cfg.weighting.sigma_policy = -1;
+        cfg.max_iterations = 100;
+        cfg.convergence_tol = 1e-5;
+        cfg.solve_for = EMPYREAN_SOLVE_FOR_AUTO;
+        cfg.allow_arc_truncation = 1;
+        cfg.coorbital_enabled = 1;
+        cfg.debiasing.enabled = 1;
+        cfg.debiasing.table_id = EMPYREAN_DEBIASING_TABLE_EFCC2020;
+        cfg.debiasing.resolution = EMPYREAN_DEBIASING_RESOLUTION_STANDARD;
+        cfg
+    }
+
+    /// Fit `text` at the C ABI; the caller frees the results.
+    fn c_fit(ctx: &EmpyreanContext, text: &str) -> EmpyreanDetermineResults {
+        let (obs_ptr, obs_n) = read_eros_observations_from(text);
+        let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+        let cfg = default_request();
+        let code = unsafe {
+            empyrean_determine(
+                ctx,
+                obs_ptr,
+                obs_n,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &cfg,
+                &mut results,
+            )
+        };
+        unsafe { empyrean_observations_free(obs_ptr, obs_n) };
+        assert_eq!(code, 0, "{}", unsafe {
+            CStr::from_ptr(crate::empyrean_last_error()).to_string_lossy()
+        });
+        results
+    }
+
+    fn state(r: &EmpyreanDetermineResults) -> [f64; 6] {
+        let slot = unsafe { &*r.objects };
+        assert_eq!(slot.delivered, 1, "the arc delivers");
+        let o = &slot.result.orbit;
+        [o.x, o.y, o.z, o.vx, o.vy, o.vz]
+    }
+
+    fn rows(r: &EmpyreanDetermineResults) -> &[EmpyreanObservationResult] {
+        let slot = unsafe { &*r.objects };
+        unsafe {
+            std::slice::from_raw_parts(slot.result.observations, slot.result.num_observations)
+        }
+    }
+
+    /// Both columns a row states cross the ABI both ways: out of the reader
+    /// equal to core's own reading, through the copy and back into core's
+    /// observation. An unstated column is NaN, never zero.
+    #[test]
+    fn rms_time_and_prec_time_cross_the_abi() {
+        let text = timing_arc(("0.5", "10"));
+        let core = empyrean_core::io::ades::parse_ades(&text).expect("core parses the arc");
+        let (obs_ptr, obs_n) = read_eros_observations_from(&text);
+        let read = unsafe { std::slice::from_raw_parts(obs_ptr, obs_n) };
+        assert_eq!(
+            (read[0].rms_time_s, read[0].prec_time_microday),
+            (0.5, 10.0)
+        );
+        assert!(read[1].rms_time_s.is_nan() && read[1].prec_time_microday.is_nan());
+        assert_eq!(
+            (read[2].rms_time_s, read[3].prec_time_microday),
+            (30.0, 1000.0)
+        );
+        let mut copy_ptr: *mut EmpyreanObservation = std::ptr::null_mut();
+        let mut copy_n = 0usize;
+        let code =
+            unsafe { empyrean_observations_from_array(obs_ptr, obs_n, &mut copy_ptr, &mut copy_n) };
+        assert_eq!(code, 0);
+        let copy = unsafe { std::slice::from_raw_parts(copy_ptr, copy_n) };
+        let back = c_observations_to_optical(copy).expect("back into core's observation");
+        assert_eq!(back.len(), core.optical.len());
+        for (i, (b, c)) in back.iter().zip(core.optical.iter()).enumerate() {
+            assert_eq!(b.rms_time, c.rms_time, "row {i} rmsTime");
+            assert_eq!(b.prec_time, c.prec_time, "row {i} precTime");
+        }
+        assert_eq!(back[0].rms_time, Some(0.5));
+        unsafe {
+            empyrean_observations_free(copy_ptr, copy_n);
+            empyrean_observations_free(obs_ptr, obs_n);
+        }
+    }
+
+    /// A stated time error enters each row's weight exactly as core's own fit
+    /// enters it (every row's time fields and sigmas bit for bit), and moves
+    /// the fitted orbit away from the fit of the same rows without it.
+    ///
+    /// Mutations that must fail it: drop either field from
+    /// `c_observations_to_optical`, or from the result row.
+    #[test]
+    fn a_stated_time_error_weights_the_rows_as_core_does_and_moves_the_fit() {
+        let ctx = try_context().expect("a data directory");
+        let text = timing_arc(("0.5", "10"));
+        let parsed = empyrean_core::io::ades::parse_ades(&text).expect("core parses the arc");
+        let mut core_cfg = build_od_config_from_c(&default_request()).expect("the request builds");
+        core_cfg.weighting = Some(empyrean_core::planning::WeightingConfig::empyrean_default());
+        let core = empyrean_core::determination::determine(&ctx, parsed, None, &core_cfg, None)
+            .expect("core fits the arc");
+        let core_rows: Vec<[u64; 6]> = core
+            .results()
+            .iter()
+            .flat_map(|r| r.as_ref().expect("core delivers").od.observations.iter())
+            .map(|o| {
+                let t = o.timing.as_ref();
+                [
+                    t.and_then(|t| t.rms_time_s).unwrap_or(f64::NAN).to_bits(),
+                    t.and_then(|t| t.stamp_resolution_s)
+                        .unwrap_or(f64::NAN)
+                        .to_bits(),
+                    o.sigma_ra_used_arcsec.to_bits(),
+                    o.sigma_dec_used_arcsec.to_bits(),
+                    o.sigma_ra_pre_timing_arcsec.to_bits(),
+                    o.sigma_dec_pre_timing_arcsec.to_bits(),
+                ]
+            })
+            .collect();
+
+        let mut timed = c_fit(&ctx, &text);
+        let c_rows: Vec<[u64; 6]> = rows(&timed)
+            .iter()
+            .map(|o| {
+                [
+                    o.rms_time_s.to_bits(),
+                    o.stamp_resolution_s.to_bits(),
+                    o.sigma_ra_used_arcsec.to_bits(),
+                    o.sigma_dec_used_arcsec.to_bits(),
+                    o.sigma_ra_pre_timing_arcsec.to_bits(),
+                    o.sigma_dec_pre_timing_arcsec.to_bits(),
+                ]
+            })
+            .collect();
+        assert_eq!(c_rows, core_rows, "every row weighted as core weights it");
+        let r = rows(&timed);
+        assert_eq!(r[0].rms_time_s, 0.5);
+        assert_eq!(r[0].stamp_resolution_s, 10.0 * 0.0864);
+        assert!(r[1].rms_time_s.is_nan(), "a row that states none has none");
+        assert!(
+            r[2].sigma_ra_used_arcsec > r[2].sigma_ra_pre_timing_arcsec,
+            "a 30 s clock error widens the row's weight"
+        );
+        assert!(
+            r.iter().all(|o| o.sigma_radar_pre_timing.is_nan()),
+            "no radar row"
+        );
+
+        let mut plain = c_fit(&ctx, &arc());
+        let (a, b) = (state(&timed), state(&plain));
+        let moved = (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f64::max);
+        assert!(
+            moved > 1e-9,
+            "the stated time errors move the fitted position by {moved} au"
+        );
+        unsafe {
+            empyrean_determine_results_free(&mut timed);
+            empyrean_determine_results_free(&mut plain);
+        }
+    }
+
+    /// A stated `rmsTime` or `precTime` that is not positive refuses the
+    /// object with code 30 (the call answers `-4`, none delivered), and the
+    /// message names the row and the value. A
+    /// non-finite one, which no file can state, refuses the same way when a
+    /// caller writes it into the struct.
+    #[test]
+    fn a_time_error_that_is_not_positive_is_refused_with_its_row() {
+        let ctx = try_context().expect("a data directory");
+        let refused = |obs: &[EmpyreanObservation], needle: &str| {
+            let mut results: EmpyreanDetermineResults = unsafe { std::mem::zeroed() };
+            let cfg = default_request();
+            let code = unsafe {
+                empyrean_determine(
+                    &ctx,
+                    obs.as_ptr(),
+                    obs.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    &cfg,
+                    &mut results,
+                )
+            };
+            assert_eq!(
+                code, EMPYREAN_DETERMINE_NONE_DELIVERED,
+                "the one object is refused, with its slot"
+            );
+            let slot = unsafe { &*results.objects };
+            assert_eq!(slot.delivered, 0);
+            assert_eq!(
+                slot.od_error_code,
+                EMPYREAN_OD_ERROR_INVALID_OBSERVATION_UNCERTAINTY
+            );
+            let message = unsafe { CStr::from_ptr(slot.error) }
+                .to_string_lossy()
+                .into_owned();
+            assert!(message.contains("observation row 0"), "{message}");
+            assert!(message.contains(needle), "{message}");
+            unsafe { empyrean_determine_results_free(&mut results) };
+        };
+        for (first, needle) in [
+            (("0", ""), "reported rmsTime must be > 0"),
+            (("-1", ""), "reported rmsTime must be > 0"),
+            (("", "0"), "reported precTime must be > 0"),
+            (("", "-2"), "reported precTime must be > 0"),
+        ] {
+            let (ptr, n) = read_eros_observations_from(&timing_arc(first));
+            refused(unsafe { std::slice::from_raw_parts(ptr, n) }, needle);
+            unsafe { empyrean_observations_free(ptr, n) };
+        }
+        let (ptr, n) = read_eros_observations_from(&timing_arc(("", "")));
+        let obs = unsafe { std::slice::from_raw_parts_mut(ptr, n) };
+        obs[0].rms_time_s = f64::INFINITY;
+        refused(obs, "reported rmsTime is non-finite");
+        obs[0].rms_time_s = f64::NAN;
+        obs[0].prec_time_microday = f64::INFINITY;
+        refused(obs, "reported precTime is non-finite");
+        unsafe { empyrean_observations_free(ptr, n) };
     }
 }

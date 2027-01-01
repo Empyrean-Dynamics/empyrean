@@ -6,7 +6,7 @@ Three things are proven end to end (Python dict → PyO3 → Rust wrapper → C 
 * the config serializes ``band_conversions`` onto the wire only when supplied,
   so the default leaves the fit on the MPC Magnitude Bands table;
 * with the default table, each converted band's ``offset_applied`` reports the
-  MPC value (spot-checked against the pinned table) — the audit trail;
+  MPC value (spot-checked against the pinned table), the audit trail;
 * a supplied entry replaces a band's offset and ``offset_applied`` reports the
   supplied value, so a supplied conversion enters the fit.
 
@@ -35,7 +35,7 @@ _MPC = {"r": 0.23, "R": 0.4, "V": 0.0, "G": 0.28, "w": 0.16, "Ao": 0.33, "Ac": -
 @pytest.fixture(scope="module")
 def apophis_observations():
     if not APOPHIS.exists():
-        pytest.skip(f"missing fixture: {APOPHIS}")
+        pytest.fail(f"missing fixture: {APOPHIS}", pytrace=False)
     optical, _radar = read_ades(APOPHIS)
     return optical
 
@@ -86,6 +86,6 @@ def test_supplied_entry_enters_the_fit_and_offset_applied_reports_it(
     assert supplied_bands["r"] == pytest.approx(0.50, abs=1e-12), (
         f"supplied r offset did not enter the fit: offset_applied = {supplied_bands['r']}"
     )
-    # The other bands are untouched — a supplied entry replaces one code, not
+    # The other bands are untouched: a supplied entry replaces one code, not
     # the whole table.
     assert supplied_bands.get("V", 0.0) == pytest.approx(0.0, abs=1e-12)

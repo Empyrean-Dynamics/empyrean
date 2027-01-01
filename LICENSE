@@ -20,7 +20,7 @@ component:
     not be redistributed, modified, reverse-engineered, decompiled,
     or disassembled.
 
-Copyright (c) 2024-2026 Joachim Moeyens. All rights reserved.
+Copyright (c) 2024-2027 Joachim Moeyens. All rights reserved.
 
 
 ===============================================================================
@@ -29,7 +29,7 @@ SECTION A — Source-code license: BSD 3-Clause
 
 BSD 3-Clause License
 
-Copyright (c) 2024-2026 Joachim Moeyens.
+Copyright (c) 2024-2027 Joachim Moeyens.
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -65,7 +65,7 @@ SECTION B — Binary-distribution license: Empyrean Binary License
 
 EMPYREAN BINARY LICENSE
 
-Copyright (c) 2024-2026 Joachim Moeyens.
+Copyright (c) 2024-2027 Joachim Moeyens.
 All rights reserved.
 
 This license governs use of the pre-compiled binary components of empyrean,

@@ -5,10 +5,37 @@ use crate::coordinate::{CoordinateState, Frame, Origin, Representation};
 use crate::error::{Error, Result};
 use crate::io::OrbitBatch;
 use crate::orbit::{Orbit, orbits_to_ffi};
+use crate::warnings::{PropagationWarning, read_warnings};
+
+/// The engine's coordinate transform: the transformed states beside the typed
+/// warnings the transform raised.
+///
+/// The carrier-less coordinate transform raises none today (no uncertainty
+/// rides a bare coordinate); the channel is delivered as the engine publishes
+/// it, so a warning the engine adds later reaches the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformedCoordinates {
+    /// The transformed states, in input order.
+    pub coordinates: Vec<CoordinateState>,
+    /// The typed warnings the transform raised, in the engine's order.
+    pub warnings: Vec<PropagationWarning>,
+}
+
+/// The engine's orbit transform: the transformed orbits beside the typed
+/// warnings the transform raised (a covariance carried through a singular
+/// map, say).
+#[derive(Debug, Clone)]
+pub struct TransformResult {
+    /// The transformed orbits, each with its joint transported and its
+    /// identifiers preserved, in input order.
+    pub orbits: OrbitBatch,
+    /// The typed warnings the transform raised, in the engine's order.
+    pub warnings: Vec<PropagationWarning>,
+}
 
 impl Context {
-    /// Transform a batch of **orbits** — coordinate state plus its packed
-    /// joint covariance — to a different representation, frame, and/or origin.
+    /// Transform a batch of **orbits** (coordinate state plus its packed
+    /// joint covariance) to a different representation, frame, and/or origin.
     ///
     /// Each orbit's covariance is transported through the \\(6 \times 6\\)
     /// Jacobian of the transformation. This is the entry point for moving a
@@ -20,9 +47,10 @@ impl Context {
     /// ([`PushError::TransformCovarianceUnsupported`](crate::PushError::TransformCovarianceUnsupported),
     /// which names this method).
     ///
-    /// The returned [`OrbitBatch`] carries each transformed orbit with its
-    /// joint transported and its identifiers preserved. An empty slice yields
-    /// an empty batch and touches nothing.
+    /// The returned [`TransformResult`] carries the [`OrbitBatch`] of
+    /// transformed orbits, each with its joint transported and its identifiers
+    /// preserved, beside the typed warnings the transform raised. An empty
+    /// slice yields an empty batch and no warnings, and touches nothing.
     ///
     /// # Errors
     ///
@@ -36,9 +64,12 @@ impl Context {
         target_rep: Representation,
         target_frame: Frame,
         target_origin: Origin,
-    ) -> Result<OrbitBatch> {
+    ) -> Result<TransformResult> {
         if orbits.is_empty() {
-            return OrbitBatch::new(Vec::new(), Vec::new(), Vec::new());
+            return Ok(TransformResult {
+                orbits: OrbitBatch::new(Vec::new(), Vec::new(), Vec::new())?,
+                warnings: Vec::new(),
+            });
         }
         // `_keep` owns the heap storage each input `EmpyreanOrbit` borrows
         // (ids, thrust arrays, the packed-joint triangle); it must outlive the
@@ -50,6 +81,8 @@ impl Context {
             object_ids: std::ptr::null_mut(),
             num_orbits: 0,
         };
+        let mut warnings_ptr: *mut empyrean_sys::EmpyreanPropagationWarning = std::ptr::null_mut();
+        let mut num_warnings: usize = 0;
         let code = unsafe {
             empyrean_sys::empyrean_transform_orbits(
                 self.as_raw(),
@@ -59,16 +92,23 @@ impl Context {
                 target_frame as i32,
                 target_origin.naif_id(),
                 &mut out,
+                &mut warnings_ptr,
+                &mut num_warnings,
             )
         };
         if code != 0 {
             return Err(Error::capture(code));
         }
         // Copy out into owned Rust values, then release the library-owned
-        // batch before returning.
+        // batch and warnings before returning.
         let batch = crate::io::orbits::ffi_batch_to_owned(&out);
         unsafe { empyrean_sys::empyrean_orbits_batch_free(&mut out) };
-        batch
+        let warnings = read_warnings(warnings_ptr, num_warnings, crate::TimeScale::TDB);
+        unsafe { empyrean_sys::empyrean_propagation_warnings_free(warnings_ptr, num_warnings) };
+        Ok(TransformResult {
+            orbits: batch?,
+            warnings: warnings?,
+        })
     }
 
     /// Transform a **batch** of coordinate states to a different
@@ -76,16 +116,19 @@ impl Context {
     ///
     /// The batched form carries the main name; the unit of work is
     /// [`transform_coordinates_single`](Self::transform_coordinates_single).
-    /// Element `i` of the returned `Vec` is **bit-identical** to that
-    /// method applied to `states[i]` with the same target arguments, so
-    /// batching is a scheduling choice and never a numerical one. An
-    /// empty slice yields an empty `Vec` and touches nothing.
+    /// Element `i` of the returned
+    /// [`coordinates`](TransformedCoordinates::coordinates) is
+    /// **bit-identical** to that method applied to `states[i]` with the same
+    /// target arguments, so batching is a scheduling choice and never a
+    /// numerical one. The typed warnings the transform raised ride
+    /// [`warnings`](TransformedCoordinates::warnings). An empty slice yields
+    /// an empty result and touches nothing.
     ///
     /// Reach for this whenever more than one state is going to the same
     /// target basis. Two costs in the transform pipeline do not depend on
-    /// the individual state — gravitational-parameter resolution (keyed
-    /// on the origin) and the origin shift (keyed on `(from, to, epoch)`)
-    /// — and the engine pays each once per distinct key rather than once
+    /// the individual state: gravitational-parameter resolution (keyed
+    /// on the origin) and the origin shift (keyed on `(from, to, epoch)`),
+    /// and the engine pays each once per distinct key rather than once
     /// per state, so a catalogue snapshot or a sigma-point cloud sharing
     /// an epoch reuses one shift.
     ///
@@ -94,7 +137,7 @@ impl Context {
     /// [`transform_coordinates_single`](Self::transform_coordinates_single)
     /// on the same context hits them too. Measured against such a loop
     /// the batch is ~17% faster from a thousand states up and
-    /// indistinguishable at one — what it saves is the per-call boundary
+    /// indistinguishable at one; what it saves is the per-call boundary
     /// crossing, not the shift. Prefer it for the shape (one call, one
     /// error, one index) rather than for a large speedup. A batch that
     /// reuses nothing costs the same as the equivalent single-state loop
@@ -115,9 +158,12 @@ impl Context {
         target_rep: Representation,
         target_frame: Frame,
         target_origin: Origin,
-    ) -> Result<Vec<CoordinateState>> {
+    ) -> Result<TransformedCoordinates> {
         if states.is_empty() {
-            return Ok(Vec::new());
+            return Ok(TransformedCoordinates {
+                coordinates: Vec::new(),
+                warnings: Vec::new(),
+            });
         }
         let inputs: Vec<empyrean_sys::CoordinateState> = states
             .iter()
@@ -130,6 +176,8 @@ impl Context {
         let mut outputs: Vec<empyrean_sys::CoordinateState> =
             (0..states.len()).map(|_| Default::default()).collect();
 
+        let mut warnings_ptr: *mut empyrean_sys::EmpyreanPropagationWarning = std::ptr::null_mut();
+        let mut num_warnings: usize = 0;
         let code = unsafe {
             empyrean_sys::empyrean_transform_coordinates(
                 self.as_raw(),
@@ -139,19 +187,27 @@ impl Context {
                 target_frame as i32,
                 target_origin.naif_id(),
                 outputs.as_mut_ptr(),
+                &mut warnings_ptr,
+                &mut num_warnings,
             )
         };
         if code != 0 {
             return Err(Error::capture(code));
         }
-        outputs
+        let warnings = read_warnings(warnings_ptr, num_warnings, crate::TimeScale::TDB);
+        unsafe { empyrean_sys::empyrean_propagation_warnings_free(warnings_ptr, num_warnings) };
+        let coordinates = outputs
             .iter()
             .enumerate()
             .map(|(i, o)| {
                 CoordinateState::from_ffi(o)
                     .map_err(|e| Error::invalid_input(format!("batch element {i}: {e}")))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(TransformedCoordinates {
+            coordinates,
+            warnings: warnings?,
+        })
     }
 
     /// Transform **one** coordinate state to a different representation,
@@ -239,6 +295,7 @@ mod tests {
             functional: JointFunctional::State,
             provenance: JointProvenance::Derived,
             asserted_source: None,
+            expansion_index: None,
         };
         Orbit::new(CoordinateState::cartesian(
             crate::Epoch::from_mjd_tdb(59000.0),
@@ -252,14 +309,13 @@ mod tests {
 
     /// `transform_orbits` carries the joint through the Jacobian, and a
     /// Cartesian → Keplerian → Cartesian round trip recovers both the state and
-    /// the joint's state block to the C test's band (≤1e-6 rel — a band, not
+    /// the joint's state block to the C test's band (≤1e-6 rel; a band, not
     /// bit-identical, because the transform is a Jacobian congruence, not a
     /// copy).
     #[test]
     fn transform_orbits_round_trips_state_and_joint() {
         let Some(ctx) = try_context() else {
-            eprintln!("skipping transform_orbits_round_trips_state_and_joint: no data dir");
-            return;
+            panic!("cannot run transform_orbits_round_trips_state_and_joint: no data dir");
         };
         let o = cartesian_orbit_with_joint();
         let kep = ctx
@@ -272,14 +328,15 @@ mod tests {
             .expect("Cartesian → Keplerian");
         let back = ctx
             .transform_orbits(
-                &kep.orbits,
+                &kep.orbits.orbits,
                 Representation::Cartesian,
                 Frame::EclipticJ2000,
                 Origin::Sun,
             )
             .expect("Keplerian → Cartesian");
-        assert_eq!(back.orbits.len(), 1);
-        let rt = &back.orbits[0];
+        assert!(kep.warnings.is_empty() && back.warnings.is_empty());
+        assert_eq!(back.orbits.orbits.len(), 1);
+        let rt = &back.orbits.orbits[0];
         for (i, (a, b)) in rt.state.elements.iter().zip(o.state.elements).enumerate() {
             let rel = (a - b).abs() / (a.abs() + b.abs()).max(1e-30);
             assert!(rel <= 1e-6, "state[{i}] round trip rel err {rel:e}");
@@ -300,6 +357,68 @@ mod tests {
         }
     }
 
+    /// `transform_orbits` hands each orbit back under the ids it went in with,
+    /// through every target representation and origin: both ids, an object id
+    /// alone, and neither. An orbit with no `orbit_id` is named by its
+    /// position, and one with no `object_id` has none.
+    #[test]
+    fn transform_orbits_keeps_each_orbits_ids() {
+        let Some(ctx) = try_context() else {
+            panic!("cannot run transform_orbits_keeps_each_orbits_ids: no data dir");
+        };
+        let state = |x: f64| {
+            CoordinateState::cartesian(
+                crate::Epoch::from_mjd_tdb(59000.0),
+                [x, 0.3, 0.1, -0.004, 0.013, 0.001],
+                Frame::EclipticJ2000,
+                Origin::Sun,
+            )
+        };
+        let orbits = vec![
+            Orbit::new(state(1.2))
+                .with_orbit_id("2004 MN4#1")
+                .with_object_id("99942"),
+            Orbit::new(state(1.3)).with_object_id("433"),
+            Orbit::new(state(1.4)),
+        ];
+        let want_orbit_ids = ["2004 MN4#1", "orbit_1", "orbit_2"];
+        let want_object_ids = [Some("99942"), Some("433"), None];
+        for rep in [
+            Representation::Cartesian,
+            Representation::Keplerian,
+            Representation::Cometary,
+            Representation::Spherical,
+        ] {
+            for frame in [Frame::ICRF, Frame::EclipticJ2000] {
+                for origin in [Origin::Sun, Origin::Earth] {
+                    let out = ctx
+                        .transform_orbits(&orbits, rep, frame, origin)
+                        .unwrap_or_else(|e| panic!("{rep:?} {frame:?} {origin:?}: {e}"));
+                    let batch = &out.orbits;
+                    let label = format!("{rep:?} {frame:?} {origin:?}");
+                    assert_eq!(batch.orbit_ids, want_orbit_ids, "{label}: batch orbit ids");
+                    let got_objects: Vec<Option<&str>> =
+                        batch.object_ids.iter().map(|o| o.as_deref()).collect();
+                    assert_eq!(got_objects, want_object_ids, "{label}: batch object ids");
+                    // The orbits taken out of the batch carry the same ids.
+                    let on_orbit: Vec<Option<&str>> = batch
+                        .orbits
+                        .iter()
+                        .map(|o| o.object_id.as_deref())
+                        .collect();
+                    assert_eq!(on_orbit, want_object_ids, "{label}: object id on the orbit");
+                    let on_orbit: Vec<Option<&str>> =
+                        batch.orbits.iter().map(|o| o.orbit_id.as_deref()).collect();
+                    assert_eq!(
+                        on_orbit,
+                        want_orbit_ids.map(Some).to_vec(),
+                        "{label}: orbit id on the orbit"
+                    );
+                }
+            }
+        }
+    }
+
     /// The state-only transform refuses a covariance-bearing state by name
     /// rather than dropping its covariance: the C ABI returns −50 and the
     /// wrapper classifies it as
@@ -308,10 +427,9 @@ mod tests {
     #[test]
     fn transform_coordinates_refuses_a_covariance_bearing_state() {
         let Some(ctx) = try_context() else {
-            eprintln!(
-                "skipping transform_coordinates_refuses_a_covariance_bearing_state: no data dir"
+            panic!(
+                "cannot run transform_coordinates_refuses_a_covariance_bearing_state: no data dir"
             );
-            return;
         };
         let state = CoordinateState::cartesian(
             crate::Epoch::from_mjd_tdb(59000.0),

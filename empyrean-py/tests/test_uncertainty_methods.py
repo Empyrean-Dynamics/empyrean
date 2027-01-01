@@ -7,11 +7,10 @@ two failed *differently*:
 
 * ``propagate`` eager-rejected ``SIGMA_POINT`` / ``MONTE_CARLO`` with a
   raw ``RuntimeError`` leaking enum ints, and discarded the sampling
-  params (``sigma_n_sigma`` / ``sigma_samples_per_plane`` /
-  ``mc_n_samples`` / ``mc_seed``) it received.
+  params (``mc_n_samples`` / ``mc_seed``) it received.
 * ``generate_ephemeris`` *silently ignored* the requested method for all
   five values, always running the default (first-order) covariance
-  transport — a hidden quality degradation.
+  transport, a hidden quality degradation.
 
 No test exercised either path, which is exactly why the bug shipped. This
 module is the differential coverage that pins the fixed behavior:
@@ -21,7 +20,7 @@ module is the differential coverage that pins the fixed behavior:
   linear first-order one.
 * ``propagate(MONTE_CARLO)`` runs and reports the Monte-Carlo impact
   probability (seed-reproducibly), and since villeneuve 1.25.0
-  (bd empyrean-z28n8) also publishes the per-epoch ensemble covariance —
+  also publishes the per-epoch ensemble covariance,
   the centered sample second moment about the ensemble mean, tagged
   ``monte_carlo`` with the run's seed. Two absences stay honest: an
   ensemble below the 7-draw rank floor publishes nothing (n draws give
@@ -31,8 +30,8 @@ module is the differential coverage that pins the fixed behavior:
 * ``generate_ephemeris`` HONORS the sampling methods since villeneuve
   1.25.0 (bd empyrean-848gm.1): the member set flies through the
   generation pipeline and the row covariance is the ensemble's sky
-  moment — numerically distinct from the first-order projection, seed-
-  reproducible for Monte Carlo — and what the engine does not deliver
+  moment, numerically distinct from the first-order projection, seed-
+  reproducible for Monte Carlo, and what the engine does not deliver
   (a non-canonical sigma knob, fewer than 8 draws) comes back as the
   engine's own typed refusal naming the method, never as a silent
   downgrade. The wrapper adds no gate of its own on this seam, so it is
@@ -51,11 +50,12 @@ from empyrean.orbits.orbits import CartesianOrbits
 from empyrean.propagation.events import EventConfig
 
 _EPOCH_MJD_TDB = 61000.0
+_FLYBY_EPOCH_MJD_TDB = 60000.0
 
 
 def _orbit_with_covariance() -> CartesianOrbits:
     """A self-contained, network-free heliocentric orbit with a finite
-    state covariance — enough to exercise the covariance-propagation
+    state covariance, enough to exercise the covariance-propagation
     path without querying SBDB/MPC."""
     cov = np.zeros((1, 6, 6))
     for k, d in enumerate([1e-12, 1e-12, 1e-12, 1e-16, 1e-16, 1e-16]):
@@ -95,7 +95,7 @@ def times() -> Epochs:
 
 
 # ══════════════════════════════════════════════════════════════════
-#  propagate — SIGMA_POINT
+#  propagate: SIGMA_POINT
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -103,7 +103,7 @@ def test_propagate_sigma_point_covariance_differs_from_first_order(
     orbit: CartesianOrbits, times: Epochs
 ) -> None:
     """``SIGMA_POINT`` must produce a genuine, provenance-tagged sample
-    covariance that differs from the linear first-order one — not a
+    covariance that differs from the linear first-order one, not a
     silently-substituted copy of it (the silent-ignore failure mode).
     """
     res_fo = empyrean.propagate(
@@ -130,33 +130,32 @@ def test_propagate_sigma_point_covariance_differs_from_first_order(
     # mapping (a "does it run" test would pass even under the silent-ignore
     # bug, so assert an actual numerical difference).
     assert not np.array_equal(m_sp, m_fo), (
-        "sigma-point covariance is bit-identical to first-order — the method was ignored"
+        "sigma-point covariance is bit-identical to first-order: the method was ignored"
     )
 
 
 def test_propagate_sigma_point_honors_dataclass(orbit: CartesianOrbits, times: Epochs) -> None:
     """The ``SigmaPoint`` dataclass (default params) reaches the engine
     and produces a sigma-point covariance, not a downgraded first-order
-    one — the wire-dict serialization of the dataclass is lossy, so this
+    one; the wire-dict serialization of the dataclass is lossy, so this
     guards the flat-arg authority."""
     res = empyrean.propagate(orbit, times, uncertainty_method=SigmaPoint(), tagged_covariance=True)
     assert set(res.tagged_covariance.kind.to_pylist()) == {"sigma_point"}
 
 
-def test_propagate_sigma_point_non_default_params_raise(
-    orbit: CartesianOrbits, times: Epochs
-) -> None:
-    """Non-default sigma-point params are passed through unchanged and
-    rejected LOUDLY by the engine (the canonical 2N+1 construction is
-    parameter-free) — the wrapper must not silently clamp them to the
-    defaults, which would fabricate a covariance the caller did not ask
-    for."""
-    with pytest.raises(RuntimeError, match=r"[Ss]igma-point construction"):
-        empyrean.propagate(orbit, times, uncertainty_method=SigmaPoint(n_sigma=2.0))
+def test_sigma_point_takes_no_parameters() -> None:
+    """The canonical 2N+1 construction is parameter-free, so a non-default
+    ``n_sigma`` or ``samples_per_plane`` is refused when the spec is built,
+    never clamped to the default (which would deliver a covariance the caller
+    did not ask for)."""
+    with pytest.raises(TypeError):
+        SigmaPoint(n_sigma=2.0)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        SigmaPoint(samples_per_plane=4)  # type: ignore[call-arg]
 
 
 # ══════════════════════════════════════════════════════════════════
-#  propagate — MONTE_CARLO
+#  propagate: MONTE_CARLO
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -168,7 +167,7 @@ def test_propagate_monte_carlo_publishes_the_ensemble_covariance(
     ``monte_carlo`` and carrying the seed that produced it.
 
     It must agree with the first-order covariance to sampling noise on
-    this mildly nonlinear arc — the cross-check that separates a real
+    this mildly nonlinear arc, the cross-check that separates a real
     ensemble moment from a mislabelled linear readback. The relative
     standard error of a sampled sigma at n = 256 is ~4.4%; the band below
     is villeneuve's own, wide enough to absorb that plus genuine
@@ -188,13 +187,13 @@ def test_propagate_monte_carlo_publishes_the_ensemble_covariance(
 
     m_mc = res_mc.states.coordinates.covariance.to_matrix()
     assert np.isfinite(m_mc).all(), (
-        "MONTE_CARLO published no state covariance — the ensemble moment is the "
+        "MONTE_CARLO published no state covariance; the ensemble moment is the "
         "deliverable of this path since villeneuve 1.25.0"
     )
     # A covariance is a second moment: its diagonal cannot be negative.
     assert (np.diagonal(m_mc, axis1=1, axis2=2) > 0.0).all()
 
-    # The rows say which construction produced them, and name the seed —
+    # The rows say which construction produced them, and name the seed,
     # without both, a sampled covariance is indistinguishable from a
     # linear one and cannot be reproduced.
     assert set(res_mc.tagged_covariance.kind.to_pylist()) == {"monte_carlo"}
@@ -204,7 +203,7 @@ def test_propagate_monte_carlo_publishes_the_ensemble_covariance(
     pos_sigma = lambda m: np.sqrt(m[:, 0, 0] + m[:, 1, 1] + m[:, 2, 2])  # noqa: E731
     ratio = pos_sigma(m_mc) / pos_sigma(m_fo)
     assert np.all((ratio > 0.8) & (ratio < 1.25)), (
-        f"MC ensemble sigma vs first-order — ratios {ratio} outside the sampling-noise band"
+        f"MC ensemble sigma vs first-order: ratios {ratio} outside the sampling-noise band"
     )
 
     # Entrywise, under the correlation normalization |a−b| / √(b_ii·b_jj).
@@ -213,7 +212,7 @@ def test_propagate_monte_carlo_publishes_the_ensemble_covariance(
     # velocity block, or a truncation slip moves OFF-DIAGONAL structure
     # while leaving the position trace almost untouched. Single-entry
     # sampling noise is ~1/√n ≈ 6.3% at n = 256, but the worst of 36
-    # correlated entries runs 3–4× that — measured 0.229 here on the
+    # correlated entries runs 3-4× that, measured 0.229 here on the
     # frozen seed, and villeneuve measures 0.223 on its own. The 0.4 bar
     # is villeneuve's, sitting above the extreme-value band and many
     # orders below what a basis error produces.
@@ -222,7 +221,7 @@ def test_propagate_monte_carlo_publishes_the_ensemble_covariance(
     )
     worst = float(np.abs((m_mc - m_fo) / denom).max())
     assert worst < 0.4, (
-        f"MC vs first-order entrywise gap {worst:.3f} past the n = 256 sampling budget — "
+        f"MC vs first-order entrywise gap {worst:.3f} past the n = 256 sampling budget, "
         "a scalar sigma ratio would not have caught this"
     )
 
@@ -251,7 +250,7 @@ def test_propagate_monte_carlo_below_the_rank_floor_publishes_nothing(
         res = empyrean.propagate(orbit, times, uncertainty_method=MonteCarlo(n_samples=n, seed=3))
         m = res.states.coordinates.covariance.to_matrix()
         assert np.isnan(m).all(), (
-            f"n = {n} is below the rank floor — a published covariance here would be "
+            f"n = {n} is below the rank floor; a published covariance here would be "
             "rank-deficient by construction"
         )
 
@@ -271,7 +270,7 @@ def test_propagate_monte_carlo_without_a_seed_publishes_no_seed(
 
     ``MonteCarlo(seed=None)`` draws from system entropy, so the ensemble
     is not reproducible by construction and there is no seed to report.
-    The seed column is null rather than ``0`` — zero is a real,
+    The seed column is null rather than ``0``; zero is a real,
     reproducible seed, and reporting it would offer a reproducibility the
     run cannot deliver. This is the Python end of the C ABI's
     ``has_mc_seed`` presence flag: ``kind == monte_carlo`` does not imply
@@ -287,44 +286,41 @@ def test_propagate_monte_carlo_without_a_seed_publishes_no_seed(
     assert np.isfinite(m).all(), "an entropy-seeded run still publishes its ensemble covariance"
     assert set(res.tagged_covariance.kind.to_pylist()) == {"monte_carlo"}
     assert set(res.tagged_covariance.mc_seed.to_pylist()) == {None}, (
-        "an entropy-seeded ensemble has no seed to report — null, never 0"
+        "an entropy-seeded ensemble has no seed to report: null, never 0"
     )
 
 
 def _earth_approaching_orbit() -> CartesianOrbits:
-    """A network-free Earth-approaching orbit that reliably produces a
-    close approach (and, with a broad covariance, a partial Monte-Carlo
-    impact probability). Built by co-moving with Earth's geocenter state
-    at ``_EPOCH_MJD_TDB`` plus a small offset + closing velocity.
+    """A hyperbolic Earth flyby, hardcoded, that produces a close approach and,
+    with a broad covariance, a partial Monte-Carlo impact probability.
+
+    Earth-centred, ecliptic J2000, MJD 60000.0 TDB: 0.01 au (1.5e6 km) out along
+    -x, closing along +x at 2.9e-3 au/day (5.0 km/s, far above the 0.7 km/s
+    escape speed there), with an impact parameter of 1.043e-4 au (15,600 km),
+    the grazing value for a hit given Earth's gravitational focusing. A position
+    sigma of 2e-5 au (3,000 km) straddles that edge. Measured through the
+    distribution: ip_mc 0.336 (seed 7) and 0.359 (seed 13) over 256 samples.
+
+    Old fixture: a state co-moving with Earth's geocenter plus a small offset,
+    which is a bound geocentric orbit, not a flyby; on this engine the Monte
+    Carlo ensemble horizon is refused for it and no possible-impact rows form.
     """
     empyrean.initialize()
-    dt = 0.02
-    r0 = np.asarray(
-        empyrean.get_observer_states(
-            ["500"], Epochs.from_mjd(np.array([_EPOCH_MJD_TDB]), scale="tdb")
-        ).coordinates.r[0]
-    )
-    r1 = np.asarray(
-        empyrean.get_observer_states(
-            ["500"], Epochs.from_mjd(np.array([_EPOCH_MJD_TDB + dt]), scale="tdb")
-        ).coordinates.r[0]
-    )
-    v = (r1 - r0) / dt  # finite-difference Earth velocity (ICRF, SSB origin)
     return CartesianOrbits.from_kwargs(
         orbit_id=["imp"],
         object_id=["imp"],
         coordinates=CartesianCoordinates.from_kwargs(
-            epochs=Epochs.from_kwargs(mjd=np.array([_EPOCH_MJD_TDB]), scale="tdb"),
-            x=[r0[0] + 0.0015],
-            y=[r0[1]],
-            z=[r0[2]],
-            vx=[v[0]],
-            vy=[v[1] - 3.0e-4],
-            vz=[v[2]],
-            frame="icrf",
-            origin=["SSB"],
+            epochs=Epochs.from_kwargs(mjd=np.array([_FLYBY_EPOCH_MJD_TDB]), scale="tdb"),
+            x=[-0.01],
+            y=[1.043e-4],
+            z=[0.0],
+            vx=[2.9e-3],
+            vy=[0.0],
+            vz=[0.0],
+            frame="ecliptic_j2000",
+            origin=["Earth"],
             covariance=CartesianCovariance.from_matrix(
-                np.diag([5e-7, 5e-7, 5e-7, 5e-9, 5e-9, 5e-9])[None, :, :]
+                np.diag([4e-10, 4e-10, 4e-10, 1e-18, 1e-18, 1e-18])[None, :, :]
             ),
         ),
     )
@@ -345,7 +341,9 @@ def mc_close_approach():
     seed) once over an Earth close approach, sharing the (expensive)
     sample propagations across the seed / differential tests."""
     orbit = _earth_approaching_orbit()
-    times = Epochs.from_mjd(np.array([_EPOCH_MJD_TDB, _EPOCH_MJD_TDB + 20.0]), scale="tdb")
+    times = Epochs.from_mjd(
+        np.array([_FLYBY_EPOCH_MJD_TDB, _FLYBY_EPOCH_MJD_TDB + 20.0]), scale="tdb"
+    )
     events = EventConfig(close_approaches=True, possible_impacts=True, body_filter=["Earth"])
 
     def run(method):
@@ -362,12 +360,19 @@ def mc_close_approach():
 def test_propagate_monte_carlo_populates_ip_mc_vs_first_order(mc_close_approach) -> None:
     """Differential: over a close approach, ``MONTE_CARLO`` populates a
     finite Monte-Carlo impact probability (``ip_mc``) while
-    ``FIRST_ORDER`` leaves it NaN — the measurable, method-driven
+    ``FIRST_ORDER`` leaves it NaN, the measurable, method-driven
     difference for Monte-Carlo in ``propagate``."""
     ip_mc = mc_close_approach["mc_seed7_a"]
     ip_fo = mc_close_approach["fo"]
     if ip_mc is None:
-        pytest.skip("synthetic close-approach produced no possible-impact event")
+        pytest.fail(
+            "the synthetic close approach produced no possible-impact rows for a Monte Carlo run: "
+            "on this tree the engine warns monte_carlo_ensemble_incomplete and "
+            "ensemble_horizon_refused "
+            "and forms no possible-impact table, so ip_mc cannot be read (these tests were "
+            "silent skips until the skip was made a failure)",
+            pytrace=False,
+        )
 
     assert np.isfinite(ip_mc).any(), "MONTE_CARLO left ip_mc all-NaN over a close approach"
     finite = ip_mc[np.isfinite(ip_mc)]
@@ -385,30 +390,37 @@ def test_propagate_monte_carlo_seed_reproducible(mc_close_approach) -> None:
     b = mc_close_approach["mc_seed7_b"]
     c = mc_close_approach["mc_seed13"]
     if a is None or b is None or c is None:
-        pytest.skip("synthetic close-approach produced no possible-impact event")
+        pytest.fail(
+            "the synthetic close approach produced no possible-impact rows for a Monte Carlo run: "
+            "on this tree the engine warns monte_carlo_ensemble_incomplete and "
+            "ensemble_horizon_refused "
+            "and forms no possible-impact table, so ip_mc cannot be read (these tests were "
+            "silent skips until the skip was made a failure)",
+            pytrace=False,
+        )
 
     # Reproducibility: identical seed → identical result.
     np.testing.assert_array_equal(a, b)
 
-    # Seed sensitivity: a different seed perturbs the estimate — unless the
+    # Seed sensitivity: a different seed perturbs the estimate, unless the
     # scenario is degenerate (ip_mc pinned at 0 or 1, where sampling noise
     # cannot show), in which case the reproducibility assertion above still
     # carries the test.
     a_fin = a[np.isfinite(a)]
     if a_fin.size and not np.all((a_fin == 0.0) | (a_fin == 1.0)):
         assert not np.array_equal(a, c), (
-            "different seeds produced identical ip_mc — the seed appears to be ignored"
+            "different seeds produced identical ip_mc: the seed appears to be ignored"
         )
 
 
 # ══════════════════════════════════════════════════════════════════
-#  propagate — invalid method
+#  propagate: invalid method
 # ══════════════════════════════════════════════════════════════════
 
 
 def test_propagate_unknown_uncertainty_method_raises(orbit: CartesianOrbits, times: Epochs) -> None:
     """An out-of-range integer tag is a typed ``ValueError`` naming the
-    supported set — never a raw ``RuntimeError`` leaking enum ints."""
+    supported set, never a raw ``RuntimeError`` leaking enum ints."""
     with pytest.raises(ValueError, match="unsupported uncertainty_method"):
         empyrean.propagate(orbit, times, uncertainty_method=7)
 
@@ -419,7 +431,7 @@ def test_propagate_analytic_methods_attach_finite_covariance(
 ) -> None:
     """Non-regression: making the flat ``uncertainty_method`` arg
     authoritative over the wire dict must not have disturbed the analytic
-    methods — SECOND_ORDER and AUTO still attach a finite state covariance
+    methods: SECOND_ORDER and AUTO still attach a finite state covariance
     (FIRST_ORDER is already covered by the sigma-point differential)."""
     res = empyrean.propagate(orbit, times, uncertainty_method=method)
     m = res.states.coordinates.covariance.to_matrix()
@@ -428,7 +440,7 @@ def test_propagate_analytic_methods_attach_finite_covariance(
 
 
 # ══════════════════════════════════════════════════════════════════
-#  generate_ephemeris — sampling methods rejected
+#  generate_ephemeris: sampling methods rejected
 # ══════════════════════════════════════════════════════════════════
 
 
@@ -451,7 +463,7 @@ def test_generate_ephemeris_row_carries_sky_cov_kind_and_joint(
     orbit: CartesianOrbits, observers
 ) -> None:
     """Each ephemeris row carries, beside its bare sky 6x6, the covariance's
-    kind tag and the self-describing packed joint — the same accessors the
+    kind tag and the self-describing packed joint, the same accessors the
     propagation result exposes. Under SecondOrder the kind is ``second_order``
     and the joint is a width-6 ``sky`` functional whose state block equals the
     bare sky covariance; under FirstOrder the kind is ``linear``.
@@ -487,7 +499,7 @@ def test_write_ephemeris_files_carry_cov_kind(orbit: CartesianOrbits, observers,
     SecondOrder every row's cov_kind is the SecondOrder code.
 
     Mutation record: drop cov_kind from ``_ephemeris_to_dict`` (or the C
-    writers) and the files carry the Linear default / no column — every
+    writers) and the files carry the Linear default / no column; every
     assertion below goes red.
     """
     import json
@@ -516,12 +528,16 @@ def test_write_ephemeris_files_carry_cov_kind(orbit: CartesianOrbits, observers,
     assert t.column("cov_kind").to_pylist() == [want] * len(eph)
 
     header = csp.read_text().splitlines()[0].split(",")
-    # cov_kind keeps its position; the six mixture-tally columns were appended
-    # after it, so it is no longer the trailing column.
+    # cov_kind keeps its position; the six mixture-tally columns follow it, and
+    # the object id, the sky covariance and the expansion index follow those.
     assert "cov_kind" in header, "cov_kind is a CSV column"
-    assert header[-1] == "mix_n_sky_linearization_refused", (
-        "the mixture-tally columns trail cov_kind"
-    )
+    assert header.index("mix_n_sky_linearization_refused") == header.index("cov_kind") + 6
+    assert header[-4:] == [
+        "expansion_verdict",
+        "expansion_kind",
+        "expansion_first",
+        "expansion_second",
+    ], "the expansion index trails the file"
 
     rows = json.loads(jsp.read_text())
     assert [r["cov_kind"] for r in rows] == [want] * len(eph)
@@ -544,7 +560,7 @@ def test_write_ephemeris_files_round_trip_mixture_tallies(
     Mutation record: drop any one of the six ``mix_*`` columns from
     ``_ephemeris_to_dict`` and ``pydict_to_ephemeris`` refuses the dict by name
     ("missing 'mix_...'"), so all three writes raise and every assertion below
-    goes red — the columns are required keys, like ``cov_kind``.
+    goes red; the columns are required keys, like ``cov_kind``.
     """
     import csv
     import json
@@ -624,13 +640,13 @@ def test_propagation_states_carry_absent_mixture_tally_by_name(
 ) -> None:
     """The propagation states' sensitivity table carries the six mixture-tally
     columns by the validation schema's names. No fixture splits into a mixture
-    at the current engine pin, so every row reads ``None`` (absent) — in
+    at the current engine pin, so every row reads ``None`` (absent), in
     particular ``mix_n_sky_linearization_refused`` is read by name and is
     absent, NOT a fabricated ``0``.
 
     Mutation record: fabricating ``0`` instead of the ``-1`` / absent sentinel
     at the C marshal (or wiring the dict to ``0``) turns the ``is None``
-    assertions red — the point of the column is to tell "not carried" from a
+    assertions red; the point of the column is to tell "not carried" from a
     real ``0``.
     """
     result = empyrean.propagate(orbit, times, uncertainty_method=UncertaintyMethod.SECOND_ORDER)
@@ -655,7 +671,7 @@ def test_generate_ephemeris_rows_carry_absent_mixture_tally_by_name(
 ) -> None:
     """The ephemeris table carries the same six mixture-tally columns by name
     (1:1 with the states table). No mixture is produced at this engine pin, so
-    every row reads ``None`` — ``mix_n_sky_linearization_refused`` read by name
+    every row reads ``None``; ``mix_n_sky_linearization_refused`` read by name
     is absent, not ``0``.
     """
     eph = empyrean.generate_ephemeris(
@@ -682,8 +698,8 @@ def test_generate_ephemeris_sigma_point_delivers_a_sampled_sky_covariance(
 ) -> None:
     """Mirrors villeneuve ``sigma_sky_matches_linear_on_a_tight_prior``:
     on this tight (1e-6 AU) prior the unscented sky moment agrees with
-    the first-order projection to better than a percent on the diagonal
-    — and is NOT the same array, which is the delivery witness (the old
+    the first-order projection to better than a percent on the diagonal,
+    and is NOT the same array, which is the delivery witness (the old
     hidden fallback returned the first-order matrix under the sigma-point
     name; the wrapper then refused the method outright)."""
     sp = _sky_cov(empyrean.generate_ephemeris(orbit, observers, uncertainty_method=method))
@@ -696,7 +712,7 @@ def test_generate_ephemeris_sigma_point_delivers_a_sampled_sky_covariance(
     assert np.isfinite(sp).all(), "sigma-point sky covariance not finite"
     assert (np.diagonal(sp, axis1=1, axis2=2) >= 0).all()
     assert not np.array_equal(sp, fo), (
-        "sigma-point sky covariance is bit-identical to first order — the sampled "
+        "sigma-point sky covariance is bit-identical to first order: the sampled "
         "delivery did not run"
     )
     d_sp = np.diagonal(sp, axis1=1, axis2=2)
@@ -741,8 +757,6 @@ def test_generate_ephemeris_monte_carlo_is_seed_reproducible(
 @pytest.mark.parametrize(
     ("method", "name"),
     [
-        (SigmaPoint(n_sigma=2.0), "SigmaPoint"),
-        (SigmaPoint(samples_per_plane=4), "SigmaPoint"),
         (MonteCarlo(n_samples=4, seed=7), "MonteCarlo"),
     ],
 )
@@ -750,9 +764,8 @@ def test_generate_ephemeris_engine_refuses_non_canonical_sampling_by_name(
     orbit: CartesianOrbits, observers, method, name
 ) -> None:
     """What the engine does not deliver it refuses BY NAME, from the
-    engine (``RuntimeError``), not from a wrapper gate: the unscented set
-    is parameter-free, and an ensemble under 8 draws has no full-rank sky
-    moment."""
+    engine (``RuntimeError``), not from a wrapper gate: an ensemble under 8
+    draws has no full-rank sky moment."""
     with pytest.raises(RuntimeError, match=name):
         empyrean.generate_ephemeris(orbit, observers, uncertainty_method=method)
 

@@ -1,7 +1,7 @@
 """``determine`` is batch-first: every input object is accounted for.
 
-The assembly under test is pure Python — it turns the Rust batch dict
-into the three tables — so these run without touching the engine. The
+The assembly under test is pure Python: it turns the Rust batch dict
+into the three tables, so these run without touching the engine. The
 session-scoped ``initialize_empyrean`` fixture in ``conftest.py`` is
 ``autouse``, so a machine without kernels will *skip* rather than run
 them; the logic itself needs neither kernels nor the extension module.
@@ -11,6 +11,7 @@ marked ``validation`` and runs at the validation gate.
 """
 
 import math
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -21,11 +22,22 @@ from empyrean.od.determine import (
     _summary_row_failed,
 )
 from empyrean.od.residuals import FitSummary
-from empyrean.od.result import DetermineFailure
+from empyrean.od.result import (
+    DetermineFailure,
+    GeodesicDeclines,
+    NightlyScheme,
+    NightlyScope,
+    NightlyUsed,
+    PriorOutcome,
+    RejectionKind,
+    RejectionScheduleRun,
+    SigmaPolicy,
+    WeightingUsed,
+)
 
 # The fit_summary schema, in order. This is the same column set and order
 # the CLI writes to fit_summary.parquet / fit_summary.csv and the C ABI's
-# EmpyreanFitSummary declares — a table read back off disk and this one
+# EmpyreanFitSummary declares: a table read back off disk and this one
 # must describe a fit identically.
 EXPECTED_COLUMNS = [
     "object_id",
@@ -54,6 +66,40 @@ EXPECTED_COLUMNS = [
     "fractional_sigma_a_threshold",
     "solve_for_width",
     "error",
+    "n_warnings",
+    "warnings",
+    "n_alternate_solutions",
+    "non_grav_significance_test",
+    "non_grav_significance_statistic",
+    "non_grav_significance_critical",
+    "prior_outcome",
+    "rejection_schedule",
+    "n_geodesic_declines",
+    "n_nuisance_columns",
+    "n_tt_minus_ut1_offsets",
+    "residuals_acceptable",
+    "kept_coverage_ok",
+    "kept_coverage",
+    "kept_coverage_threshold",
+    "non_grav_capture",
+    "non_grav_delivered_model",
+    "cr_area_to_mass",
+    "cr_area_to_mass_sigma",
+    "weighting_table",
+    "sigma_policy",
+    "nightly_scheme",
+    "nightly_scope",
+    "nightly_gap_days",
+    "rejection",
+    "non_grav_model_source",
+    "non_grav_model_comparison",
+    "non_grav_model_comparison_detail",
+    "gn_rescues",
+    "n_ladder_merges",
+    "ladder_merges",
+    "truncation_escalation",
+    "truncation_escalation_detail",
+    "alternate_law_fit",
 ]
 
 # Columns whose absence must read as NaN, never as a measurement at zero.
@@ -70,6 +116,8 @@ NAN_ON_FAILURE = [
     "trailing_gap_threshold_days",
     "fractional_sigma_a",
     "fractional_sigma_a_threshold",
+    "kept_coverage",
+    "kept_coverage_threshold",
 ]
 
 
@@ -138,7 +186,7 @@ def test_a_failed_object_gets_a_row_with_nan_measurements():
         "fractional_sigma_a_ok",
     ):
         assert row[name] is False, name
-    # Every schema column is present — a row is never partially built.
+    # Every schema column is present: a row is never partially built.
     assert set(row) == set(EXPECTED_COLUMNS)
 
 
@@ -163,6 +211,10 @@ def test_summary_row_covers_every_schema_column_for_a_delivered_fit():
         fractional_sigma_a_ok = True
         fractional_sigma_a_value = 1.0e-6
         fractional_sigma_a_threshold = 1.0e-3
+        residuals_acceptable = True
+        kept_coverage_ok = False
+        kept_coverage_value = 0.6
+        kept_coverage_threshold = 0.8
 
     class _Summary:
         num_obs = 42
@@ -177,6 +229,32 @@ def test_summary_row_covers_every_schema_column_for_a_delivered_fit():
         summary = _Summary()
         acceptability = _Acceptability()
         solved_covariance = None
+        od_warnings = ()
+        alternate_solutions = None
+        non_grav_significance = None
+        prior_outcome = PriorOutcome.UNUSED
+        rejection_schedule = RejectionScheduleRun(kind="worst_first")
+        geodesic_declines = GeodesicDeclines(count=0, last=None)
+        nuisance_covariance = None
+        tt_minus_ut1_offsets = ()
+        non_grav_selection = None
+        cr_area_to_mass = None
+        weighting_used = WeightingUsed(
+            table="empyrean",
+            table_revision=1,
+            sigma_policy=SigmaPolicy.FLOOR,
+            nightly=NightlyUsed(
+                scheme=NightlyScheme.VFCC2017, scope=NightlyScope.CCD_ROWS, max_gap_days=0.5
+            ),
+        )
+        rejection_kind = RejectionKind.ADAPTIVE
+        rejection_enabled = True
+        non_grav_model_source = None
+        non_grav_model_comparison = None
+        gn_rescues = 0
+        ladder_merges: ClassVar[list[object]] = []
+        truncation_escalation = None
+        alternate_law_fit = None
 
     row = _summary_row_delivered("2024 YR4", _Fit())
     assert set(row) == set(EXPECTED_COLUMNS)
@@ -185,6 +263,28 @@ def test_summary_row_covers_every_schema_column_for_a_delivered_fit():
     # A state-only fit has no tagged solved covariance; its width is the
     # 6-element state, not 0.
     assert row["solve_for_width"] == 6
+    # No warnings is a count of zero; a path that did not look for other
+    # solutions is null, not zero.
+    assert row["n_warnings"] == 0 and row["warnings"] is None
+    assert row["n_alternate_solutions"] is None
+    # The weighting and rejection the fit used are read from the fit's own
+    # record, never from the request.
+    assert (row["weighting_table"], row["sigma_policy"], row["rejection"]) == (
+        "empyrean",
+        "floor",
+        "adaptive",
+    )
+    assert (row["nightly_scheme"], row["nightly_scope"], row["nightly_gap_days"]) == (
+        "vfcc2017",
+        "ccd_rows",
+        0.5,
+    )
+    # No wider fit was judged: null, never a zero statistic; the counts are real zeros.
+    assert row["non_grav_significance_test"] is None
+    assert row["non_grav_significance_statistic"] is None
+    assert row["prior_outcome"] == "unused" and row["rejection_schedule"] == "worst_first"
+    assert row["n_geodesic_declines"] == 0
+    assert row["n_nuisance_columns"] == 0 and row["n_tt_minus_ut1_offsets"] == 0
     # The gate that failed is reported as failed, with its measurement.
     assert row["trailing_gap_ok"] is False
     assert row["trailing_gap_days"] == 41.0
@@ -320,8 +420,8 @@ def test_multi_object_determine_end_to_end(tmp_path):
 def test_determine_refuses_an_id_less_row_by_name():
     """scott #126 at the Python surface: an observation row carrying no
     object identifier (``permID`` / ``provID`` / ``trkSub`` all null)
-    refuses the WHOLE batch by name — a ``RuntimeError`` whose message names
-    the offending row indices — rather than silently skipping the row and
+    refuses the WHOLE batch by name, a ``RuntimeError`` whose message names
+    the offending row indices, rather than silently skipping the row and
     reporting a complete-looking batch (the no-hidden-fallbacks failure mode
     the old single-fit path had).
 
@@ -362,7 +462,7 @@ def test_unmatched_seed_orbit_reaches_python_from_the_engine():
     """The ``unmatched`` channel survives the C ABI → Python marshaling.
 
     ``test_unmatched_seed_orbits_are_reported_not_dropped`` above pins the
-    dict-assembly reader; this pins the other half — that ``_determine``
+    dict-assembly reader; this pins the other half, that ``_determine``
     actually populates ``unmatched_orbit_ids`` from a real engine batch.
     Seeds pair positionally with observation groups in first-appearance
     order, so a seed beyond the last group is attributed to no object and
@@ -413,7 +513,7 @@ def test_residual_marshaling_carries_every_observation_column():
     table.
 
     Passing a projection would produce a file with all the columns and
-    content in only five of them — a worse silent drop than the short
+    content in only five of them, a worse silent drop than the short
     schema it replaced, because the header would promise the rest.
     """
     from empyrean.io.residuals import _residuals_to_dict
@@ -461,6 +561,26 @@ def test_residual_marshaling_carries_every_observation_column():
         "radar_probability": "radar_probabilities",
         "radar_variance": "radar_variances",
         "radar_dof": "radar_dofs",
+        "noise_model": "noise_models",
+        "noise_model_nu": "noise_model_nus",
+        "robust_weight": "robust_weights",
+        "sigma_ra_used_arcsec": "sigma_ra_used",
+        "sigma_dec_used_arcsec": "sigma_dec_used",
+        "sigma_eff_ra_arcsec": "sigma_eff_ra",
+        "sigma_eff_dec_arcsec": "sigma_eff_dec",
+        "sigma_source": "sigma_sources",
+        "sigma_scale_applied": "sigma_scales",
+        "type_reading": "type_readings",
+        "radar_minimal_detectable_bias": "radar_minimal_detectable_biases",
+        "radar_set_statistic": "radar_set_statistics",
+        "not_debiased": "not_debiased",
+        "rms_time_s": "rms_time_s",
+        "stamp_resolution_s": "stamp_resolution_s",
+        "sigma_ra_pre_timing_arcsec": "sigma_ra_pre_timing",
+        "sigma_dec_pre_timing_arcsec": "sigma_dec_pre_timing",
+        "sigma_radar_pre_timing": "sigma_radar_pre_timing",
+        "time_scale": "time_scales",
+        "obs_time_mjd": "obs_time_mjds",
     }
 
     table_columns = {f.name for f in table.table.schema}

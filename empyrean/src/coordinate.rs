@@ -1,19 +1,19 @@
 //! Coordinate systems, frames, and state representations.
 //!
 //! All angular values cross the FFI boundary in **degrees**. Distances are
-//! in AU, velocities in AU/day.
+//! in au, velocities in au/day.
 
 /// Orbital state representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Representation {
-    /// Cartesian: x, y, z, vx, vy, vz (AU, AU/day)
+    /// Cartesian: x, y, z, vx, vy, vz (au, au/day)
     Cartesian = 0,
-    /// Keplerian: a, e, i, raan, ap, ma (AU, -, deg, deg, deg, deg)
+    /// Keplerian: a, e, i, raan, ap, ma (au, -, deg, deg, deg, deg)
     Keplerian = 1,
-    /// Cometary: q, e, i, raan, ap, tp (AU, -, deg, deg, deg, MJD)
+    /// Cometary: q, e, i, raan, ap, tp (au, -, deg, deg, deg, MJD)
     Cometary = 2,
-    /// Spherical: r, lon, lat, vr, vlon, vlat (AU, deg, deg, AU/day, deg/day, deg/day)
+    /// Spherical: r, lon, lat, vr, vlon, vlat (au, deg, deg, au/day, deg/day, deg/day)
     Spherical = 3,
 }
 
@@ -94,29 +94,29 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// Solar System Barycenter — alias for [`Origin::SolarSystemBarycenter`].
+    /// Solar System Barycenter: alias for [`Origin::SolarSystemBarycenter`].
     pub const SSB: Origin = Origin::SolarSystemBarycenter;
-    /// Sun — alias for [`Origin::Sun`].
+    /// Sun: alias for [`Origin::Sun`].
     pub const SUN: Origin = Origin::Sun;
-    /// Mercury — alias for [`Origin::Mercury`].
+    /// Mercury: alias for [`Origin::Mercury`].
     pub const MERCURY: Origin = Origin::Mercury;
-    /// Venus — alias for [`Origin::Venus`].
+    /// Venus: alias for [`Origin::Venus`].
     pub const VENUS: Origin = Origin::Venus;
-    /// Earth — alias for [`Origin::Earth`].
+    /// Earth: alias for [`Origin::Earth`].
     pub const EARTH: Origin = Origin::Earth;
-    /// Moon — alias for [`Origin::Moon`].
+    /// Moon: alias for [`Origin::Moon`].
     pub const MOON: Origin = Origin::Moon;
-    /// Mars system barycenter — alias for [`Origin::MarsBarycenter`].
+    /// Mars system barycenter: alias for [`Origin::MarsBarycenter`].
     pub const MARS_BARYCENTER: Origin = Origin::MarsBarycenter;
-    /// Jupiter system barycenter — alias for [`Origin::JupiterBarycenter`].
+    /// Jupiter system barycenter: alias for [`Origin::JupiterBarycenter`].
     pub const JUPITER_BARYCENTER: Origin = Origin::JupiterBarycenter;
-    /// Saturn system barycenter — alias for [`Origin::SaturnBarycenter`].
+    /// Saturn system barycenter: alias for [`Origin::SaturnBarycenter`].
     pub const SATURN_BARYCENTER: Origin = Origin::SaturnBarycenter;
-    /// Uranus system barycenter — alias for [`Origin::UranusBarycenter`].
+    /// Uranus system barycenter: alias for [`Origin::UranusBarycenter`].
     pub const URANUS_BARYCENTER: Origin = Origin::UranusBarycenter;
-    /// Neptune system barycenter — alias for [`Origin::NeptuneBarycenter`].
+    /// Neptune system barycenter: alias for [`Origin::NeptuneBarycenter`].
     pub const NEPTUNE_BARYCENTER: Origin = Origin::NeptuneBarycenter;
-    /// Pluto system barycenter — alias for [`Origin::PlutoBarycenter`].
+    /// Pluto system barycenter: alias for [`Origin::PlutoBarycenter`].
     pub const PLUTO_BARYCENTER: Origin = Origin::PlutoBarycenter;
 
     /// Construct a numbered-asteroid origin from an IAU number.
@@ -126,7 +126,7 @@ impl Origin {
 
     /// NAIF integer body code that the C ABI uses to identify this origin.
     ///
-    /// Crate-internal — surfaced for tests and the FFI bridge. The user-facing
+    /// Crate-internal: surfaced for tests and the FFI bridge. The user-facing
     /// API never asks the caller to type a NAIF integer; if you need to
     /// interoperate with a system that does, this is the escape hatch.
     pub fn naif_id(self) -> i32 {
@@ -388,7 +388,7 @@ impl CoordinateState {
     /// Convert from the FFI layout.
     ///
     /// Returns an error if the FFI struct carries a NAIF code that
-    /// doesn't correspond to a supported [`Origin`] variant — the C ABI
+    /// doesn't correspond to a supported [`Origin`] variant; the C ABI
     /// shouldn't emit those, but unrecognised codes are surfaced rather
     /// than silently coerced.
     pub(crate) fn from_ffi(state: &empyrean_sys::CoordinateState) -> crate::error::Result<Self> {
@@ -442,7 +442,7 @@ mod tests {
         // Mars-Pluto are exposed as system barycenters because that's
         // what DE440 ships. Earlier versions of the wrapper had broken
         // body-center constants (499, 599, 699, 799, 899) that
-        // villeneuve rejected — guard against the regression.
+        // villeneuve rejected: guard against the regression.
         assert_eq!(Origin::MarsBarycenter.naif_id(), 4);
         assert_eq!(Origin::JupiterBarycenter.naif_id(), 5);
         assert_eq!(Origin::SaturnBarycenter.naif_id(), 6);
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn from_naif_id_rejects_planet_body_centers() {
         // 499/599/699/... are body-center NAIF IDs that DE440 doesn't
-        // ship segments for. These should NOT round-trip — anyone
+        // ship segments for. These should NOT round-trip: anyone
         // synthesizing them by hand should hit a clear failure.
         assert_eq!(Origin::from_naif_id(499), None);
         assert_eq!(Origin::from_naif_id(599), None);

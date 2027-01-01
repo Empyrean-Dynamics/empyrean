@@ -1,10 +1,10 @@
-//! Observation-planning C ABI — information-gain analysis of candidate
+//! Observation-planning C ABI: information-gain analysis of candidate
 //! follow-up observations against a prior orbit covariance.
 //!
 //! A thin shell over [`empyrean_core::planning::evaluate_plan_single`]. Given a
 //! fitted orbit that carries a 6×6 Cartesian covariance (the information prior)
-//! and a list of candidate `(observatory, epoch)` observations — optical or
-//! radar — the planner reports how much each observation would shrink the orbit
+//! and a list of candidate `(observatory, epoch)` observations (optical or
+//! radar), the planner reports how much each observation would shrink the orbit
 //! uncertainty: the prior / posterior covariance metrics and a per-candidate
 //! marginal-information-gain analysis.
 //!
@@ -15,7 +15,7 @@
 //! with no silent default for the leverage-heavy target properties).
 //!
 //! The encounter-B-plane characterization that `scott::planning` can also emit
-//! is intentionally not exposed here yet — it is only meaningful for a close
+//! is intentionally not exposed here yet; it is only meaningful for a close
 //! encounter and will be added additively when that showcase is built.
 
 use std::ffi::{CStr, CString, c_char};
@@ -23,6 +23,9 @@ use std::panic::AssertUnwindSafe;
 
 use std::collections::HashMap;
 
+use empyrean_core::Origin;
+use empyrean_core::coordinates::{AU, CoordinateRepresentation};
+use empyrean_core::orbits::Orbits;
 use empyrean_core::planning::{
     Anchor, AnchorCircumstances, AnchorPolicy, CandidateInfo, CandidateKind, CovarianceMetrics,
     Gate, LogDetWithheld, Night, ObservatoryConfig, ObservatoryVisibility, PlanResult,
@@ -30,12 +33,19 @@ use empyrean_core::planning::{
     TargetRadarProperties, VisibilityPoint, VisibilityResult, VisibilityWindow, compute_visibility,
     evaluate_plan_single,
 };
+use empyrean_core::propagation::PropagationWarning;
 use empyrean_core::time::Epoch;
 
 use crate::joint::{
     EmpyreanPackedJoint, empty_packed_joint, free_packed_joint, sky_uncertainty_to_c,
 };
 use crate::od::empyrean_orbit_to_orbits;
+use crate::plan_survival::{
+    EmpyreanEscalationTrigger, EmpyreanPlanBranchGain, EmpyreanPlanPossibleDestruction,
+    EmpyreanPlanningWarning, EmpyreanSurvivalCensus, branch_gain_to_c, census_to_c,
+    destruction_probability_to_c, detection_bound_to_c, free_planning_warnings,
+    planning_warnings_to_c, survival_to_c, survival_window_to_c, trigger_to_c,
+};
 use crate::propagate::{
     EMPYREAN_COVARIANCE_KIND_UNKNOWN, EmpyreanOrbit, EmpyreanUncertaintyMethod, batch_orbit_id,
     covariance_kind_to_u8, flat_to_uncertainty_method, int_to_force_model,
@@ -59,8 +69,8 @@ use crate::{EmpyreanContext, set_last_error};
 /// [`min_elevation_deg`](EmpyreanObservatoryConfig::min_elevation_deg)
 /// and
 /// [`max_sun_altitude_deg`](EmpyreanObservatoryConfig::max_sun_altitude_deg)
-/// are marshaled across this boundary in full — they reach the engine's
-/// own observatory config with the values set here — but the gates that
+/// are marshaled across this boundary in full: they reach the engine's
+/// own observatory config with the values set here, but the gates that
 /// read them belong to the engine's **visibility survey**, which this
 /// ABI does not export. Setting either therefore changes no number
 /// `empyrean_evaluate_plan` returns, on any release of this ABI so far.
@@ -86,18 +96,18 @@ pub struct EmpyreanObservatoryConfig {
     ///
     /// The elevation is \\( h = \arcsin(\hat{u} \cdot \hat{s}) \\), with
     /// \\(\hat{u}\\) the site's geodetic zenith and \\(\hat{s}\\) the
-    /// apparent — light-time- and aberration-corrected — topocentric
+    /// apparent, light-time- and aberration-corrected, topocentric
     /// direction to the target. **Atmospheric refraction is ignored**:
     /// near the horizon refraction lifts a source by roughly
     /// \\(0.5°\\), and the error falls below \\(0.1°\\) by
     /// \\(h \approx 10°\\).
     ///
-    /// `0.0` — the zero-init value — is the geometric horizon, which is
+    /// `0.0`, the zero-init value, is the geometric horizon, which is
     /// also the engine's default. That is the least-opinionated
     /// statement the geometry can make, *not* an observing
     /// recommendation: airmass at \\(h = 0°\\) is \\(\approx 38\\), and
     /// real programs cut between \\(20°\\) and \\(30°\\). The site's own
-    /// pointing or airmass limit is the value to carry here — e.g.
+    /// pointing or airmass limit is the value to carry here, e.g.
     /// `30.0` for airmass \\(\le 2\\).
     ///
     /// **No exported entry point applies it.** The value is marshaled
@@ -123,7 +133,7 @@ pub struct EmpyreanObservatoryConfig {
     /// [`has_max_sun_altitude_deg`](Self::has_max_sun_altitude_deg) is 1.
     ///
     /// Built from the same site zenith as `min_elevation_deg`, against
-    /// the **geometric** topocentric direction to the Sun — no
+    /// the **geometric** topocentric direction to the Sun: no
     /// light-time, aberration or refraction correction, each of which is
     /// a few tens of arcseconds at most against a threshold that
     /// operates on degrees.
@@ -147,12 +157,12 @@ pub struct EmpyreanObservatoryConfig {
     /// take the engine's defaults (−0.833° / −6° / −12° / −18°).
     ///
     /// A single switch gates all four because they are validated as a
-    /// **group** — the engine refuses a set that does not strictly descend
+    /// **group**: the engine refuses a set that does not strictly descend
     /// (sunset > civil > nautical > astronomical). A zero-init struct
     /// (`memset(0)`) would read `0, 0, 0, 0`, which is not strictly
-    /// descending and would be refused, so — exactly as
+    /// descending and would be refused, so, exactly as
     /// [`has_max_sun_altitude_deg`](Self::has_max_sun_altitude_deg) guards
-    /// the darkness gate against a literal `0.0` — this switch lets a
+    /// the darkness gate against a literal `0.0`, this switch lets a
     /// zero-init struct resolve to the engine's own defaults rather than to
     /// an invalid all-zero set. These thresholds structure the [night
     /// product](empyrean_compute_visibility) only; per-epoch darkness still
@@ -160,7 +170,7 @@ pub struct EmpyreanObservatoryConfig {
     pub has_twilight_thresholds: u8,
     /// Sun altitude (degrees) that opens/closes the observable night on the
     /// refraction-corrected visible horizon (sunset/sunrise). Default
-    /// `-0.833` — the Sun's upper limb on the apparent horizon. Read only
+    /// `-0.833`, the Sun's upper limb on the apparent horizon. Read only
     /// when [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
     pub sunset_sun_altitude_deg: f64,
     /// Sun altitude (degrees) for civil twilight. Default `-6.0`. Read only
@@ -170,7 +180,7 @@ pub struct EmpyreanObservatoryConfig {
     /// only when [`has_twilight_thresholds`](Self::has_twilight_thresholds)
     /// is 1.
     pub nautical_twilight_sun_altitude_deg: f64,
-    /// Sun altitude (degrees) for astronomical twilight. Default `-18.0` —
+    /// Sun altitude (degrees) for astronomical twilight. Default `-18.0`:
     /// the same convention as the darkness gate's default, but an
     /// independent night-structure threshold. Read only when
     /// [`has_twilight_thresholds`](Self::has_twilight_thresholds) is 1.
@@ -193,7 +203,7 @@ pub struct EmpyreanObservatoryConfig {
 /// (the link budget refuses, rather than silently defaults, a missing value).
 #[repr(C)]
 pub struct EmpyreanPlannedObservation {
-    /// Planned (receive, for radar) epoch — MJD, TDB.
+    /// Planned (receive, for radar) epoch (MJD, TDB).
     pub epoch_mjd_tdb: f64,
     /// 0 = optical, 1 = radar.
     pub kind: u8,
@@ -206,15 +216,15 @@ pub struct EmpyreanPlannedObservation {
     pub optical_sigma_dec_arcsec: f64,
 
     /// Radar transmit dish preset: 0 = Goldstone DSS-14, 1 = Green Bank
-    /// (receive-only), 2 = Arecibo (defunct — rejected loudly, never scheduled).
+    /// (receive-only), 2 = Arecibo (defunct: rejected loudly, never scheduled).
     pub radar_transmit_station: u8,
     /// Radar receive dish preset (same encoding; equal to transmit = monostatic).
     pub radar_receive_station: u8,
     /// Radar mode: 0 = Delay, 1 = Doppler, 2 = Both.
     pub radar_mode: u8,
-    /// Waveform bandwidth (Hz) — sets the delay (range) σ.
+    /// Waveform bandwidth (Hz): sets the delay (range) σ.
     pub radar_bandwidth_hz: f64,
-    /// Doppler frequency resolution (Hz) — sets the Doppler (range-rate) σ.
+    /// Doppler frequency resolution (Hz): sets the Doppler (range-rate) σ.
     pub radar_freq_resolution_hz: f64,
     /// Supplied effective SNR (linear, not dB). NaN → compute from the link
     /// budget using the target properties + integration time below.
@@ -232,6 +242,18 @@ pub struct EmpyreanPlannedObservation {
     pub radar_target_spin_period_hours: f64,
     /// Coherent integration time (s) for the link-budget SNR.
     pub radar_integration_s: f64,
+
+    // ── What an optical candidate's row states to the weighting (appended) ─
+    /// The star catalogue the observation will be reduced with, as its ADES
+    /// `astCat` code (`"Gaia3"`, `"UCAC4"`). NULL = the engine's default
+    /// catalogue (`"Gaia3"`), so a zero-initialized candidate is weighted as a
+    /// Gaia 3 row; an empty string states no catalogue (the row is weighted as
+    /// a fit weights a row that states none); a code the MPC list does not
+    /// name is refused by name. Read only when `kind == 0`.
+    pub optical_catalog: *const c_char,
+    /// The MPC program code the observation is taken under, two characters
+    /// (`"02"`). NULL or empty = none. Read only when `kind == 0`.
+    pub optical_program: *const c_char,
 }
 
 /// Planning configuration: force model, integration tolerance, the
@@ -240,7 +262,8 @@ pub struct EmpyreanPlannedObservation {
 pub struct EmpyreanPlanningConfig {
     /// Force-model tier: 0 = Approximate, 1 = Basic, 2 = Standard.
     pub force_model: i32,
-    /// GR15 / IAS15 integration tolerance.
+    /// GR15 integration tolerance (relative b6). 0.0 → the distribution
+    /// GR15 default `EMPYREAN_DEFAULT_GR15_EPSILON` (1e-7).
     pub epsilon: f64,
     /// Per-observatory config array.
     pub observatories: *const EmpyreanObservatoryConfig,
@@ -250,23 +273,41 @@ pub struct EmpyreanPlanningConfig {
     pub num_threads: i32,
 
     // ── Uncertainty method (0.11.0) ───────────────────────────────
-    /// Uncertainty method for the covariance fold — the same flat tag +
+    /// Uncertainty method for the covariance fold: the same flat tag +
     /// per-variant parameter carrier the propagation config uses
     /// ([`EmpyreanUncertaintyMethod`](crate::propagate::EmpyreanUncertaintyMethod)).
     /// A zero-initialized struct selects
-    /// [`EMPYREAN_UNCERTAINTY_FIRST`](crate::propagate::EMPYREAN_UNCERTAINTY_FIRST)
-    /// — the single-linearization Gaussian fold every previous release of
-    /// `empyrean_evaluate_plan` computed — so `memset(0)` is byte-identical
+    /// [`EMPYREAN_UNCERTAINTY_FIRST`](crate::propagate::EMPYREAN_UNCERTAINTY_FIRST),
+    /// the single-linearization Gaussian fold every previous release of
+    /// `empyrean_evaluate_plan` computed, so `memset(0)` is byte-identical
     /// to a pre-0.11.0 caller. The planning fold honours
     /// `FIRST` / `SECOND` / `SIGMA_POINT` / `MONTE_CARLO` / `AUTO`, each
     /// reported on [`EmpyreanPlanResult::resolved_method`] in the
     /// covariance-kind vocabulary; `MIXTURE` is refused by name.
     pub uncertainty_method: EmpyreanUncertaintyMethod,
+
+    /// Form the expansion index of the sky rows a planning call publishes (the
+    /// visibility survey's and the plan's own ephemeris). 0 (the default) forms
+    /// it only under `AUTO`, which always does; 1 forms it under every method,
+    /// at the cost of one extra second-order propagation of the orbit. With 0
+    /// a row of a method that propagates no curvature reads
+    /// `EMPYREAN_EXPANSION_INDEX_NO_CURVATURE_PROPAGATED`. The switch never
+    /// changes a delivered value. Appended last so no earlier offset moves.
+    pub assess_expansion_validity: u8,
+    /// How the plan weights a planned observation: the same preset-and-layers
+    /// carrier an orbit-determination call takes
+    /// ([`EmpyreanWeightingConfig`](crate::od::EmpyreanWeightingConfig)). The
+    /// initialiser `empyrean_planning_config_default` sets the engine's own
+    /// default, the empyrean weighting. A zero-initialized struct has
+    /// `enabled = 0`, which is one uniform sigma on every candidate (1 arcsec
+    /// unset), never a silent default. Appended last so no earlier offset
+    /// moves.
+    pub weighting: crate::od::EmpyreanWeightingConfig,
 }
 
 // ── Output structs ──────────────────────────────────────────────────
 
-/// [`EmpyreanCovarianceMetrics::log_det`] is delivered — the finite
+/// [`EmpyreanCovarianceMetrics::log_det`] is delivered: the finite
 /// \\(\ln\det\Sigma\\). [`EmpyreanCovarianceMetrics::log_det_withheld`]
 /// carries this when `log_det` is a real number, never withheld.
 pub const EMPYREAN_LOG_DET_WITHHELD_NONE: u8 = 0;
@@ -291,28 +332,31 @@ pub const EMPYREAN_LOG_DET_WITHHELD_MIXTURE_MOMENT: u8 = 3;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EmpyreanCovarianceMetrics {
-    /// RSS position 1σ (km).
+    /// RSS position 1σ (km), at the last planned observation (every metric
+    /// of this struct is the covariance propagated to the last planned
+    /// observation, not the covariance at the orbit's epoch).
     pub position_sigma_km: f64,
-    /// RSS velocity 1σ (m/s) — the rendezvous-Δv-knowledge term.
+    /// RSS velocity 1σ (m/s) at the last planned observation: the
+    /// rendezvous-Δv-knowledge term.
     pub velocity_sigma_m_s: f64,
     /// Semi-major axis of the 1σ position ellipsoid (km).
     pub semi_major_km: f64,
     /// Semi-minor axis of the 1σ position ellipsoid (km).
     pub semi_minor_km: f64,
-    /// ln(det(Σ)) — the absolute D-optimality criterion over the 6×6
+    /// ln(det(Σ)): the absolute D-optimality criterion over the 6×6
     /// state block. A finite, delivered value at the prior epoch and at a
     /// report epoch reached under the single-linearization (`Linear`)
-    /// transport — which is the only transport this planning seam runs,
+    /// transport, which is the only transport this planning seam runs,
     /// so on every result `empyrean_evaluate_plan` returns today this is
     /// finite. `NaN` **only** when
     /// [`log_det_withheld`](Self::log_det_withheld) names a nonlinear
-    /// transport that made the absolute determinant ill-posed — never a
+    /// transport that made the absolute determinant ill-posed, never a
     /// NaN without a reason, and never a zero that would read as a
     /// unit-determinant. The two fields are complementary: exactly one of
     /// `log_det` (finite) / `log_det_withheld` (a non-`NONE` reason)
     /// carries the state.
     pub log_det: f64,
-    /// Why [`log_det`](Self::log_det) is `NaN`, when it is — an
+    /// Why [`log_det`](Self::log_det) is `NaN`, when it is: an
     /// `EMPYREAN_LOG_DET_WITHHELD_*` code. `EMPYREAN_LOG_DET_WITHHELD_NONE`
     /// (0) whenever `log_det` is delivered (finite); otherwise the
     /// nonlinear transport that withheld it, named rather than left as a
@@ -320,7 +364,7 @@ pub struct EmpyreanCovarianceMetrics {
     pub log_det_withheld: u8,
     /// The sampled transport kind when
     /// [`log_det_withheld`](Self::log_det_withheld) is
-    /// `EMPYREAN_LOG_DET_WITHHELD_SAMPLED_MOMENT` — an
+    /// `EMPYREAN_LOG_DET_WITHHELD_SAMPLED_MOMENT`: an
     /// `EMPYREAN_COVARIANCE_KIND_*` value (`SIGMA_POINT` or
     /// `MONTE_CARLO`). `EMPYREAN_COVARIANCE_KIND_UNKNOWN` for every other
     /// `log_det_withheld` code, where no sampled method applies.
@@ -333,7 +377,7 @@ pub struct EmpyreanCovarianceMetrics {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EmpyreanPlanEphemerisPoint {
-    /// Epoch — MJD, TDB.
+    /// Epoch (MJD, TDB).
     pub epoch_mjd_tdb: f64,
     /// Predicted topocentric right ascension (degrees, ICRF).
     pub ra_deg: f64,
@@ -354,7 +398,7 @@ pub struct EmpyreanPlanCandidate {
     /// 0 = optical, 1 = radar.
     pub kind: u8,
     /// 1 if this candidate passes the **site-invariant** filters at this
-    /// epoch — solar elongation and apparent magnitude, and nothing else
+    /// epoch: solar elongation and apparent magnitude, and nothing else
     /// (radar candidates report 1 unconditionally, and the magnitude test
     /// passes vacuously here because the target's absolute magnitude does
     /// not reach the planner).
@@ -364,7 +408,7 @@ pub struct EmpyreanPlanCandidate {
     /// Sun's altitude there are not tested here. See
     /// [`EmpyreanObservatoryConfig`].
     pub observable: u8,
-    /// Sky-plane along-track 1σ (arcsec) — optical geometry (NaN for radar).
+    /// Sky-plane along-track 1σ (arcsec): optical geometry (NaN for radar).
     pub along_track_sigma_arcsec: f64,
     /// Sky-plane cross-track 1σ (arcsec).
     pub cross_track_sigma_arcsec: f64,
@@ -373,7 +417,7 @@ pub struct EmpyreanPlanCandidate {
     /// Predicted Dec 1σ (arcsec).
     pub dec_sigma_arcsec: f64,
     /// Position angle of the predicted **sky motion** (degrees, east of
-    /// north) — the axis the along/cross-track σ above are projected
+    /// north), the axis the along/cross-track σ above are projected
     /// onto. Optical only.
     ///
     /// Kinematic, and not a function of the covariance: it is *not* the
@@ -413,10 +457,78 @@ pub struct EmpyreanPlanCandidate {
     pub radar_provenance: *mut *mut c_char,
     /// Number of entries in `radar_provenance` (0 when null).
     pub num_radar_provenance: usize,
-    /// Radar only: measurement mode — 0 = delay, 1 = Doppler,
+    /// Radar only: measurement mode: 0 = delay, 1 = Doppler,
     /// 2 = both (same encoding as the planned-observation input).
     /// -1 for an optical candidate.
     pub radar_mode: i32,
+    /// 1 when this candidate lies past an encounter that may have destroyed
+    /// the object with a probability too large for a Gaussian, and the next
+    /// four fields state it; 0 when it lies past none (they are then NaN,
+    /// `EMPYREAN_COVARIANCE_KIND_UNKNOWN` and 0: nothing was measured is never
+    /// a zero probability).
+    pub has_destruction_probability: u8,
+    /// The best estimate of the destruction probability before this
+    /// candidate's epoch, \\( P = 1 - \\prod_k (1 - p_k) \\) over the
+    /// encounters whose onset precedes it, each capture counted once by
+    /// its largest perigee. On a Monte Carlo plan the census: members
+    /// destroyed over members drawn.
+    pub destruction_probability: f64,
+    /// The bound over every perigee of a capture, which every decision reads;
+    /// equal to `destruction_probability` unless the object is captured, or
+    /// an encounter's target-plane covariance is stretched so far that its
+    /// determinant is rounding error and the bound also covers the minor axis
+    /// the rounding hides.
+    pub destruction_probability_upper: f64,
+    /// The `EMPYREAN_COVARIANCE_KIND_*` rung the probability was read on.
+    pub destruction_probability_rung: u8,
+    /// 1 when this candidate's covariance is conditioned on survival (the
+    /// destroyed members removed); 0 when it is the pure rung beside the
+    /// statement.
+    pub destruction_probability_conditioned: u8,
+
+    // ── What the candidate's prediction does to the sky (appended, 0.12) ─
+    //
+    // Appended after every earlier field, so no earlier offset moves. Both
+    // are two numbers, NaN in both slots when the engine did not measure
+    // them, never zero.
+    /// The sky mean shift of this candidate's predicted position under the
+    /// PRIOR support, per observed axis (longitude times cos(latitude),
+    /// latitude), in arcseconds. NaN for a first-order plan and for a radar
+    /// candidate. A diagnostic only: it never enters the conditioner or the
+    /// posterior.
+    pub sky_mean_shift_arcsec: [f64; 2],
+    /// The curvature index per observed axis (optical: longitude times
+    /// cos(latitude), latitude; radar: delay, Doppler): the curvature 1 sigma
+    /// over the linear 1 sigma of the predicted observable under the prior
+    /// covariance, dimensionless. NaN unless the plan ran the second-order
+    /// method.
+    pub curvature_index: [f64; 2],
+
+    // ── How the candidate was weighted (appended) ───────────────────────
+    //
+    // Optical candidates only; a radar candidate is weighted at its own
+    // Cramer-Rao sigma and carries none (`has_weighting == 0`, NaN, NULL).
+    /// 1 when the fields below are set (an optical candidate).
+    pub has_weighting: u8,
+    /// The RA*cos(dec) 1 sigma the candidate states, arcsec.
+    pub sigma_ra_stated_arcsec: f64,
+    /// The Dec 1 sigma the candidate states, arcsec.
+    pub sigma_dec_stated_arcsec: f64,
+    /// The RA*cos(dec) 1 sigma the fold weighted the candidate with, arcsec.
+    pub sigma_ra_used_arcsec: f64,
+    /// The Dec 1 sigma the fold weighted the candidate with, arcsec.
+    pub sigma_dec_used_arcsec: f64,
+    /// Which branch of the weighting supplied the base sigma
+    /// (`EMPYREAN_SIGMA_SOURCE_*`).
+    pub sigma_source: u8,
+    /// The factor the base sigma was inflated by to reach the sigma used.
+    pub sigma_scale_applied: f64,
+    /// The catalogue the row stated to the weighting (owned; NULL when it
+    /// states none).
+    pub weighting_catalog: *mut c_char,
+    /// The program code the row stated to the weighting (owned; NULL when
+    /// none).
+    pub weighting_program: *mut c_char,
 }
 
 /// Result of a plan evaluation. The caller allocates the struct; the
@@ -438,10 +550,29 @@ pub struct EmpyreanPlanResult {
     /// formed once at the prior's epoch, where both are well-posed.
     /// Negative when the planned observations shrink the covariance
     /// volume; \\(\exp(\text{gain}/6)\\) is the whole-plan 1σ-volume
-    /// ratio. Always finite — it is reached at the prior epoch, before
+    /// ratio. Always finite: it is reached at the prior epoch, before
     /// any transport, so it stays available even when
     /// [`prior`](Self::prior) / [`posterior`](Self::posterior) carry a
     /// withheld (`NaN`) `log_det` past a nonlinear transport.
+    ///
+    /// The score is the expectation over the outcomes: the sum, over the
+    /// `branch_gains`, of each branch's weight times its gain. A plan with no
+    /// encounter that may destroy the object has one branch of weight 1 and
+    /// the score is that branch's gain; past an encounter that may have
+    /// destroyed it the object may be destroyed before a candidate, and the
+    /// score weighs what each outcome would have taught. The information in
+    /// whether the object is seen at all is not counted
+    /// (`detection_bound_nats` bounds it).
+    ///
+    /// For an object the Earth captures, the score under first order is an
+    /// approximation, because each branch's own gain is first order's; plan
+    /// such an object with Auto or Monte Carlo. On the captured orbit of this
+    /// library's plan tests (a geocentric ellipse of 120 km perigee altitude
+    /// and 100,000 km apogee, one optical observation a day after the epoch)
+    /// first order scores -19.86 nats, Auto scores -19.28 (it resolves to
+    /// Monte Carlo) and Monte Carlo with 2000 samples scores -19.28; the
+    /// branch that survives gains -22.05 nats at first order and -21.45 under
+    /// Monte Carlo.
     pub log_det_gain: f64,
     /// Per-candidate analysis array (owned).
     pub candidates: *mut EmpyreanPlanCandidate,
@@ -460,7 +591,7 @@ pub struct EmpyreanPlanResult {
 
     // ── Resolved uncertainty method (0.11.0) ──────────────────────
     /// The covariance kind the fold actually resolved and reported the
-    /// prior / posterior / cumulative metrics under — an
+    /// prior / posterior / cumulative metrics under: an
     /// `EMPYREAN_COVARIANCE_KIND_*` value. `FirstOrder` resolves to
     /// [`EMPYREAN_COVARIANCE_KIND_LINEAR`](crate::propagate::EMPYREAN_COVARIANCE_KIND_LINEAR),
     /// `SecondOrder` to
@@ -475,6 +606,98 @@ pub struct EmpyreanPlanResult {
     /// so a sampled transport's `log_det_withheld` on the metrics beside
     /// it reads under the same resolved kind.
     pub resolved_method: u8,
+
+    // ── The destruction probability, and what the plan qualifies ────
+    //
+    // `destruction_probability` is the best estimate; `destruction_probability_upper` is the bound
+    // decisions read, equal to it unless the object is captured, or an encounter's target-plane covariance
+    // is stretched so far that its determinant is rounding error and the bound also covers the minor axis
+    // the rounding hides. Rows are affected from an encounter's `onset_epoch`, which inside a capture can
+    // come before or after the encounter named. "Not measured" never reads as zero.
+    /// 1 when an encounter in the plan's scope may have destroyed the object
+    /// with a probability too large for a Gaussian and the `survival_*`
+    /// fields state it; 0 on a clean plan (the probabilities are then NaN
+    /// and the list empty).
+    pub has_survival: u8,
+    /// The best estimate of the destruction probability before any date
+    /// the plan reads, a member destroyed on both legs counted once.
+    pub survival_destruction_probability: f64,
+    /// The bound the decisions read; equal to `survival_destruction_probability` unless
+    /// the object is captured, or an encounter's target-plane covariance is stretched so
+    /// far that its determinant is rounding error and the bound also covers the minor
+    /// axis the rounding hides.
+    pub survival_destruction_probability_upper: f64,
+    /// 1 when the plan's covariances are conditioned on survival.
+    pub survival_conditioned: u8,
+    /// Each encounter that may have destroyed the object (owned); null
+    /// with count 0 when there is no survival statement.
+    pub survival_encounters: *mut EmpyreanPlanPossibleDestruction,
+    /// Number of entries in `survival_encounters`.
+    pub num_survival_encounters: usize,
+    /// The census of a Monte Carlo plan's members (`present` 0 on a moment
+    /// rung: counts not applicable).
+    pub survival_census: EmpyreanSurvivalCensus,
+    /// The census of the set the posterior was folded over; `present` 0 when
+    /// none was taken.
+    pub support_census: EmpyreanSurvivalCensus,
+    /// 1 when a survival-conditioned set was conditioned through the epochs
+    /// below.
+    pub has_conditioned_through: u8,
+    /// 1 when the plan reads an epoch after the prior's.
+    pub has_conditioned_forward: u8,
+    /// The farthest epoch read after the prior's, MJD TDB; NaN when none.
+    pub conditioned_forward_mjd_tdb: f64,
+    /// 1 when the plan reads an epoch before the prior's.
+    pub has_conditioned_backward: u8,
+    /// The farthest epoch read before the prior's, MJD TDB; NaN when none.
+    pub conditioned_backward_mjd_tdb: f64,
+    /// Every certifier that condemned a cheaper rung for an `Auto` plan
+    /// (owned); null with count 0 for none.
+    pub triggers: *mut EmpyreanEscalationTrigger,
+    /// Number of entries in `triggers`.
+    pub num_triggers: usize,
+    /// The outcomes `log_det_gain` is the expectation over (owned): one branch
+    /// of weight 1 on a plan with no destructive encounter.
+    pub branch_gains: *mut EmpyreanPlanBranchGain,
+    /// Number of entries in `branch_gains`.
+    pub num_branch_gains: usize,
+    /// The bound, in nats, on the information in whether the object is seen at
+    /// all, which `log_det_gain` does not count (the planner has no detection
+    /// model).
+    pub detection_bound_nats: f64,
+    /// The `EMPYREAN_COVARIANCE_KIND_*` the report-epoch products were read
+    /// under, which can sit above `resolved_method` (the fold's own kind).
+    pub resolved_report_method: u8,
+    /// What the plan qualified on the posterior it published (owned); null
+    /// with count 0 for none.
+    pub planning_warnings: *mut EmpyreanPlanningWarning,
+    /// Number of entries in `planning_warnings`.
+    pub num_planning_warnings: usize,
+    /// The engine's propagation warnings that qualify the plan's input or a
+    /// sampled product it published (owned), in the engine's order, as
+    /// `empyrean_propagate` delivers them: a member set drawn through the
+    /// clamped eigen square root of a covariance with no Cholesky factor, or
+    /// an input that carried a first moment (`input_recentred_on_first_moment`). Null with count 0 when the
+    /// engine raised none. The plan's own destruction-probability statements are not here:
+    /// they are `survival` and `planning_warnings`.
+    pub warnings: *mut crate::warnings::EmpyreanPropagationWarning,
+    /// Number of entries in `warnings`.
+    pub num_warnings: usize,
+
+    // ── The epochs and the A2 prior of the plan (appended, 0.12) ────────
+    /// The epoch the covariance-bearing fields are reported at, as an MJD in
+    /// TDB (days).
+    pub report_epoch_mjd_tdb: f64,
+    /// The prior's own epoch, as an MJD in TDB (days); equal to
+    /// `report_epoch_mjd_tdb` when no transport ran.
+    pub prior_epoch_mjd_tdb: f64,
+    /// The prior 1 sigma on the A2 (transverse) coefficient, au/day^2. NaN
+    /// for a state-only plan (`active_width == 6`): A2 is then not in the
+    /// solve-for set.
+    pub prior_sigma_a2: f64,
+    /// The posterior 1 sigma on A2 after every planned observation,
+    /// au/day^2. NaN for a state-only plan.
+    pub posterior_sigma_a2: f64,
 }
 
 // ── Visibility night product (0.11.0) ───────────────────────────────
@@ -482,7 +705,7 @@ pub struct EmpyreanPlanResult {
 // `empyrean_compute_visibility` surveys one or more orbits over a time
 // window from a set of ground (or horizonless) observatories and reports,
 // per observatory: the per-epoch observability `points`, the contiguous
-// observable `windows`, and the local-night product `nights` — twilight
+// observable `windows`, and the local-night product `nights`: twilight
 // epochs, the local solar midnight, the per-night observable intervals, and
 // the anchors (a chosen epoch and its circumstances under each policy). The
 // Moon's altitude, azimuth and illuminated fraction ride the points and the
@@ -491,7 +714,7 @@ pub struct EmpyreanPlanResult {
 // `EmpyreanObservatoryConfig` already do (never a NaN sentinel that a
 // measured `0.0` could be mistaken for).
 
-/// Which gate closed a [`EmpyreanVisibilityWindow`] — the `closing_gate`
+/// Which gate closed a [`EmpyreanVisibilityWindow`]: the `closing_gate`
 /// value set. `0` (`_NONE`) when the engine reported no closing gate; the
 /// others mirror `scott::planning::Gate` one for one.
 pub const EMPYREAN_GATE_NONE: u8 = 0;
@@ -503,24 +726,24 @@ pub const EMPYREAN_GATE_MAGNITUDE: u8 = 2;
 pub const EMPYREAN_GATE_ELEVATION: u8 = 3;
 /// The Sun rose above the configured darkness threshold (dawn).
 pub const EMPYREAN_GATE_DARKNESS: u8 = 4;
-/// No gate closed it — the window ran to the end of its night (or of the
+/// No gate closed it; the window ran to the end of its night (or of the
 /// surveyed span).
 pub const EMPYREAN_GATE_END_OF_NIGHT: u8 = 5;
 
-/// How a night anchor's epoch was chosen — the
+/// How a night anchor's epoch was chosen: the
 /// [`EmpyreanAnchor::policy`] value set. Mirrors
 /// `scott::planning::AnchorPolicy`; the `ExplicitUTC` epoch itself rides on
 /// [`EmpyreanAnchor::epoch_mjd_tdb`].
 pub const EMPYREAN_ANCHOR_POLICY_NEAREST_OBSERVABLE_TO_MIDNIGHT: u8 = 0;
 /// The local solar midnight itself, observable or not.
 pub const EMPYREAN_ANCHOR_POLICY_MIDNIGHT: u8 = 1;
-/// The target's transit — its maximum altitude while the site is dark.
+/// The target's transit: its maximum altitude while the site is dark.
 pub const EMPYREAN_ANCHOR_POLICY_TRANSIT: u8 = 2;
 /// A caller-supplied UTC epoch
 /// ([`EmpyreanObservatoryConfig::explicit_anchor_utc_mjd_tdb`]).
 pub const EMPYREAN_ANCHOR_POLICY_EXPLICIT_UTC: u8 = 3;
 
-/// A per-orbit [`EmpyreanVisibilityResult`] was delivered — its
+/// A per-orbit [`EmpyreanVisibilityResult`] was delivered: its
 /// `error_code` is this, and its observatory data is populated.
 pub const EMPYREAN_PLANNING_ERROR_NONE: i32 = 0;
 /// Invalid time window or step for the survey.
@@ -562,14 +785,62 @@ pub const EMPYREAN_PLANNING_ERROR_ASTROMETRY_FRAME_NOT_ICRF: i32 = 17;
 pub const EMPYREAN_PLANNING_ERROR_SPK_SUBSTITUTED_BODY: i32 = 18;
 /// A prior covariance that had to reach the metrics helpers was not finite.
 pub const EMPYREAN_PLANNING_ERROR_NON_FINITE_PRIOR_COVARIANCE: i32 = 19;
-/// A `[ObservatoryConfig]`'s twilight thresholds were invalid — not finite,
+/// A `[ObservatoryConfig]`'s twilight thresholds were invalid: not finite,
 /// or not strictly descending (sunset > civil > nautical > astronomical).
 /// (NEW in 0.11.0.)
 pub const EMPYREAN_PLANNING_ERROR_INVALID_OBSERVATORY_CONFIG: i32 = 20;
-/// The local-solar-time conversion the night product keys on failed — an
+/// The local-solar-time conversion the night product keys on failed: an
 /// epoch with no UTC representation. (NEW in 0.11.0.)
 pub const EMPYREAN_PLANNING_ERROR_NIGHT_TIME_CONVERSION: i32 = 21;
-/// A planning error outside the visibility survey's reachable set — a fold,
+/// The prior is a sampled covariance (a Monte Carlo or sigma-point result
+/// carried as a prior): a plan reads the prior as a Gaussian and refuses a
+/// sampled one by name. `SampledCovarianceAsPrior`.
+pub const EMPYREAN_PLANNING_ERROR_SAMPLED_COVARIANCE_AS_PRIOR: i32 = 22;
+/// A Monte Carlo member was destroyed before the epoch the plan reads,
+/// so no product at that epoch describes it.
+/// `MemberDestroyedBeforeEpoch`.
+pub const EMPYREAN_PLANNING_ERROR_MEMBER_DESTROYED_BEFORE_EPOCH: i32 = 23;
+/// The flight that counts the destruction probability at an encounter
+/// failed. `DestructionProbabilityFlightFailed`.
+pub const EMPYREAN_PLANNING_ERROR_DESTRUCTION_PROBABILITY_FLIGHT_FAILED: i32 = 24;
+/// Too few Monte Carlo members survive to read a covariance from them.
+/// `MonteCarloSurvivorsBelowFloor`.
+pub const EMPYREAN_PLANNING_ERROR_MONTE_CARLO_SURVIVORS_BELOW_FLOOR: i32 = 25;
+// Codes 26 to 35 are the refusals the plan entries added in 0.12. The two
+// planning variants the engine removed (a Marsden prior on an undeclared
+// coefficient, a non-gravitational covariance required) have no code in this
+// numbering and none is ever assigned to another cause.
+/// A radar candidate names a station that is closed at the candidate's receive epoch (an Arecibo candidate on or after 2020-08-10, say).
+/// Mirrors `scott::planning::PlanningError::RadarStationClosed`.
+pub const EMPYREAN_PLANNING_ERROR_RADAR_STATION_CLOSED: i32 = 26;
+/// A station's closing date is not a calendar date the engine can stamp.
+/// Mirrors `scott::planning::PlanningError::InvalidStationClosingDate`.
+pub const EMPYREAN_PLANNING_ERROR_INVALID_STATION_CLOSING_DATE: i32 = 27;
+/// An optical candidate names a station that has no optical capability.
+/// Mirrors `scott::planning::PlanningError::NoOpticalCapability`.
+pub const EMPYREAN_PLANNING_ERROR_NO_OPTICAL_CAPABILITY: i32 = 28;
+/// A candidate's sigma is not a finite positive number.
+/// Mirrors `scott::planning::PlanningError::InvalidCandidateSigma`.
+pub const EMPYREAN_PLANNING_ERROR_INVALID_CANDIDATE_SIGMA: i32 = 29;
+/// A candidate names an astrometric catalogue the weighting does not know.
+/// Mirrors `scott::planning::PlanningError::UnknownCandidateCatalog`.
+pub const EMPYREAN_PLANNING_ERROR_UNKNOWN_CANDIDATE_CATALOG: i32 = 30;
+/// A candidate's program code is not one the station's rules know.
+/// Mirrors `scott::planning::PlanningError::InvalidCandidateProgram`.
+pub const EMPYREAN_PLANNING_ERROR_INVALID_CANDIDATE_PROGRAM: i32 = 31;
+/// The plan's weighting configuration is not valid.
+/// Mirrors `scott::planning::PlanningError::InvalidWeightingConfig`.
+pub const EMPYREAN_PLANNING_ERROR_INVALID_WEIGHTING_CONFIG: i32 = 32;
+/// The weighting the plan uses refused a candidate's observation type.
+/// Mirrors `scott::planning::PlanningError::CandidateTypeRefused`.
+pub const EMPYREAN_PLANNING_ERROR_CANDIDATE_TYPE_REFUSED: i32 = 33;
+/// A candidate's epoch has no UTC date the weighting can read.
+/// Mirrors `scott::planning::PlanningError::CandidateEpochUnstampable`.
+pub const EMPYREAN_PLANNING_ERROR_CANDIDATE_EPOCH_UNSTAMPABLE: i32 = 34;
+/// A candidate asks for a noise model that is not Gaussian; a plan weights Gaussian rows only.
+/// Mirrors `scott::planning::PlanningError::NonGaussianCandidateNoiseModel`.
+pub const EMPYREAN_PLANNING_ERROR_NON_GAUSSIAN_CANDIDATE_NOISE_MODEL: i32 = 35;
+/// A planning error outside the visibility survey's reachable set: a fold,
 /// encounter-B-plane, output-epoch transport, second-order or sampled-rung
 /// refusal that `empyrean_compute_visibility` does not exercise. The engine's
 /// full typed cause is always carried in
@@ -577,14 +848,14 @@ pub const EMPYREAN_PLANNING_ERROR_NIGHT_TIME_CONVERSION: i32 = 21;
 /// kind as "outside the survey".
 pub const EMPYREAN_PLANNING_ERROR_OTHER: i32 = 99;
 
-/// One epoch's observability from one observatory — mirrors
+/// One epoch's observability from one observatory; mirrors
 /// `scott::planning::VisibilityPoint` field for field. The four `*_ok`
 /// flags are the individual gates and [`observable`](Self::observable) is
 /// their conjunction, so a caller sees WHICH condition closed a window.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EmpyreanVisibilityPoint {
-    /// Epoch — MJD, TDB.
+    /// Epoch (MJD, TDB).
     pub epoch_mjd_tdb: f64,
     /// Solar elongation (degrees).
     pub solar_elongation_deg: f64,
@@ -609,7 +880,7 @@ pub struct EmpyreanVisibilityPoint {
     /// 1 when the solar-elongation gate passes.
     pub elongation_ok: u8,
     /// 1 when [`mag`](Self::mag) carries a predicted apparent magnitude; 0
-    /// when the orbit has no photometry — the magnitude gate is then NOT
+    /// when the orbit has no photometry; the magnitude gate is then NOT
     /// applicable (and [`magnitude_ok`](Self::magnitude_ok) is 0, never a
     /// vacuous pass).
     pub has_mag: u8,
@@ -644,20 +915,41 @@ pub struct EmpyreanVisibilityPoint {
     /// [`has_moon_illuminated_fraction`](Self::has_moon_illuminated_fraction)
     /// is 1.
     pub moon_illuminated_fraction: f64,
-    /// Target–observer–Moon angle (degrees), independent of any horizon.
+    /// Target-observer-Moon angle (degrees), independent of any horizon.
     pub lunar_elongation_deg: f64,
+    /// The `EMPYREAN_COVARIANCE_KIND_*` of the sky covariance this row was
+    /// delivered with; `-1` when the row carries none (an orbit without a
+    /// covariance, or one the engine withheld). Under `Auto` each row is
+    /// certified on its own, so the kinds of one survey can differ by row.
+    pub covariance_kind: i32,
+    /// 1 when this row is past an encounter that may have destroyed the
+    /// object with a probability too large for a Gaussian, and the next four
+    /// fields state it; 0 otherwise.
+    pub has_destruction_probability: u8,
+    /// The best estimate of the destruction probability before this row's
+    /// emission epoch; NaN when `has_destruction_probability` is 0.
+    pub destruction_probability: f64,
+    /// The bound the decisions read; equal to `destruction_probability` unless the object is
+    /// captured, or an encounter's target-plane covariance is stretched so far that its
+    /// determinant is rounding error and the bound also covers the minor axis the rounding
+    /// hides. NaN when `has_destruction_probability` is 0.
+    pub destruction_probability_upper: f64,
+    /// The `EMPYREAN_COVARIANCE_KIND_*` rung the probability was read on.
+    pub destruction_probability_rung: u8,
+    /// 1 when the row's covariance is conditioned on survival.
+    pub destruction_probability_conditioned: u8,
 }
 
-/// A contiguous window of observability — mirrors
+/// A contiguous window of observability; mirrors
 /// `scott::planning::VisibilityWindow`. Used both for the whole-survey
 /// windows and for a [`EmpyreanNight`]'s intervals (whose boundaries are
 /// bisection-refined to one second).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EmpyreanVisibilityWindow {
-    /// Window start — MJD, TDB.
+    /// Window start (MJD, TDB).
     pub start_epoch_mjd_tdb: f64,
-    /// Window end — MJD, TDB.
+    /// Window end (MJD, TDB).
     pub end_epoch_mjd_tdb: f64,
     /// Peak solar elongation during the window (degrees).
     pub peak_elongation_deg: f64,
@@ -676,14 +968,14 @@ pub struct EmpyreanVisibilityWindow {
     /// 1 when [`max_altitude_epoch_mjd_tdb`](Self::max_altitude_epoch_mjd_tdb)
     /// is set.
     pub has_max_altitude_epoch: u8,
-    /// Epoch of the maximum altitude — MJD, TDB.
+    /// Epoch of the maximum altitude (MJD, TDB).
     pub max_altitude_epoch_mjd_tdb: f64,
-    /// The gate that closed the window — an `EMPYREAN_GATE_*` value
+    /// The gate that closed the window: an `EMPYREAN_GATE_*` value
     /// (`EMPYREAN_GATE_NONE` when the engine reported none).
     pub closing_gate: u8,
 }
 
-/// The circumstances at a night anchor epoch — mirrors
+/// The circumstances at a night anchor epoch; mirrors
 /// `scott::planning::AnchorCircumstances`. Read off the single ephemeris row
 /// generated at the anchor epoch (never interpolated). The target and Moon
 /// altitudes are villeneuve's geocentric vertical; the Sun altitude is
@@ -700,7 +992,7 @@ pub struct EmpyreanAnchorCircumstances {
     pub solar_elongation_deg: f64,
     /// Solar phase angle (degrees).
     pub phase_angle_deg: f64,
-    /// Target–observer–Moon angle (degrees).
+    /// Target-observer-Moon angle (degrees).
     pub lunar_elongation_deg: f64,
     /// 1 when the Moon altitude is set; 0 for a horizonless observer.
     pub has_moon_altitude_deg: u8,
@@ -734,11 +1026,11 @@ pub struct EmpyreanAnchorCircumstances {
     /// 1 when [`sky_covariance`](Self::sky_covariance) carries the row's sky
     /// covariance; 0 when the orbit carries no covariance.
     pub has_sky_covariance: u8,
-    /// Derivation tag of the sky covariance — an `EMPYREAN_COVARIANCE_KIND_*`
+    /// Derivation tag of the sky covariance: an `EMPYREAN_COVARIANCE_KIND_*`
     /// value; `EMPYREAN_COVARIANCE_KIND_UNKNOWN` when absent.
     pub sky_covariance_kind: u8,
     /// The row's sky covariance under the requested uncertainty method, as
-    /// ONE self-describing packed joint — the same `EmpyreanPackedJoint`
+    /// ONE self-describing packed joint: the same `EmpyreanPackedJoint`
     /// struct and lower-triangle packing the propagation / ephemeris rows
     /// carry. The absent joint (`width == 0`, null `tri`) when
     /// [`has_sky_covariance`](Self::has_sky_covariance) is 0. Freed by
@@ -746,7 +1038,7 @@ pub struct EmpyreanAnchorCircumstances {
     pub sky_covariance: EmpyreanPackedJoint,
 }
 
-/// The structure of one local night at one observatory — mirrors
+/// The structure of one local night at one observatory; mirrors
 /// `scott::planning::Night`. The two solar-noon epochs always carry a value;
 /// the nine twilight / midnight epochs are `has_*` + value (a `None` crossing
 /// is a polar case, or a surveyed span that did not reach it, with the reason
@@ -755,49 +1047,49 @@ pub struct EmpyreanAnchorCircumstances {
 pub struct EmpyreanNight {
     /// Local civil date year.
     pub local_date_year: i64,
-    /// Local civil date month (1–12).
+    /// Local civil date month (1-12).
     pub local_date_month: u32,
-    /// Local civil date day (1–31).
+    /// Local civil date day (1-31).
     pub local_date_day: u32,
-    /// Local solar noon that opens the night — MJD, TDB.
+    /// Local solar noon that opens the night (MJD, TDB).
     pub noon_start_mjd_tdb: f64,
-    /// Local solar noon that closes the night — MJD, TDB.
+    /// Local solar noon that closes the night (MJD, TDB).
     pub noon_end_mjd_tdb: f64,
     /// 1 when the evening sunset crossing was found.
     pub has_sunset: u8,
-    /// Evening crossing of the sunset threshold — MJD, TDB.
+    /// Evening crossing of the sunset threshold (MJD, TDB).
     pub sunset_mjd_tdb: f64,
     /// 1 when the evening civil-twilight crossing was found.
     pub has_civil_dusk: u8,
-    /// Evening civil-twilight crossing — MJD, TDB.
+    /// Evening civil-twilight crossing (MJD, TDB).
     pub civil_dusk_mjd_tdb: f64,
     /// 1 when the evening nautical-twilight crossing was found.
     pub has_nautical_dusk: u8,
-    /// Evening nautical-twilight crossing — MJD, TDB.
+    /// Evening nautical-twilight crossing (MJD, TDB).
     pub nautical_dusk_mjd_tdb: f64,
     /// 1 when the evening astronomical-twilight crossing was found.
     pub has_astronomical_dusk: u8,
-    /// Evening astronomical-twilight crossing — MJD, TDB.
+    /// Evening astronomical-twilight crossing (MJD, TDB).
     pub astronomical_dusk_mjd_tdb: f64,
     /// 1 when the local solar midnight was found.
     pub has_local_solar_midnight: u8,
-    /// Local solar midnight (Sun-altitude minimum) — MJD, TDB.
+    /// Local solar midnight (Sun-altitude minimum; MJD, TDB).
     pub local_solar_midnight_mjd_tdb: f64,
     /// 1 when the morning astronomical-twilight crossing was found.
     pub has_astronomical_dawn: u8,
-    /// Morning astronomical-twilight crossing — MJD, TDB.
+    /// Morning astronomical-twilight crossing (MJD, TDB).
     pub astronomical_dawn_mjd_tdb: f64,
     /// 1 when the morning nautical-twilight crossing was found.
     pub has_nautical_dawn: u8,
-    /// Morning nautical-twilight crossing — MJD, TDB.
+    /// Morning nautical-twilight crossing (MJD, TDB).
     pub nautical_dawn_mjd_tdb: f64,
     /// 1 when the morning civil-twilight crossing was found.
     pub has_civil_dawn: u8,
-    /// Morning civil-twilight crossing — MJD, TDB.
+    /// Morning civil-twilight crossing (MJD, TDB).
     pub civil_dawn_mjd_tdb: f64,
     /// 1 when the morning sunrise crossing was found.
     pub has_sunrise: u8,
-    /// Morning sunrise crossing — MJD, TDB.
+    /// Morning sunrise crossing (MJD, TDB).
     pub sunrise_mjd_tdb: f64,
     /// Observable intervals within the night (boundaries refined to one
     /// second). Owned array; freed by [`empyrean_visibility_result_free`].
@@ -816,16 +1108,16 @@ pub struct EmpyreanNight {
 }
 
 /// A night anchor: the epoch chosen under one policy and the circumstances
-/// there — mirrors `scott::planning::Anchor`.
+/// there; mirrors `scott::planning::Anchor`.
 #[repr(C)]
 pub struct EmpyreanAnchor {
-    /// The policy that chose the epoch — an `EMPYREAN_ANCHOR_POLICY_*` value.
+    /// The policy that chose the epoch: an `EMPYREAN_ANCHOR_POLICY_*` value.
     pub policy: u8,
     /// 1 when [`epoch_mjd_tdb`](Self::epoch_mjd_tdb) is set (0 when the policy
     /// has no epoch this night, e.g. nearest-observable with no observable
     /// interval).
     pub has_epoch: u8,
-    /// The chosen epoch — MJD, TDB. Meaningful only when
+    /// The chosen epoch (MJD, TDB). Meaningful only when
     /// [`has_epoch`](Self::has_epoch) is 1.
     pub epoch_mjd_tdb: f64,
     /// 1 when the target passes all four gates at the anchor epoch; 0 when
@@ -841,7 +1133,7 @@ pub struct EmpyreanAnchor {
     pub circumstances: EmpyreanAnchorCircumstances,
 }
 
-/// Per-observatory visibility data — mirrors
+/// Per-observatory visibility data; mirrors
 /// `scott::planning::ObservatoryVisibility`.
 #[repr(C)]
 pub struct EmpyreanObservatoryVisibility {
@@ -867,12 +1159,12 @@ pub struct EmpyreanObservatoryVisibility {
     pub note: *mut c_char,
 }
 
-/// One orbit's visibility survey outcome — mirrors
+/// One orbit's visibility survey outcome; mirrors
 /// `scott::planning::VisibilityResult`, plus the per-orbit delivery channel
 /// (the engine returns each orbit's survey as its own `Result`).
 ///
-/// The survey-wide provenance — the resolved covariance method and the
-/// Earth-orientation summary — is carried here (as in the engine), where it
+/// The survey-wide provenance, the resolved covariance method and the
+/// Earth-orientation summary, is carried here (as in the engine), where it
 /// belongs to the whole survey rather than to one observatory.
 #[repr(C)]
 pub struct EmpyreanVisibilityResult {
@@ -881,12 +1173,12 @@ pub struct EmpyreanVisibilityResult {
     /// 1 when this orbit's survey was delivered; 0 when it failed (see
     /// [`error_code`](Self::error_code) / [`error_message`](Self::error_message)).
     pub delivered: u8,
-    /// `EMPYREAN_PLANNING_ERROR_*` code — `_NONE` (0) when delivered.
+    /// `EMPYREAN_PLANNING_ERROR_*` code: `_NONE` (0) when delivered.
     pub error_code: i32,
     /// The engine's typed failure message when not delivered; null when
     /// delivered. Owned; freed on release.
     pub error_message: *mut c_char,
-    /// The covariance method every sky search box was produced under — an
+    /// The covariance method every sky search box was produced under: an
     /// `EMPYREAN_COVARIANCE_KIND_*` value (never `Auto`). Meaningful only when
     /// delivered.
     pub resolved_method: u8,
@@ -897,7 +1189,7 @@ pub struct EmpyreanVisibilityResult {
     /// Survey epochs resolved from the Earth-orientation kernels.
     pub earth_orientation_bpc_epochs: usize,
     /// Survey epochs served by the analytic IAU 2006 model (below the
-    /// 1962-02-01 mandate floor) — NON-ZERO means degraded site geometry.
+    /// 1962-02-01 mandate floor): NON-ZERO means degraded site geometry.
     pub earth_orientation_analytic_iau_2006_epochs: usize,
     /// Per-observatory visibility. Owned array; freed on release. Null/0 when
     /// not delivered.
@@ -967,17 +1259,26 @@ fn radar_mode_from_u8(m: u8) -> Result<RadarMode, String> {
 }
 
 fn build_planned(c: &EmpyreanPlannedObservation) -> Result<PlannedObservation, String> {
-    let epoch = Epoch::from_mjd_tdb(c.epoch_mjd_tdb);
+    let epoch = Epoch::from_mjd(c.epoch_mjd_tdb);
     match c.kind {
         0 => {
             let code = cstr_to_string(c.optical_code, "optical station code")?;
-            Ok(PlannedObservation::optical(
-                Station::optical(
-                    code,
-                    [c.optical_sigma_ra_arcsec, c.optical_sigma_dec_arcsec],
-                ),
-                epoch,
-            ))
+            let mut station = Station::optical(
+                code,
+                [c.optical_sigma_ra_arcsec, c.optical_sigma_dec_arcsec],
+            );
+            if let Some(capability) = station.optical.as_mut() {
+                // NULL keeps the engine's default catalogue; "" states none.
+                if !c.optical_catalog.is_null() {
+                    let catalog = cstr_to_string(c.optical_catalog, "optical_catalog")?;
+                    capability.catalog = (!catalog.is_empty()).then_some(catalog);
+                }
+                if !c.optical_program.is_null() {
+                    let program = cstr_to_string(c.optical_program, "optical_program")?;
+                    capability.program = (!program.is_empty()).then_some(program);
+                }
+            }
+            Ok(PlannedObservation::optical(station, epoch))
         }
         1 => {
             let tx = radar_station_preset(c.radar_transmit_station, "transmit")?;
@@ -1031,7 +1332,7 @@ fn engine_default_max_sun_altitude_deg() -> f64 {
     ObservatoryConfig::new("", [0.0, 0.0]).max_sun_altitude_deg
 }
 
-fn build_planning_config(c: &EmpyreanPlanningConfig) -> Result<PlanningConfig, String> {
+pub(crate) fn build_planning_config(c: &EmpyreanPlanningConfig) -> Result<PlanningConfig, String> {
     let force_model = int_to_force_model(c.force_model)?.into();
 
     let obs_slice: &[EmpyreanObservatoryConfig] =
@@ -1045,9 +1346,9 @@ fn build_planning_config(c: &EmpyreanPlanningConfig) -> Result<PlanningConfig, S
         let code = cstr_to_string(o.obs_code, "observatory code")?;
         // Every field is set explicitly rather than by struct update
         // from a default, so a field the engine grows is a compile break
-        // here — at the marshal boundary — instead of a silently
+        // here, at the marshal boundary, instead of a silently
         // defaulted visibility gate.
-        // The night-product twilight thresholds default — as a group — to
+        // The night-product twilight thresholds default, as a group, to
         // the engine's own values when the caller does not opt in, read off
         // a fresh engine config rather than restated as literals so a moved
         // convention is a build-time, not a silent, change. `min_elevation_deg`
@@ -1089,7 +1390,7 @@ fn build_planning_config(c: &EmpyreanPlanningConfig) -> Result<PlanningConfig, S
                 engine_defaults.astronomical_twilight_sun_altitude_deg
             },
             explicit_anchor_utc: if o.has_explicit_anchor_utc != 0 {
-                Some(Epoch::from_mjd_tdb(o.explicit_anchor_utc_mjd_tdb))
+                Some(Epoch::from_mjd(o.explicit_anchor_utc_mjd_tdb))
             } else {
                 None
             },
@@ -1097,17 +1398,17 @@ fn build_planning_config(c: &EmpyreanPlanningConfig) -> Result<PlanningConfig, S
     }
 
     // Five fields the villeneuve 1.26.0 / scott 1.19.0 pin added to the
-    // engine `PlanningConfig` (`max_light_time_iterations`,
+    // engine `PlanningConfig` (`physical_history_conditioning`,
     // `excluded_perturbers`, `origin_switching`, `output_epoch`,
-    // `transport_cache`). This ABI exposes no knob for any of them yet — the
-    // same deferral as `uncertainty_method` / `weighting` below — so each
+    // `transport_cache`). This ABI exposes no knob for any of them yet (the
+    // same deferral as `uncertainty_method` / `weighting` below), so each
     // is pinned to the engine's own documented planning default, read
     // field-by-field from `PlanningConfig::default()`
     // rather than by a `..Default::default()` struct-update, so a field the
     // engine grows next is a compile break here (at the marshal boundary)
     // rather than a silently defaulted plan. Four of the five preserve the
-    // behaviour of a seam that never surfaced them —
-    // `max_light_time_iterations = 3`, no perturber exclusions, villeneuve's
+    // behaviour of a seam that never surfaced them:
+    // no physical-history conditioning, no perturber exclusions, villeneuve's
     // library origin-switching, and no transport cache. The fifth,
     // `output_epoch = LastObservation`, is NOT behaviour-preserving relative
     // to the prior (IOD) epoch: it transports the plan's prior and posterior
@@ -1120,12 +1421,17 @@ fn build_planning_config(c: &EmpyreanPlanningConfig) -> Result<PlanningConfig, S
     let engine_defaults = PlanningConfig::default();
     Ok(PlanningConfig {
         force_model,
-        epsilon: c.epsilon,
-        max_light_time_iterations: engine_defaults.max_light_time_iterations,
+        epsilon: if c.epsilon > 0.0 {
+            c.epsilon
+        } else {
+            crate::propagate::EMPYREAN_DEFAULT_GR15_EPSILON
+        },
+        physical_history_conditioning: engine_defaults.physical_history_conditioning,
         excluded_perturbers: engine_defaults.excluded_perturbers,
         origin_switching: engine_defaults.origin_switching,
         output_epoch: engine_defaults.output_epoch,
         transport_cache: engine_defaults.transport_cache,
+        assess_expansion_validity: c.assess_expansion_validity != 0,
         observatories,
         num_threads: if c.num_threads < 0 {
             None
@@ -1142,11 +1448,13 @@ fn build_planning_config(c: &EmpyreanPlanningConfig) -> Result<PlanningConfig, S
         // the fold; every other method is honoured and its resolved kind rides
         // out on `EmpyreanPlanResult::resolved_method`.
         //
-        // `weighting` stays pinned (not a `Default`, and no C knob yet):
-        // `None` is the raw per-candidate σ this seam has always consumed
-        // unmodified, and the engine's default may move.
+        // `weighting` is the caller's: the one carrier the fit takes, built by
+        // the one builder. The engine's default is the empyrean weighting, which
+        // `empyrean_planning_config_default` states; it is never substituted
+        // for a zero-initialized struct.
         uncertainty_method: flat_to_uncertainty_method(&c.uncertainty_method)?.into(),
-        weighting: None,
+        weighting: crate::od::build_weighting_from_c(&c.weighting)
+            .map_err(|e| format!("planning weighting: {e}"))?,
     })
 }
 
@@ -1154,7 +1462,7 @@ fn metrics_to_c(m: &CovarianceMetrics) -> EmpyreanCovarianceMetrics {
     // `CovarianceMetrics` carries the absolute `log_det` under the
     // `Linear` transport (and at the prior epoch) and withholds it under a
     // nonlinear one, naming the transport on `log_det_withheld` rather
-    // than leaving a bare `None` — exactly one of the two is `Some`. The
+    // than leaving a bare `None`; exactly one of the two is `Some`. The
     // reason tag is authoritative: when it is present the value is `NaN`
     // and the tag says why; when it is absent the value is delivered. So
     // a `NaN` on this struct never arrives without a non-`NONE`
@@ -1201,7 +1509,7 @@ fn owned_cstr(s: &str) -> *mut c_char {
 fn candidate_to_c(c: &CandidateInfo) -> EmpyreanPlanCandidate {
     // Radar candidates carry the link-budget outputs the fit's
     // measurement σ was derived from; pass them through verbatim
-    // (provenance notes as owned strings — a C-side code mapping would
+    // (provenance notes as owned strings: a C-side code mapping would
     // silently drop future engine notes).
     let (kind, radar_snr, radar_range_km, radar_mode, prov) = match &c.kind {
         CandidateKind::Optical => (0u8, f64::NAN, f64::NAN, -1i32, None),
@@ -1227,6 +1535,13 @@ fn candidate_to_c(c: &CandidateInfo) -> EmpyreanPlanCandidate {
         }
         _ => (std::ptr::null_mut(), 0),
     };
+    let (
+        has_destruction_probability,
+        destruction_probability,
+        destruction_probability_upper,
+        destruction_probability_rung,
+        destruction_probability_conditioned,
+    ) = destruction_probability_to_c(c.destruction_probability.as_ref());
     EmpyreanPlanCandidate {
         index: c.index,
         obs_code: owned_cstr(&c.obs_code),
@@ -1248,6 +1563,42 @@ fn candidate_to_c(c: &CandidateInfo) -> EmpyreanPlanCandidate {
         radar_provenance,
         num_radar_provenance,
         radar_mode,
+        has_destruction_probability,
+        destruction_probability,
+        destruction_probability_upper,
+        destruction_probability_rung,
+        destruction_probability_conditioned,
+        sky_mean_shift_arcsec: c.sky_mean_shift_arcsec.unwrap_or([f64::NAN; 2]),
+        curvature_index: c.curvature_index.unwrap_or([f64::NAN; 2]),
+        has_weighting: u8::from(c.weighting.is_some()),
+        sigma_ra_stated_arcsec: c
+            .weighting
+            .as_ref()
+            .map_or(f64::NAN, |w| w.sigma_ra_stated_arcsec),
+        sigma_dec_stated_arcsec: c
+            .weighting
+            .as_ref()
+            .map_or(f64::NAN, |w| w.sigma_dec_stated_arcsec),
+        sigma_ra_used_arcsec: c
+            .weighting
+            .as_ref()
+            .map_or(f64::NAN, |w| w.sigma_ra_used_arcsec),
+        sigma_dec_used_arcsec: c
+            .weighting
+            .as_ref()
+            .map_or(f64::NAN, |w| w.sigma_dec_used_arcsec),
+        sigma_source: c
+            .weighting
+            .as_ref()
+            .map_or(crate::od::EMPYREAN_SIGMA_SOURCE_NOT_WEIGHTED, |w| {
+                crate::od::sigma_source_to_c(&w.sigma_source)
+            }),
+        sigma_scale_applied: c
+            .weighting
+            .as_ref()
+            .map_or(f64::NAN, |w| w.sigma_scale_applied),
+        weighting_catalog: owned_cstr_opt(c.weighting.as_ref().and_then(|w| w.catalog.as_deref())),
+        weighting_program: owned_cstr_opt(c.weighting.as_ref().and_then(|w| w.program.as_deref())),
     }
 }
 
@@ -1283,6 +1634,16 @@ fn plan_result_to_c(plan: &PlanResult, out: *mut EmpyreanPlanResult) {
     } else {
         Box::into_raw(eph_points.into_boxed_slice()) as *mut EmpyreanPlanEphemerisPoint
     };
+    let survival = survival_to_c(plan.survival.as_ref());
+    let (has_through, has_fwd, fwd, has_bwd, bwd) =
+        survival_window_to_c(plan.conditioned_through.as_ref());
+    let (triggers, num_triggers) =
+        crate::auto::boxed(plan.escalation_triggers.iter().map(trigger_to_c).collect());
+    let (branch_gains, num_branch_gains) =
+        crate::auto::boxed(plan.branch_gains.iter().map(branch_gain_to_c).collect());
+    let (planning_warnings, num_planning_warnings) =
+        planning_warnings_to_c(&plan.planning_warnings);
+    let (warnings, num_warnings) = crate::warnings::propagation_warnings_to_c(&plan.warnings);
     unsafe {
         (*out).orbit_id = owned_cstr(&plan.orbit_id);
         (*out).prior = metrics_to_c(&plan.prior);
@@ -1293,28 +1654,109 @@ fn plan_result_to_c(plan: &PlanResult, out: *mut EmpyreanPlanResult) {
         (*out).active_width = plan.active_width;
         (*out).ephemeris = eph_ptr;
         (*out).num_ephemeris = num_ephemeris;
-        // The kind the fold resolved to, in the covariance-kind vocabulary
-        // — `Auto` already collapsed to the kind it ran. Passed through
+        // The kind the fold resolved to, in the covariance-kind vocabulary,
+        // `Auto` already collapsed to the kind it ran. Passed through
         // verbatim so the search box's resolved kind and the metrics'
         // `log_det_withheld` beside it never disagree.
         (*out).resolved_method = covariance_kind_to_u8(plan.resolved_method);
+        (*out).has_survival = survival.has_survival;
+        (*out).survival_destruction_probability = survival.destruction_probability;
+        (*out).survival_destruction_probability_upper = survival.destruction_probability_upper;
+        (*out).survival_conditioned = survival.conditioned;
+        (*out).survival_encounters = survival.encounters;
+        (*out).num_survival_encounters = survival.num_encounters;
+        (*out).survival_census = survival.census;
+        (*out).support_census = census_to_c(plan.posterior_support_census.as_ref());
+        (*out).has_conditioned_through = has_through;
+        (*out).has_conditioned_forward = has_fwd;
+        (*out).conditioned_forward_mjd_tdb = fwd;
+        (*out).has_conditioned_backward = has_bwd;
+        (*out).conditioned_backward_mjd_tdb = bwd;
+        (*out).triggers = triggers;
+        (*out).num_triggers = num_triggers;
+        (*out).branch_gains = branch_gains;
+        (*out).num_branch_gains = num_branch_gains;
+        (*out).detection_bound_nats = detection_bound_to_c(&plan.detection_information);
+        (*out).resolved_report_method = covariance_kind_to_u8(plan.resolved_report_method);
+        (*out).planning_warnings = planning_warnings;
+        (*out).num_planning_warnings = num_planning_warnings;
+        (*out).warnings = warnings;
+        (*out).num_warnings = num_warnings;
+        (*out).report_epoch_mjd_tdb = plan.report_epoch.mjd_tdb();
+        (*out).prior_epoch_mjd_tdb = plan.prior_epoch.mjd_tdb();
+        (*out).prior_sigma_a2 = plan.prior_sigma_a2.unwrap_or(f64::NAN);
+        (*out).posterior_sigma_a2 = plan.posterior_sigma_a2.unwrap_or(f64::NAN);
     }
 }
 
 // ── Entry points ────────────────────────────────────────────────────
 
+/// Restate an orbit the way the planner reads its prior: Cartesian, about the
+/// Solar System barycentre, in the frame the orbit already has.
+///
+/// The planner folds every candidate's sensitivity chain against the prior in
+/// one barycentric Cartesian basis, but a fit is about the Sun and may be in
+/// elements; every other entry point takes an orbit in any representation,
+/// frame and origin. The restatement is the engine's own orbit transform, the
+/// one `empyrean_transform_orbits` runs, so the packed joint (every axis and
+/// cross term) is carried through the same Jacobian and the metrics equal
+/// those of the orbit transformed by hand. An orbit that is already Cartesian
+/// about the barycentre is passed on untouched.
+///
+/// The transform's typed warnings are returned beside the orbit, to be
+/// delivered with the plan's own.
+fn restate_for_planning(
+    ctx: &EmpyreanContext,
+    orbits: Orbits<AU>,
+) -> Result<(Orbits<AU>, Vec<PropagationWarning>), String> {
+    let Some(first) = orbits.coordinates().first().copied() else {
+        return Ok((orbits, Vec::new()));
+    };
+    if first.representation() == CoordinateRepresentation::Cartesian
+        && first.origin() == Origin::SolarSystemBarycenter
+    {
+        return Ok((orbits, Vec::new()));
+    }
+    let spk = (first.origin() != Origin::SolarSystemBarycenter).then(|| ctx.spk());
+    let transformed = orbits
+        .transform(
+            CoordinateRepresentation::Cartesian,
+            first.frame(),
+            Origin::SolarSystemBarycenter,
+            spk,
+            ctx.gm(),
+            // The linearized transport of the joint, as `empyrean_transform_orbits`.
+            &empyrean_core::determination::EngineUncertaintyMethod::FirstOrder,
+        )
+        .map_err(|e| {
+            format!(
+                "the planner's prior could not be restated as Cartesian about the barycentre: {e}"
+            )
+        })?;
+    Ok((transformed.orbits, transformed.warnings))
+}
+
 /// Evaluate an observation plan: how much each candidate observation would
 /// tighten the prior orbit covariance.
 ///
-/// `orbit` must carry a 6×6 Cartesian covariance (e.g. a `determine` result).
+/// `orbit` must carry a covariance (e.g. a `determine` result), in any
+/// representation, frame and origin: the planner restates it as Cartesian
+/// about the Solar System barycentre, in its own frame, with the engine's orbit
+/// transform that `empyrean_transform_orbits` runs, the joint covariance
+/// included, and delivers any warning that transform raised with the plan's.
 /// `planned` is an array of `num_planned` candidate observations. `orbit_id`
 /// may be null (defaults to `"orbit_0"`). On success populates `*result_out`
 /// (caller-allocated); free with [`empyrean_plan_result_free`].
 ///
-/// Returns 0 on success, -1 for a null/invalid argument, -3 if planning fails
-/// (missing/singular prior covariance, an infeasible or invalid candidate, an
-/// ephemeris-generation error), -99 on an internal panic. The error message is
-/// retrievable via `empyrean_last_error()`.
+/// Returns 0 on success; -1 for a null/invalid argument or a refusal of the
+/// caller's own input (an empty plan, a prior without a covariance or with a
+/// singular one, a custom station's code, a radar spec, the uncertainty
+/// method's settings); -2 when the context lacks data the plan needs (an
+/// observer epoch the loaded kernels do not reach); the engine's own category
+/// for any other planning failure (an infeasible candidate, an
+/// ephemeris-generation error); -99 on an internal panic. Before 0.12.0 every
+/// planning failure was -3. The error message is retrievable via
+/// `empyrean_last_error()`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn empyrean_evaluate_plan(
     ctx: *const EmpyreanContext,
@@ -1360,6 +1802,13 @@ pub unsafe extern "C" fn empyrean_evaluate_plan(
                 return e.code.unwrap_or(-1);
             }
         };
+        let (orbits, restating_warnings) = match restate_for_planning(ctx_ref, orbits) {
+            Ok(restated) => restated,
+            Err(e) => {
+                set_last_error(&e);
+                return -1;
+            }
+        };
 
         let mut planned_vec = Vec::with_capacity(planned_slice.len());
         for p in planned_slice {
@@ -1380,14 +1829,22 @@ pub unsafe extern "C" fn empyrean_evaluate_plan(
             }
         };
 
-        let plan = match evaluate_plan_single(ctx_ref, &orbits, &planned_vec, &plan_cfg) {
+        let mut plan = match evaluate_plan_single(ctx_ref, &orbits, &planned_vec, &plan_cfg) {
             Ok(p) => p,
             Err(e) => {
                 set_last_error(&format!("planning failed: {e}"));
-                return -3;
+                // The engine's own category, not one code for every failure: a
+                // refusal of the caller's own input (an empty plan, a prior
+                // with no or a singular covariance, a custom station's code, a
+                // radar spec, the method's settings) is `-1`, the remedy is
+                // different arguments; data the context lacks is `-2`; the
+                // rest of the planning failures keep the engine's category.
+                return e.error_code();
             }
         };
 
+        // What restating the prior raised comes first, then the plan's own.
+        plan.warnings.splice(0..0, restating_warnings);
         plan_result_to_c(&plan, result_out);
         0
     }));
@@ -1421,6 +1878,11 @@ pub unsafe extern "C" fn empyrean_plan_result_free(result: *mut EmpyreanPlanResu
                 if !c.obs_code.is_null() {
                     drop(unsafe { CString::from_raw(c.obs_code) });
                 }
+                for owned in [c.weighting_catalog, c.weighting_program] {
+                    if !owned.is_null() {
+                        drop(unsafe { CString::from_raw(owned) });
+                    }
+                }
                 if !c.radar_provenance.is_null() && c.num_radar_provenance > 0 {
                     let strs = unsafe {
                         Vec::from_raw_parts(
@@ -1444,11 +1906,28 @@ pub unsafe extern "C" fn empyrean_plan_result_free(result: *mut EmpyreanPlanResu
             });
         }
         unsafe {
+            crate::auto::free_boxed(res.survival_encounters, res.num_survival_encounters);
+            crate::auto::free_boxed(res.triggers, res.num_triggers);
+            crate::auto::free_boxed(res.branch_gains, res.num_branch_gains);
+            free_planning_warnings(res.planning_warnings, res.num_planning_warnings);
+            crate::warnings::free_warning_records(res.warnings, res.num_warnings);
+        }
+        unsafe {
             (*result).orbit_id = std::ptr::null_mut();
             (*result).candidates = std::ptr::null_mut();
             (*result).num_candidates = 0;
             (*result).ephemeris = std::ptr::null_mut();
             (*result).num_ephemeris = 0;
+            (*result).survival_encounters = std::ptr::null_mut();
+            (*result).num_survival_encounters = 0;
+            (*result).triggers = std::ptr::null_mut();
+            (*result).num_triggers = 0;
+            (*result).branch_gains = std::ptr::null_mut();
+            (*result).num_branch_gains = 0;
+            (*result).planning_warnings = std::ptr::null_mut();
+            (*result).num_planning_warnings = 0;
+            (*result).warnings = std::ptr::null_mut();
+            (*result).num_warnings = 0;
         }
     }));
 }
@@ -1513,6 +1992,13 @@ fn point_to_c(p: &VisibilityPoint) -> EmpyreanVisibilityPoint {
     let (has_moon_azimuth_deg, moon_azimuth_deg) = opt_f64_to_c(p.moon_azimuth_deg);
     let (has_moon_illuminated_fraction, moon_illuminated_fraction) =
         opt_f64_to_c(p.moon_illuminated_fraction);
+    let (
+        has_destruction_probability,
+        destruction_probability,
+        destruction_probability_upper,
+        destruction_probability_rung,
+        destruction_probability_conditioned,
+    ) = destruction_probability_to_c(p.destruction_probability.as_ref());
     EmpyreanVisibilityPoint {
         epoch_mjd_tdb: p.epoch.mjd_tdb(),
         solar_elongation_deg: p.solar_elongation_deg,
@@ -1534,6 +2020,14 @@ fn point_to_c(p: &VisibilityPoint) -> EmpyreanVisibilityPoint {
         has_moon_illuminated_fraction,
         moon_illuminated_fraction,
         lunar_elongation_deg: p.lunar_elongation_deg,
+        covariance_kind: p
+            .covariance_kind
+            .map_or(-1, |k| i32::from(covariance_kind_to_u8(k))),
+        has_destruction_probability,
+        destruction_probability,
+        destruction_probability_upper,
+        destruction_probability_rung,
+        destruction_probability_conditioned,
     }
 }
 
@@ -1749,7 +2243,7 @@ fn obs_vis_to_c(ov: &ObservatoryVisibility) -> EmpyreanObservatoryVisibility {
 }
 
 /// Map a [`PlanningError`] variant to its stable `EMPYREAN_PLANNING_ERROR_*`
-/// code. The match is EXHAUSTIVE and names every variant — a variant the
+/// code. The match is EXHAUSTIVE and names every variant: a variant the
 /// engine grows is a compile break here, not a silent miscode. Variants
 /// outside the visibility survey's reachable set (the fold, encounter,
 /// output-epoch, second-order and sampled-rung refusals that
@@ -1805,7 +2299,45 @@ fn planning_error_code(e: &PlanningError) -> i32 {
             EMPYREAN_PLANNING_ERROR_INVALID_OBSERVATORY_CONFIG
         }
         PlanningError::NightTimeConversion { .. } => EMPYREAN_PLANNING_ERROR_NIGHT_TIME_CONVERSION,
-        // Outside the survey's reachable set — a fold / encounter /
+        PlanningError::SampledCovarianceAsPrior { .. } => {
+            EMPYREAN_PLANNING_ERROR_SAMPLED_COVARIANCE_AS_PRIOR
+        }
+        PlanningError::MemberDestroyedBeforeEpoch { .. } => {
+            EMPYREAN_PLANNING_ERROR_MEMBER_DESTROYED_BEFORE_EPOCH
+        }
+        PlanningError::DestructionProbabilityFlightFailed { .. } => {
+            EMPYREAN_PLANNING_ERROR_DESTRUCTION_PROBABILITY_FLIGHT_FAILED
+        }
+        PlanningError::MonteCarloSurvivorsBelowFloor { .. } => {
+            EMPYREAN_PLANNING_ERROR_MONTE_CARLO_SURVIVORS_BELOW_FLOOR
+        }
+        PlanningError::RadarStationClosed { .. } => EMPYREAN_PLANNING_ERROR_RADAR_STATION_CLOSED,
+        PlanningError::InvalidStationClosingDate { .. } => {
+            EMPYREAN_PLANNING_ERROR_INVALID_STATION_CLOSING_DATE
+        }
+        PlanningError::NoOpticalCapability { .. } => EMPYREAN_PLANNING_ERROR_NO_OPTICAL_CAPABILITY,
+        PlanningError::InvalidCandidateSigma { .. } => {
+            EMPYREAN_PLANNING_ERROR_INVALID_CANDIDATE_SIGMA
+        }
+        PlanningError::UnknownCandidateCatalog { .. } => {
+            EMPYREAN_PLANNING_ERROR_UNKNOWN_CANDIDATE_CATALOG
+        }
+        PlanningError::InvalidCandidateProgram { .. } => {
+            EMPYREAN_PLANNING_ERROR_INVALID_CANDIDATE_PROGRAM
+        }
+        PlanningError::InvalidWeightingConfig { .. } => {
+            EMPYREAN_PLANNING_ERROR_INVALID_WEIGHTING_CONFIG
+        }
+        PlanningError::CandidateTypeRefused { .. } => {
+            EMPYREAN_PLANNING_ERROR_CANDIDATE_TYPE_REFUSED
+        }
+        PlanningError::CandidateEpochUnstampable { .. } => {
+            EMPYREAN_PLANNING_ERROR_CANDIDATE_EPOCH_UNSTAMPABLE
+        }
+        PlanningError::NonGaussianCandidateNoiseModel { .. } => {
+            EMPYREAN_PLANNING_ERROR_NON_GAUSSIAN_CANDIDATE_NOISE_MODEL
+        }
+        // Outside the survey's reachable set: a fold / encounter /
         // output-epoch / second-order / sampled-rung refusal. Named one by
         // one (never a `_` wildcard) so a new engine variant breaks the
         // build here; the full cause is on `error_message`.
@@ -1813,10 +2345,10 @@ fn planning_error_code(e: &PlanningError) -> i32 {
         | PlanningError::EncounterSTMUnavailable { .. }
         | PlanningError::NoCovarianceOnOrbit
         | PlanningError::SingularCovariance
+        | PlanningError::PriorSingularToWorkingPrecision { .. }
         | PlanningError::SingularInformationMatrix
         | PlanningError::FrameMismatch { .. }
         | PlanningError::OriginMismatch { .. }
-        | PlanningError::NonGravCovarianceRequired { .. }
         | PlanningError::MissingWideJacobian { .. }
         | PlanningError::RadarPredictionUnavailable { .. }
         | PlanningError::InvalidRadarSpec { .. }
@@ -1842,6 +2374,40 @@ fn planning_error_code(e: &PlanningError) -> i32 {
         | PlanningError::NonFiniteSecondOrderMoment { .. }
         | PlanningError::SecondOrderCurvatureDominant { .. }
         | PlanningError::SecondOrderSingularObservedAxis { .. }
+        | PlanningError::EncounterMemberCaptured { .. }
+        | PlanningError::EncounterMemberStruckOtherBody { .. }
+        | PlanningError::EncounterMemberNoPeriapsis { .. }
+        | PlanningError::EncounterMemberReferenceCrossingNotRecorded { .. }
+        | PlanningError::InvalidEncounterWindow { .. }
+        | PlanningError::InvalidEncounterEffectiveRadius { .. }
+        | PlanningError::EncounterTargetBodyUnsupported { .. }
+        | PlanningError::EncounterNominalNotHyperbolic { .. }
+        | PlanningError::EncounterEnsembleUnresolved { .. }
+        | PlanningError::EncounterDiscRefused { .. }
+        | PlanningError::EncounterInvariant { .. }
+        | PlanningError::CandidateAfterMemberImpact { .. }
+        | PlanningError::CandidateBeforeMemberEgress { .. }
+        | PlanningError::MemberLaunchedUnderSigmaPoint { .. }
+        | PlanningError::ParameterAxisWithoutForceRecord { .. }
+        | PlanningError::ThrustCentralBodyUnresolved { .. }
+        | PlanningError::ThrustSegmentOutsideAxisTable { .. }
+        | PlanningError::TransferredCovarianceWithheld { .. }
+        | PlanningError::SampledMomentRefused { .. }
+        | PlanningError::InvalidObservationNoise { .. }
+        | PlanningError::Kappa3Unavailable { .. }
+        | PlanningError::Kappa2Unavailable { .. }
+        | PlanningError::PlanWidthMismatch { .. }
+        | PlanningError::MemberParameterOutOfDomain { .. }
+        | PlanningError::CandidateCovarianceAbsent { .. }
+        | PlanningError::CandidatePastNominalImpact { .. }
+        | PlanningError::CandidateBeforeNominalEgress { .. }
+        | PlanningError::RowPinnedPastImpact { .. }
+        | PlanningError::RowPinnedBeforeEgress { .. }
+        | PlanningError::EncounterDistanceNonFinite { .. }
+        | PlanningError::SeveralCloseApproachesInWindow { .. }
+        | PlanningError::PinnedRowWithoutImpactWarning { .. }
+        | PlanningError::PinnedRowWithoutEgressWarning { .. }
+        | PlanningError::MemberContactBodyUnknown { .. }
         | PlanningError::ObservationMoment(_) => EMPYREAN_PLANNING_ERROR_OTHER,
     }
 }
@@ -1965,8 +2531,8 @@ pub unsafe extern "C" fn empyrean_compute_visibility(
             }
         };
 
-        let start_epoch = Epoch::from_mjd_tdb(start);
-        let end_epoch = Epoch::from_mjd_tdb(end);
+        let start_epoch = Epoch::from_mjd(start);
+        let end_epoch = Epoch::from_mjd(end);
         let surveyed =
             compute_visibility(ctx_ref, &map, start_epoch, end_epoch, step_days, &plan_cfg);
 
@@ -2110,12 +2676,12 @@ mod observatory_gate_tests {
 
     fn zeroed_config() -> EmpyreanObservatoryConfig {
         // SAFETY: `#[repr(C)]`, scalars plus one pointer that zero-inits
-        // to null — the caller-side `memset(0)` this pins.
+        // to null, the caller-side `memset(0)` this pins.
         unsafe { std::mem::zeroed() }
     }
 
     /// The engine's own default is what the switch resolves to, read off
-    /// the engine rather than restated here — so this test fails if the
+    /// the engine rather than restated here, so this test fails if the
     /// twilight convention ever moves, instead of enshrining a literal.
     #[test]
     fn the_darkness_default_is_read_off_the_engine() {
@@ -2133,7 +2699,7 @@ mod observatory_gate_tests {
     }
 
     /// `memset(0)` must resolve to the engine's darkness default, not to
-    /// a literal 0.0 — the Sun's centre on the geometric horizon.
+    /// a literal 0.0, the Sun's centre on the geometric horizon.
     #[test]
     fn a_zero_init_config_resolves_to_the_engine_darkness_default() {
         let c = zeroed_config();
@@ -2168,7 +2734,7 @@ mod observatory_gate_tests {
         );
         assert_ne!(
             resolved, 0.0,
-            "resolving to a literal 0.0 would place the Sun's centre on the horizon — \
+            "resolving to a literal 0.0 would place the Sun's centre on the horizon, \
              a campaign planned in daylight, silently"
         );
         assert_eq!(
@@ -2187,7 +2753,7 @@ mod observatory_gate_tests {
             ObservatoryConfig::new("", [0.0, 0.0]).min_elevation_deg,
             0.0,
             "the engine's elevation default is the geometric horizon, which IS the \
-             zero-init value — a presence switch here would add a state with no meaning"
+             zero-init value, a presence switch here would add a state with no meaning"
         );
         assert_eq!(zeroed_config().min_elevation_deg, 0.0);
     }
@@ -2248,7 +2814,7 @@ mod observatory_gate_tests {
     }
 
     /// The twilight thresholds and the explicit-anchor epoch reach scott's
-    /// `ObservatoryConfig` when the caller opts in — the fix the brief asks
+    /// `ObservatoryConfig` when the caller opts in; that is the fix the brief asks
     /// for: these fields are now READ by the visibility survey, not just
     /// marshaled. A scrambled set is refused by the engine's own validator.
     #[test]
@@ -2319,8 +2885,8 @@ mod uncertainty_method_tests {
 
     #[test]
     fn a_zero_init_config_folds_first_order() {
-        // `memset(0)` is tag 0 — the single-linearization fold every prior
-        // release computed — so the default is behaviour-preserving.
+        // `memset(0)` is tag 0, the single-linearization fold every prior
+        // release computed, so the default is behaviour-preserving.
         let built = build_planning_config(&cfg_with_method(EMPYREAN_UNCERTAINTY_FIRST))
             .expect("a zero-init planning config is well-formed");
         assert_eq!(
@@ -2340,10 +2906,8 @@ mod uncertainty_method_tests {
     }
 
     #[test]
-    fn sigma_point_tag_folds_sigma_point_with_its_params() {
-        let mut cfg = cfg_with_method(EMPYREAN_UNCERTAINTY_SIGMA_POINT);
-        cfg.uncertainty_method.sp_n_sigma = 1.0;
-        cfg.uncertainty_method.sp_samples_per_plane = 8;
+    fn sigma_point_tag_folds_to_the_canonical_sigma_point_set() {
+        let cfg = cfg_with_method(EMPYREAN_UNCERTAINTY_SIGMA_POINT);
         let built = build_planning_config(&cfg).expect("a SigmaPoint request marshals");
         assert!(
             matches!(
@@ -2358,7 +2922,7 @@ mod uncertainty_method_tests {
 
 /// The log-det delivered/withheld contract at the C boundary: a finite
 /// value with the `_NONE` reason when delivered, a `NaN` paired with a
-/// named reason under a nonlinear transport — never a `NaN` without a
+/// named reason under a nonlinear transport, never a `NaN` without a
 /// reason beside it.
 #[cfg(test)]
 mod log_det_withheld_tests {
@@ -2389,7 +2953,7 @@ mod log_det_withheld_tests {
     }
 
     /// A delivered log_det carries the finite value and the `_NONE`
-    /// reason, with no sampled method — the delivered half of the pair.
+    /// reason, with no sampled method, the delivered half of the pair.
     #[test]
     fn a_delivered_log_det_carries_the_value_and_no_reason() {
         let c = metrics_to_c(&metrics(Some(-221.5), None));
@@ -2399,7 +2963,7 @@ mod log_det_withheld_tests {
     }
 
     /// A SecondOrder (and a Mixture) transport withholds log_det as `NaN`
-    /// AND names itself — assert the pair. Mapping either reason to
+    /// AND names itself; assert the pair. Mapping either reason to
     /// `_NONE` (the mutation) fails the reason assertion here.
     #[test]
     fn a_second_order_plan_withholds_log_det_with_its_reason() {
@@ -2444,6 +3008,1336 @@ mod log_det_withheld_tests {
         assert_eq!(
             sampled.log_det_withheld_method,
             EMPYREAN_COVARIANCE_KIND_SIGMA_POINT
+        );
+    }
+}
+
+/// The code a planning refusal comes back with at the C boundary: the engine's
+/// own category, so a refusal of the caller's input is `-1` and not the `-3`
+/// every planning failure was.
+#[cfg(test)]
+mod refusal_code_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    pub(super) fn orbit_for_parity() -> EmpyreanOrbit {
+        orbit()
+    }
+
+    fn orbit() -> EmpyreanOrbit {
+        EmpyreanOrbit {
+            state: crate::CoordinateState {
+                epoch_mjd_tdb: 59000.0,
+                elements: [1.0, 0.1, 0.05, -0.005, 0.015, 0.001],
+                covariance: [[0.0; 6]; 6],
+                has_covariance: 0,
+                representation: 0,
+                frame: 0,
+                origin: 0, // the barycentre, what a plan takes
+            },
+            orbit_id: std::ptr::null(),
+            object_id: std::ptr::null(),
+            a1: 0.0,
+            a2: 0.0,
+            a3: 0.0,
+            ng_alpha: 0.0,
+            ng_r0: 0.0,
+            ng_m: 0.0,
+            ng_n: 0.0,
+            ng_k: 0.0,
+            non_grav_dt: f64::NAN,
+            phot_system: -1,
+            h_mag: f64::NAN,
+            slope1: 0.0,
+            slope2: 0.0,
+            thrust_arcs: std::ptr::null(),
+            n_thrust_arcs: 0,
+            dv_corrections: std::ptr::null(),
+            n_dv_corrections: 0,
+            dv_frame: crate::propagate::EMPYREAN_THRUST_FRAME_UNSET,
+            has_srp: 0,
+            srp_amrat: 0.0,
+            srp_cr: 0.0,
+            covariance: crate::joint::empty_packed_joint(),
+            has_phot_covariance: 0,
+            phot_covariance: [[0.0; 3]; 3],
+        }
+    }
+
+    fn with_cov(mut o: EmpyreanOrbit) -> EmpyreanOrbit {
+        o.state.has_covariance = 1;
+        for i in 0..6 {
+            o.state.covariance[i][i] = 1e-12;
+        }
+        o
+    }
+
+    fn optical(code: &CString) -> EmpyreanPlannedObservation {
+        // SAFETY: `#[repr(C)]` scalars and pointers that zero-init to null.
+        let mut p: EmpyreanPlannedObservation = unsafe { std::mem::zeroed() };
+        p.epoch_mjd_tdb = 59010.0;
+        p.kind = 0;
+        p.optical_code = code.as_ptr();
+        p.optical_sigma_ra_arcsec = 0.5;
+        p.optical_sigma_dec_arcsec = 0.5;
+        p
+    }
+
+    fn config(tag: u8, n_samples: u64) -> EmpyreanPlanningConfig {
+        // SAFETY: as `cfg_with_method`.
+        let mut cfg: EmpyreanPlanningConfig = unsafe { std::mem::zeroed() };
+        cfg.num_threads = -1;
+        cfg.uncertainty_method.tag = tag;
+        cfg.uncertainty_method.mc_n_samples = n_samples;
+        cfg
+    }
+
+    fn evaluate(
+        o: &EmpyreanOrbit,
+        planned: &[EmpyreanPlannedObservation],
+        cfg: &EmpyreanPlanningConfig,
+    ) -> (i32, String) {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let mut out: EmpyreanPlanResult = unsafe { std::mem::zeroed() };
+        let code = unsafe {
+            empyrean_evaluate_plan(
+                &ctx,
+                o,
+                std::ptr::null(),
+                planned.as_ptr(),
+                planned.len(),
+                cfg,
+                &mut out,
+            )
+        };
+        let message = unsafe { std::ffi::CStr::from_ptr(crate::empyrean_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        if code == 0 {
+            unsafe { empyrean_plan_result_free(&mut out) };
+        }
+        (code, message)
+    }
+
+    /// An orbit with a packed joint of `full` (dense, lower triangle read) over
+    /// the state and the declared axes `present`; the tri buffer is leaked for
+    /// the length of the test process.
+    fn with_joint(mut o: EmpyreanOrbit, full: &[Vec<f64>], present: u32) -> EmpyreanOrbit {
+        let n = full.len();
+        let mut tri = Vec::with_capacity(n * (n + 1) / 2);
+        for (i, row) in full.iter().enumerate() {
+            tri.extend_from_slice(&row[..=i]);
+        }
+        let tri: &'static [f64] = Box::leak(tri.into_boxed_slice());
+        o.state.has_covariance = 1;
+        for (dst, row) in o.state.covariance.iter_mut().zip(full) {
+            dst.copy_from_slice(&row[..6]);
+        }
+        o.covariance.layout_present = present;
+        o.covariance.width = n as u8;
+        o.covariance.tri = tri.as_ptr();
+        o.covariance.tri_len = tri.len();
+        o.covariance.quality = 1;
+        o
+    }
+
+    fn dense(state: [f64; 6], block: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let n = 6 + block.len();
+        let mut full = vec![vec![0.0; n]; n];
+        for (i, v) in state.iter().enumerate() {
+            full[i][i] = *v;
+        }
+        for (i, row) in block.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                full[6 + i][6 + j] = *v;
+            }
+        }
+        full
+    }
+
+    /// The plan's status, message, A2 sigma after the candidates, and the two
+    /// epochs.
+    fn evaluate_a2(
+        o: &EmpyreanOrbit,
+        planned: &[EmpyreanPlannedObservation],
+        cfg: &EmpyreanPlanningConfig,
+    ) -> (i32, String, f64, f64, f64) {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let mut out: EmpyreanPlanResult = unsafe { std::mem::zeroed() };
+        let code = unsafe {
+            empyrean_evaluate_plan(
+                &ctx,
+                o,
+                std::ptr::null(),
+                planned.as_ptr(),
+                planned.len(),
+                cfg,
+                &mut out,
+            )
+        };
+        let message = unsafe { std::ffi::CStr::from_ptr(crate::empyrean_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        let got = (
+            code,
+            message,
+            out.posterior_sigma_a2,
+            out.report_epoch_mjd_tdb,
+            out.prior_epoch_mjd_tdb,
+        );
+        if code == 0 {
+            unsafe { empyrean_plan_result_free(&mut out) };
+        }
+        got
+    }
+
+    /// A prior singular on its parameter directions alone is planned on its
+    /// support; a second-order plan at its report date carries the parameter
+    /// rows, equal to the first-order plan's.
+    #[test]
+    fn a_plan_of_a_singular_parameter_block_is_delivered_with_its_parameter_rows() {
+        let code = CString::new("F51").unwrap();
+        let mut late = optical(&code);
+        late.epoch_mjd_tdb = 59012.0;
+        let planned = [optical(&code), late];
+        let state = [1e-12; 6];
+        // The three axes known in direction: a rank-one block.
+        let v = [1.0e-5, 2.0e-5, 3.0e-5];
+        let block: Vec<Vec<f64>> = v
+            .iter()
+            .map(|a| v.iter().map(|b| a * b).collect())
+            .collect();
+        let mut declared = orbit();
+        (declared.a1, declared.a2, declared.a3) = (1e-13, 1e-13, 1e-13);
+        let rank_one = with_joint(declared, &dense(state, &block), 0b111);
+        for tag in [
+            crate::propagate::EMPYREAN_UNCERTAINTY_FIRST,
+            crate::propagate::EMPYREAN_UNCERTAINTY_SECOND,
+        ] {
+            let (rc, message, ..) = evaluate_a2(&rank_one, &planned, &config(tag, 0));
+            assert_eq!(rc, 0, "tag {tag}: {message}");
+        }
+        // A2 alone, at a report date past the prior's.
+        let mut a2 = with_joint(orbit(), &dense(state, &[vec![1e-20]]), 0b010);
+        a2.a2 = 1e-13;
+        let first = evaluate_a2(
+            &a2,
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST, 0),
+        );
+        let second = evaluate_a2(
+            &a2,
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_SECOND, 0),
+        );
+        assert_eq!((first.0, second.0), (0, 0), "{} {}", first.1, second.1);
+        assert!(second.3 > second.4, "a report date past the prior's");
+        assert!(second.2 > 0.0, "the parameter block is not zeros");
+        assert!(
+            (first.2 - second.2).abs() <= 1e-9 * first.2,
+            "{} {}",
+            first.2,
+            second.2
+        );
+    }
+
+    /// Each refusal of the caller's own input that a C caller can state comes
+    /// back `-1` with the engine's named message, not `-3`.
+    #[test]
+    fn a_refusal_of_the_callers_input_is_minus_one_with_the_engines_message() {
+        let code = CString::new("F51").unwrap();
+        let good = || vec![optical(&code)];
+        // (name, orbit, plan, config, what the message names)
+        let cases: Vec<(
+            &str,
+            EmpyreanOrbit,
+            Vec<EmpyreanPlannedObservation>,
+            EmpyreanPlanningConfig,
+            &str,
+        )> = vec![
+            (
+                "NoObservations",
+                with_cov(orbit()),
+                vec![],
+                config(0, 0),
+                "no observations",
+            ),
+            (
+                "NoCovarianceOnOrbit",
+                orbit(),
+                good(),
+                config(0, 0),
+                "covariance",
+            ),
+            (
+                // The engine's twin refusal: an all-zero prior is singular to
+                // working precision on every state axis.
+                "PriorSingularToWorkingPrecision (all axes)",
+                {
+                    let mut o = with_cov(orbit());
+                    o.state.covariance = [[0.0; 6]; 6];
+                    o
+                },
+                good(),
+                config(0, 0),
+                "singular to working precision",
+            ),
+            (
+                "PriorSingularToWorkingPrecision",
+                {
+                    let mut o = with_cov(orbit());
+                    o.state.covariance[1][1] = 0.0;
+                    o
+                },
+                good(),
+                config(0, 0),
+                "singular to working precision",
+            ),
+            (
+                "FrameMismatch",
+                {
+                    let mut o = with_cov(orbit());
+                    o.state.frame = 2;
+                    o
+                },
+                good(),
+                config(0, 0),
+                "",
+            ),
+            (
+                "InvalidRadarSpec",
+                with_cov(orbit()),
+                vec![{
+                    // A radar plan with a zero bandwidth and resolution: no delay or Doppler sigma.
+                    let mut p: EmpyreanPlannedObservation = unsafe { std::mem::zeroed() };
+                    p.epoch_mjd_tdb = 59010.0;
+                    p.kind = 1;
+                    p.radar_snr = 10.0;
+                    p.radar_mode = 2;
+                    p
+                }],
+                config(0, 0),
+                "",
+            ),
+            (
+                "MonteCarloSampleFloor",
+                with_cov(orbit()),
+                good(),
+                config(crate::propagate::EMPYREAN_UNCERTAINTY_MONTE_CARLO, 3),
+                "sample",
+            ),
+        ];
+        for (name, o, planned, cfg, needle) in cases {
+            let (rc, msg) = evaluate(&o, &planned, &cfg);
+            assert_eq!(rc, -1, "{name}: {msg}");
+            assert!(msg.starts_with("planning failed"), "{name}: {msg}");
+            assert!(
+                msg.to_lowercase().contains(needle),
+                "{name}: {msg:?} should name {needle:?}"
+            );
+        }
+    }
+
+    /// The survey's refusals ride each result's own `error_code`, one named
+    /// code per refusal, and the call itself succeeds.
+    #[test]
+    fn the_survey_names_its_refusals_per_orbit() {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let o = with_cov(orbit());
+        let run = |start: f64, end: f64, n_obs: usize| -> (i32, i32) {
+            let site = CString::new("F51").unwrap();
+            // SAFETY: `#[repr(C)]` scalars and pointers that zero-init to null.
+            let mut site_cfg: EmpyreanObservatoryConfig = unsafe { std::mem::zeroed() };
+            site_cfg.obs_code = site.as_ptr();
+            site_cfg.sigma_ra_arcsec = 0.5;
+            site_cfg.sigma_dec_arcsec = 0.5;
+            let mut cfg = config(0, 0);
+            if n_obs > 0 {
+                cfg.observatories = &site_cfg;
+                cfg.num_observatories = n_obs;
+            }
+            let mut out: EmpyreanVisibilityBatch = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                empyrean_compute_visibility(&ctx, &o, 1, start, end, 1.0, &cfg, &mut out)
+            };
+            let code = if rc == 0 {
+                unsafe { (*out.results).error_code }
+            } else {
+                -1000
+            };
+            if rc == 0 {
+                unsafe { empyrean_visibility_result_free(&mut out) };
+            }
+            (rc, code)
+        };
+        assert_eq!(
+            run(59010.0, 59000.0, 1),
+            (0, EMPYREAN_PLANNING_ERROR_INVALID_TIME_WINDOW)
+        );
+        assert_eq!(
+            run(59000.0, 59010.0, 0),
+            (0, EMPYREAN_PLANNING_ERROR_NO_OBSERVATORIES)
+        );
+    }
+}
+
+/// An orbit about the Sun, or in elements, plans like the orbit transformed by hand.
+#[cfg(test)]
+mod restated_prior_tests {
+    use super::refusal_code_tests::orbit_for_parity;
+    use super::*;
+    use std::ffi::CString;
+
+    fn heliocentric() -> EmpyreanOrbit {
+        let mut o = orbit_for_parity();
+        o.state.origin = 10; // the Sun
+        o.state.elements = [1.2, 0.3, -0.05, -0.004, 0.012, 0.001];
+        o.state.has_covariance = 1;
+        for i in 0..6 {
+            o.state.covariance[i][i] = if i < 3 { 1e-12 } else { 1e-18 };
+        }
+        // A force model rides through the restatement.
+        o.a1 = 2.0e-10;
+        o
+    }
+
+    fn metrics_bits(m: &EmpyreanCovarianceMetrics) -> [u64; 5] {
+        [
+            m.position_sigma_km.to_bits(),
+            m.velocity_sigma_m_s.to_bits(),
+            m.semi_major_km.to_bits(),
+            m.semi_minor_km.to_bits(),
+            m.log_det.to_bits(),
+        ]
+    }
+
+    /// (code, prior bits, posterior bits, log_det_gain bits, per-candidate marginals).
+    fn plan(
+        ctx: &empyrean_core::Context,
+        o: &EmpyreanOrbit,
+    ) -> (i32, [u64; 5], [u64; 5], u64, Vec<u64>) {
+        let code = CString::new("F51").unwrap();
+        // SAFETY: `#[repr(C)]` scalars and pointers that zero-init to null.
+        let mut p: EmpyreanPlannedObservation = unsafe { std::mem::zeroed() };
+        p.epoch_mjd_tdb = 59010.0;
+        p.kind = 0;
+        p.optical_code = code.as_ptr();
+        p.optical_sigma_ra_arcsec = 0.5;
+        p.optical_sigma_dec_arcsec = 0.5;
+        let mut cfg: EmpyreanPlanningConfig = unsafe { std::mem::zeroed() };
+        cfg.num_threads = -1;
+        let mut out: EmpyreanPlanResult = unsafe { std::mem::zeroed() };
+        let rc = unsafe { empyrean_evaluate_plan(ctx, o, std::ptr::null(), &p, 1, &cfg, &mut out) };
+        if rc != 0 {
+            let message = unsafe { CStr::from_ptr(crate::empyrean_last_error()) }
+                .to_string_lossy()
+                .into_owned();
+            panic!("evaluate_plan failed with {rc}: {message}");
+        }
+        let marginals = (0..out.num_candidates)
+            .map(|k| unsafe {
+                (*out.candidates.add(k))
+                    .marginal_position_improvement
+                    .to_bits()
+            })
+            .collect();
+        let got = (
+            rc,
+            metrics_bits(&out.prior),
+            metrics_bits(&out.posterior),
+            out.log_det_gain.to_bits(),
+            marginals,
+        );
+        unsafe { empyrean_plan_result_free(&mut out) };
+        got
+    }
+
+    /// The orbit transformed by hand to `(representation, barycentre)` with
+    /// `empyrean_transform_orbits`, then planned: the reference.
+    fn by_hand(
+        ctx: &empyrean_core::Context,
+        o: &EmpyreanOrbit,
+        representation: i32,
+    ) -> (i32, [u64; 5], [u64; 5], u64, Vec<u64>) {
+        let mut batch = crate::io::EmpyreanOrbitBatch::empty();
+        let rc = unsafe {
+            crate::transform::empyrean_transform_orbits(
+                ctx,
+                o,
+                1,
+                representation,
+                o.state.frame,
+                0,
+                &mut batch,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "the transform by hand");
+        let moved = unsafe { &*batch.orbits };
+        let got = plan(ctx, moved);
+        unsafe { crate::io::empyrean_orbits_batch_free(&mut batch) };
+        got
+    }
+
+    #[test]
+    fn a_heliocentric_orbit_plans_bit_for_bit_like_the_one_moved_by_hand() {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let o = heliocentric();
+        assert_eq!(plan(&ctx, &o), by_hand(&ctx, &o, 0));
+    }
+
+    #[test]
+    fn an_orbit_in_elements_about_the_sun_plans_like_its_cartesian_barycentric_self() {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let cartesian = heliocentric();
+        // The same orbit in Keplerian elements, made by the engine's own transform.
+        let mut batch = crate::io::EmpyreanOrbitBatch::empty();
+        let rc = unsafe {
+            crate::transform::empyrean_transform_orbits(
+                &ctx,
+                &cartesian,
+                1,
+                1,
+                cartesian.state.frame,
+                10,
+                &mut batch,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let keplerian = unsafe { &*batch.orbits };
+        assert_eq!(keplerian.state.representation, 1);
+        let from_elements = plan(&ctx, keplerian);
+        // Element round trip is not bit exact; compare through the same
+        // by-hand reference of the elements.
+        assert_eq!(from_elements, by_hand(&ctx, keplerian, 0));
+        unsafe { crate::io::empyrean_orbits_batch_free(&mut batch) };
+    }
+}
+
+/// What a plan says about the destruction probability, across the C boundary: every field
+/// of the survival statement, the triggers, the conditioning window, the census, the
+/// branches, the detection bound, the report method, a candidate's destruction probability
+/// and the planning warnings, compared value for value against the engine's own
+/// `PlanResult`, on the cases that fill them.
+///
+/// The priors are hardcoded states: Earth's barycentric state at the epoch
+/// the test reads is a constant here, and the object is placed about it.
+#[cfg(test)]
+pub(crate) mod plan_parity {
+    use super::*;
+    use crate::plan_survival::*;
+    use empyrean_core::planning::{
+        DetectionInformation as Det, EscalationTrigger as Trig, PlanProduct as Prod,
+        PlanningWarning as Warn,
+    };
+    use std::ffi::CString;
+
+    /// The close approach of the grazer (MJD TDB).
+    pub(crate) const T_CA: f64 = 61000.0;
+
+    /// Earth's barycentric ICRF state (au, au/d) at `T_CA - 1` and at `T_CA`,
+    /// as the engine's registered planetary kernel gives it.
+    pub(crate) const EARTH_AT_CA_MINUS_1: [f64; 6] = [
+        0.526786923671929,
+        0.7600323820408429,
+        0.32960976442161605,
+        -0.014796662266252113,
+        0.008412378377394872,
+        0.0036467805908867775,
+    ];
+    pub(crate) const EARTH_AT_CA: [f64; 6] = [
+        0.5119093340356751,
+        0.7683264521306622,
+        0.3332051931452285,
+        -0.014957728442476571,
+        0.008175290807707482,
+        0.0035438714321431065,
+    ];
+
+    const KM_PER_AU: f64 = 149_597_870.7;
+    const S_PER_DAY: f64 = 86_400.0;
+
+    pub(crate) fn orbit_c(
+        epoch: f64,
+        state: [f64; 6],
+        sigma_km: f64,
+        sigma_m_s: f64,
+    ) -> EmpyreanOrbit {
+        let mut o = refusal_code_tests::orbit_for_parity();
+        o.state.epoch_mjd_tdb = epoch;
+        o.state.elements = state;
+        o.state.has_covariance = 1;
+        o.state.covariance = [[0.0; 6]; 6];
+        let p = (sigma_km / KM_PER_AU).powi(2);
+        let s = (sigma_m_s * 1e-3 * S_PER_DAY / KM_PER_AU).powi(2);
+        for i in 0..3 {
+            o.state.covariance[i][i] = p;
+            o.state.covariance[i + 3][i + 3] = s;
+        }
+        o
+    }
+
+    /// Prior S: the grazer's state a day before the close approach, 30 km/s
+    /// past the geocentre, periapsis ~115 km above the surface, with an
+    /// isotropic 100 km, 5 m/s state covariance.
+    pub(crate) fn prior_s() -> EmpyreanOrbit {
+        let e = EARTH_AT_CA_MINUS_1;
+        let v = 30.0 * S_PER_DAY / KM_PER_AU;
+        orbit_c(
+            T_CA - 1.0,
+            [
+                e[0] - v,
+                e[1] + 7175.0 / KM_PER_AU,
+                e[2],
+                e[3] + v,
+                e[4],
+                e[5],
+            ],
+            100.0,
+            5.0,
+        )
+    }
+
+    /// Prior E: a bound geocentric ellipse in the equatorial plane, perigee
+    /// 120 km above the equatorial radius, apogee 100,000 km, its state at
+    /// apogee at `T_CA`, with an isotropic 5 km, 1 m/s state covariance.
+    pub(crate) fn prior_e() -> EmpyreanOrbit {
+        prior_e_at(1.0)
+    }
+
+    /// Prior E with its sigmas scaled by `k`.
+    pub(crate) fn prior_e_at(k: f64) -> EmpyreanOrbit {
+        let e = EARTH_AT_CA;
+        let mu = 398_600.441_8_f64;
+        let (r_p, r_a) = (6378.137 + 120.0, 100_000.0_f64);
+        let a = 0.5 * (r_p + r_a);
+        let v_a = (mu * (2.0 / r_a - 1.0 / a)).sqrt();
+        let vel = v_a * S_PER_DAY / KM_PER_AU;
+        orbit_c(
+            T_CA,
+            [e[0] - r_a / KM_PER_AU, e[1], e[2], e[3], e[4] - vel, e[5]],
+            5.0 * k,
+            1.0 * k,
+        )
+    }
+
+    pub(crate) fn optical_at(t: f64, code: &CString) -> EmpyreanPlannedObservation {
+        let mut p: EmpyreanPlannedObservation = unsafe { std::mem::zeroed() };
+        p.epoch_mjd_tdb = t;
+        p.kind = 0;
+        p.optical_code = code.as_ptr();
+        p.optical_sigma_ra_arcsec = 0.5;
+        p.optical_sigma_dec_arcsec = 0.5;
+        p
+    }
+
+    /// A Goldstone delay-and-Doppler radar candidate of 100 given SNR.
+    pub(crate) fn radar_at(t: f64) -> EmpyreanPlannedObservation {
+        let mut p: EmpyreanPlannedObservation = unsafe { std::mem::zeroed() };
+        p.epoch_mjd_tdb = t;
+        p.kind = 1;
+        p.radar_transmit_station = 0;
+        p.radar_receive_station = 0;
+        p.radar_mode = 2;
+        p.radar_bandwidth_hz = 1.0e6;
+        p.radar_freq_resolution_hz = 0.1;
+        p.radar_snr = 100.0;
+        p.radar_target_h_mag = f64::NAN;
+        p.radar_target_visual_albedo = f64::NAN;
+        p.radar_target_radar_albedo = f64::NAN;
+        p.radar_target_diameter_km = f64::NAN;
+        p
+    }
+
+    pub(crate) fn config(tag: u8, n_samples: u64) -> EmpyreanPlanningConfig {
+        let mut cfg: EmpyreanPlanningConfig = unsafe { std::mem::zeroed() };
+        cfg.num_threads = -1;
+        cfg.uncertainty_method.tag = tag;
+        cfg.uncertainty_method.mc_n_samples = n_samples;
+        if tag == crate::propagate::EMPYREAN_UNCERTAINTY_MONTE_CARLO {
+            cfg.uncertainty_method.mc_seed_some = 1;
+            cfg.uncertainty_method.mc_seed = 42;
+        }
+        cfg
+    }
+
+    fn same(a: f64, b: f64) -> bool {
+        (a.is_nan() && b.is_nan()) || a == b
+    }
+
+    fn opt(a: Option<f64>) -> f64 {
+        a.unwrap_or(f64::NAN)
+    }
+
+    fn mjd(e: &Epoch) -> f64 {
+        e.mjd_tdb()
+    }
+
+    fn kind(k: empyrean_core::planning::CovarianceKind) -> u8 {
+        covariance_kind_to_u8(k)
+    }
+
+    fn census(c: &EmpyreanSurvivalCensus, core: Option<&empyrean_core::planning::SurvivalCensus>) {
+        match core {
+            None => {
+                assert_eq!(c.present, 0);
+                assert_eq!(c.drawn, crate::od::EMPYREAN_COUNT_NOT_APPLICABLE);
+                assert_eq!(c.destroyed, crate::od::EMPYREAN_COUNT_NOT_APPLICABLE);
+                assert_eq!(c.survived, crate::od::EMPYREAN_COUNT_NOT_APPLICABLE);
+            }
+            Some(k) => {
+                assert_eq!(c.present, 1);
+                assert_eq!(
+                    (c.drawn, c.destroyed, c.survived),
+                    (k.drawn as u64, k.destroyed as u64, k.survived as u64)
+                );
+            }
+        }
+    }
+
+    /// Every field the plan half added, against core's `PlanResult`.
+    pub(crate) fn assert_matches_core(core: &PlanResult, c: &EmpyreanPlanResult) {
+        // The survival statement.
+        match &core.survival {
+            None => {
+                assert_eq!(c.has_survival, 0);
+                assert!(
+                    c.survival_destruction_probability.is_nan()
+                        && c.survival_destruction_probability_upper.is_nan()
+                );
+                assert_eq!(c.num_survival_encounters, 0);
+                census(&c.survival_census, None);
+            }
+            Some(s) => {
+                assert_eq!(c.has_survival, 1);
+                assert!(same(
+                    c.survival_destruction_probability,
+                    s.destruction_probability
+                ));
+                assert!(same(
+                    c.survival_destruction_probability_upper,
+                    s.destruction_probability_upper
+                ));
+                assert_eq!(c.survival_conditioned, u8::from(s.conditioned));
+                census(&c.survival_census, s.census.as_ref());
+                assert_eq!(c.num_survival_encounters, s.encounters.len());
+                for (i, e) in s.encounters.iter().enumerate() {
+                    let r = unsafe { *c.survival_encounters.add(i) };
+                    assert_eq!(r.body, crate::auto::body_to_c(&e.body_origin));
+                    assert_eq!(r.encounter_epoch_mjd_tdb, mjd(&e.epoch));
+                    assert_eq!(r.onset_epoch_mjd_tdb, mjd(&e.onset_epoch));
+                    assert_eq!(
+                        r.leg,
+                        match e.leg {
+                            empyrean_core::planning::PlanLeg::Forward => EMPYREAN_PLAN_LEG_FORWARD,
+                            empyrean_core::planning::PlanLeg::Backward =>
+                                EMPYREAN_PLAN_LEG_BACKWARD,
+                        }
+                    );
+                    assert!(same(r.destruction_probability, e.destruction_probability));
+                    assert!(same(
+                        r.destruction_probability_upper,
+                        e.destruction_probability_upper
+                    ));
+                    assert_eq!(r.rung, kind(e.rung));
+                }
+            }
+        }
+        census(&c.support_census, core.posterior_support_census.as_ref());
+        // The conditioning window.
+        match &core.conditioned_through {
+            None => assert_eq!(c.has_conditioned_through, 0),
+            Some(w) => {
+                assert_eq!(c.has_conditioned_through, 1);
+                assert_eq!(c.has_conditioned_forward, u8::from(w.forward.is_some()));
+                assert!(same(
+                    c.conditioned_forward_mjd_tdb,
+                    opt(w.forward.as_ref().map(mjd))
+                ));
+                assert_eq!(c.has_conditioned_backward, u8::from(w.backward.is_some()));
+                assert!(same(
+                    c.conditioned_backward_mjd_tdb,
+                    opt(w.backward.as_ref().map(mjd))
+                ));
+            }
+        }
+        // The triggers.
+        assert_eq!(c.num_triggers, core.escalation_triggers.len());
+        for (i, t) in core.escalation_triggers.iter().enumerate() {
+            let r = unsafe { *c.triggers.add(i) };
+            match t {
+                Trig::MeasurementCurvature { kappa_probe } => {
+                    assert_eq!(r.kind, EMPYREAN_ESCALATION_TRIGGER_MEASUREMENT_CURVATURE);
+                    assert!(same(r.kappa_probe, *kappa_probe));
+                }
+                Trig::TransportCurvature { kappa_2, kappa_3 } => {
+                    assert_eq!(r.kind, EMPYREAN_ESCALATION_TRIGGER_TRANSPORT_CURVATURE);
+                    assert!(same(r.kappa_2, opt(*kappa_2)) && same(r.kappa_3, opt(*kappa_3)));
+                }
+                Trig::DestructionProbability {
+                    epoch,
+                    body_origin,
+                    destruction_probability,
+                    destruction_probability_upper,
+                } => {
+                    assert_eq!(r.kind, EMPYREAN_ESCALATION_TRIGGER_DESTRUCTION_PROBABILITY);
+                    assert_eq!(r.epoch_mjd_tdb, mjd(epoch));
+                    assert_eq!(r.body, crate::auto::body_to_c(body_origin));
+                    assert!(same(r.destruction_probability, *destruction_probability));
+                    assert!(same(
+                        r.destruction_probability_upper,
+                        *destruction_probability_upper
+                    ));
+                }
+                Trig::SigmaNodeStruck {
+                    node,
+                    epoch,
+                    body_origin,
+                } => {
+                    assert_eq!(r.kind, EMPYREAN_ESCALATION_TRIGGER_SIGMA_NODE_STRUCK);
+                    assert_eq!(r.node, *node as u64);
+                    assert_eq!(r.epoch_mjd_tdb, mjd(epoch));
+                    assert_eq!(r.body, crate::auto::body_to_c(body_origin));
+                }
+                Trig::EngineCertification(_) => {
+                    assert_eq!(r.kind, EMPYREAN_ESCALATION_TRIGGER_ENGINE_CERTIFICATION);
+                }
+            }
+        }
+        // The branches, the detection bound and the report method.
+        assert_eq!(c.num_branch_gains, core.branch_gains.len());
+        for (i, g) in core.branch_gains.iter().enumerate() {
+            let r = unsafe { *c.branch_gains.add(i) };
+            assert_eq!(r.through, g.through.map_or(u64::MAX, |t| t as u64));
+            assert!(same(r.weight, g.weight) && same(r.gain_nats, g.gain_nats));
+        }
+        let Det::NotModelled { bound_nats } = core.detection_information;
+        assert!(same(c.detection_bound_nats, bound_nats));
+        assert_eq!(c.resolved_report_method, kind(core.resolved_report_method));
+        assert_eq!(c.resolved_method, kind(core.resolved_method));
+        assert!(same(c.log_det_gain, core.log_det_gain));
+        // Each candidate's destruction probability.
+        assert_eq!(c.num_candidates, core.candidates.len());
+        for (i, k) in core.candidates.iter().enumerate() {
+            let r = unsafe { &*c.candidates.add(i) };
+            match &k.destruction_probability {
+                None => {
+                    assert_eq!(r.has_destruction_probability, 0);
+                    assert!(
+                        r.destruction_probability.is_nan()
+                            && r.destruction_probability_upper.is_nan()
+                    );
+                }
+                Some(m) => {
+                    assert_eq!(r.has_destruction_probability, 1);
+                    assert!(same(r.destruction_probability, m.destruction_probability));
+                    assert!(same(
+                        r.destruction_probability_upper,
+                        m.destruction_probability_upper
+                    ));
+                    assert_eq!(r.destruction_probability_rung, kind(m.rung));
+                    assert_eq!(
+                        r.destruction_probability_conditioned,
+                        u8::from(m.conditioned)
+                    );
+                }
+            }
+        }
+        // The planning warnings.
+        assert_eq!(c.num_planning_warnings, core.planning_warnings.len());
+        for (i, w) in core.planning_warnings.iter().enumerate() {
+            let r = unsafe { &*c.planning_warnings.add(i) };
+            assert!(!r.message.is_null());
+            match w {
+                Warn::MonteCarloConditionedOnSurvival {
+                    candidate_index,
+                    epoch,
+                    samples_survived,
+                    samples_impacted,
+                    samples_expected,
+                    ..
+                } => {
+                    assert_eq!(
+                        r.code,
+                        EMPYREAN_PLANNING_WARNING_MONTE_CARLO_CONDITIONED_ON_SURVIVAL
+                    );
+                    assert_eq!(r.candidate_index, *candidate_index as u64);
+                    assert_eq!(r.epoch_mjd_tdb, mjd(epoch));
+                    assert_eq!(
+                        (r.samples_survived, r.samples_impacted, r.samples_expected),
+                        (
+                            *samples_survived as u64,
+                            *samples_impacted as u64,
+                            *samples_expected as u64
+                        )
+                    );
+                }
+                Warn::MonteCarloConditionedOnPhysicalHistory {
+                    members_conditioned,
+                    members_total,
+                    egress_epoch,
+                    ..
+                } => {
+                    assert_eq!(
+                        r.code,
+                        EMPYREAN_PLANNING_WARNING_MONTE_CARLO_CONDITIONED_ON_PHYSICAL_HISTORY
+                    );
+                    assert_eq!(r.members_conditioned, *members_conditioned as u64);
+                    assert_eq!(r.members_total, *members_total as u64);
+                    assert_eq!(r.epoch_mjd_tdb, mjd(egress_epoch));
+                }
+                Warn::ProductsPastPossibleDestruction {
+                    encounter_epoch,
+                    onset_epoch,
+                    destruction_probability,
+                    destruction_probability_upper,
+                    rung,
+                    products,
+                    ..
+                } => {
+                    assert_eq!(
+                        r.code,
+                        EMPYREAN_PLANNING_WARNING_PRODUCTS_PAST_POSSIBLE_DESTRUCTION
+                    );
+                    assert_eq!(r.epoch_mjd_tdb, mjd(encounter_epoch));
+                    assert_eq!(r.onset_epoch_mjd_tdb, mjd(onset_epoch));
+                    assert!(same(r.destruction_probability, *destruction_probability));
+                    assert!(same(
+                        r.destruction_probability_upper,
+                        *destruction_probability_upper
+                    ));
+                    assert_eq!(r.rung, i32::from(kind(*rung)));
+                    assert_eq!(r.num_products, products.len());
+                    for (j, p) in products.iter().enumerate() {
+                        let rp = unsafe { *r.products.add(j) };
+                        match p {
+                            Prod::Candidate(n) => {
+                                assert_eq!(rp.kind, EMPYREAN_PLAN_PRODUCT_CANDIDATE);
+                                assert_eq!(rp.candidate_index, *n as u64);
+                            }
+                            Prod::ReportPair => {
+                                assert_eq!(rp.kind, EMPYREAN_PLAN_PRODUCT_REPORT_PAIR)
+                            }
+                            Prod::EncounterBlock => {
+                                assert_eq!(rp.kind, EMPYREAN_PLAN_PRODUCT_ENCOUNTER_BLOCK)
+                            }
+                        }
+                    }
+                }
+                Warn::ProductsDestructionProbabilityNotMeasured {
+                    encounter_epoch,
+                    rung,
+                    products,
+                    ..
+                } => {
+                    assert_eq!(
+                        r.code,
+                        EMPYREAN_PLANNING_WARNING_PRODUCTS_DESTRUCTION_PROBABILITY_NOT_MEASURED
+                    );
+                    assert_eq!(r.epoch_mjd_tdb, mjd(encounter_epoch));
+                    assert!(
+                        r.destruction_probability.is_nan()
+                            && r.destruction_probability_upper.is_nan()
+                    );
+                    assert_eq!(r.rung, i32::from(kind(*rung)));
+                    assert_eq!(r.num_products, products.len());
+                }
+            }
+        }
+        // The engine's propagation warnings on the plan, record for record,
+        // as `empyrean_propagate` delivers them.
+        assert_eq!(c.num_warnings, core.warnings.len());
+        for (i, w) in core.warnings.iter().enumerate() {
+            let want = crate::warnings::propagation_warning_to_c(w);
+            let got = unsafe { &*c.warnings.add(i) };
+            assert_eq!(got.code, want.code);
+            assert_eq!(text(got.orbit_id), text(want.orbit_id));
+            assert_eq!(text(got.message), text(want.message));
+            assert_eq!(got.count, want.count);
+            assert_eq!(got.other_count, want.other_count);
+            assert!(same(got.value, want.value));
+            unsafe { crate::warnings::free_warning_records(Box::into_raw(Box::new(want)), 1) };
+        }
+    }
+
+    fn text(p: *mut std::ffi::c_char) -> Option<String> {
+        (!p.is_null()).then(|| {
+            unsafe { std::ffi::CStr::from_ptr(p) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    /// The plan's epochs, its A2 sigmas and each candidate's two pairs cross
+    /// as the engine has them: the pairs are present exactly where the engine
+    /// measured them (second order), NaN where it did not (first order), and a
+    /// prior with an A2 sigma crosses with it. The entry point solves the
+    /// state only, so the engine states no A2 sigma on a run of its own; the
+    /// second half fills the engine's result with one and reads it back.
+    /// Mutations that must fail it: write the pair in the wrong order, write
+    /// zero for an absent value, swap the report and prior epochs, drop an A2
+    /// sigma.
+    #[test]
+    fn a_plan_states_its_epochs_a2_prior_and_candidate_pairs() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA - 0.6, &code), optical_at(T_CA - 0.4, &code)];
+        let (core, mut first) = run(
+            &prior_s(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST, 0),
+        );
+        let cands = unsafe { std::slice::from_raw_parts(first.candidates, first.num_candidates) };
+        for (c, e) in cands.iter().zip(&core.candidates) {
+            assert!(e.sky_mean_shift_arcsec.is_none() && e.curvature_index.is_none());
+            assert!(c.sky_mean_shift_arcsec.iter().all(|v| v.is_nan()));
+            assert!(c.curvature_index.iter().all(|v| v.is_nan()));
+        }
+        assert_eq!(first.report_epoch_mjd_tdb, core.report_epoch.mjd_tdb());
+        assert_eq!(first.prior_epoch_mjd_tdb, core.prior_epoch.mjd_tdb());
+        assert!(core.prior_sigma_a2.is_none());
+        assert!(first.prior_sigma_a2.is_nan() && first.posterior_sigma_a2.is_nan());
+        unsafe { empyrean_plan_result_free(&mut first) };
+
+        let (mut core, mut second) = run(
+            &prior_s(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_SECOND, 0),
+        );
+        let cands = unsafe { std::slice::from_raw_parts(second.candidates, second.num_candidates) };
+        assert!(!cands.is_empty());
+        for (c, e) in cands.iter().zip(&core.candidates) {
+            let idx = e.curvature_index.expect("second order measures it");
+            assert_eq!(c.curvature_index, idx);
+            let shift = e.sky_mean_shift_arcsec.expect("second order measures it");
+            assert_eq!(c.sky_mean_shift_arcsec, shift);
+        }
+        unsafe { empyrean_plan_result_free(&mut second) };
+
+        core.prior_sigma_a2 = Some(2.0e-14);
+        core.posterior_sigma_a2 = Some(1.0e-14);
+        let mut out: EmpyreanPlanResult = unsafe { std::mem::zeroed() };
+        plan_result_to_c(&core, &mut out);
+        assert_eq!(out.prior_sigma_a2, 2.0e-14);
+        assert_eq!(out.posterior_sigma_a2, 1.0e-14);
+        assert_eq!(out.report_epoch_mjd_tdb, core.report_epoch.mjd_tdb());
+        assert_eq!(out.prior_epoch_mjd_tdb, core.prior_epoch.mjd_tdb());
+        unsafe { empyrean_plan_result_free(&mut out) };
+    }
+
+    /// A plan whose engine raised propagation warnings delivers them: each
+    /// record carries its kind, its orbit and its numbers. Mutations that
+    /// must fail it: drop the warnings from the result, drop the count, free
+    /// them with the wrong length.
+    #[test]
+    fn a_plans_propagation_warnings_cross_with_their_numbers() {
+        use empyrean_core::propagation::PropagationWarning as W;
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA - 0.6, &code)];
+        let (mut core, mut c) = run(
+            &prior_s(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST, 0),
+        );
+        assert_eq!((c.num_warnings, c.warnings.is_null()), (0, true));
+        unsafe { empyrean_plan_result_free(&mut c) };
+        core.warnings = vec![
+            W::MonteCarloMembersFromEigenFactor {
+                orbit_id: "grazer".into(),
+                estimated_axes: 6,
+                min_correlation_eigenvalue: -3.5e-17,
+                clamped_count: 1,
+            },
+            W::SigmaPointNodesFromEigenFactor {
+                orbit_id: "grazer".into(),
+                estimated_axes: 6,
+                numerical_rank: 5,
+                min_correlation_eigenvalue: -1.0e-17,
+                clamped_count: 2,
+            },
+        ];
+        let mut out: EmpyreanPlanResult = unsafe { std::mem::zeroed() };
+        plan_result_to_c(&core, &mut out);
+        assert_eq!(out.num_warnings, 2);
+        let first = unsafe { &*out.warnings };
+        let second = unsafe { &*out.warnings.add(1) };
+        assert_eq!(
+            first.code,
+            crate::warnings::EMPYREAN_PROPAGATION_WARNING_MONTE_CARLO_MEMBERS_FROM_EIGEN_FACTOR
+        );
+        assert_eq!(text(first.orbit_id).as_deref(), Some("grazer"));
+        assert_eq!((first.count, first.other_count), (6, 1));
+        assert_eq!(first.value, -3.5e-17);
+        assert_eq!(
+            second.code,
+            crate::warnings::EMPYREAN_PROPAGATION_WARNING_SIGMA_POINT_NODES_FROM_EIGEN_FACTOR
+        );
+        assert_eq!((second.other_count, second.third_count), (5, 2));
+        unsafe { empyrean_plan_result_free(&mut out) };
+        assert!(out.warnings.is_null() && out.num_warnings == 0);
+    }
+
+    /// Run `empyrean_evaluate_plan` and core on one request and return both.
+    pub(crate) fn run(
+        o: &EmpyreanOrbit,
+        planned: &[EmpyreanPlannedObservation],
+        cfg: &EmpyreanPlanningConfig,
+    ) -> (PlanResult, EmpyreanPlanResult) {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let orbits = empyrean_orbit_to_orbits(o, "parity").expect("the orbit");
+        let core_planned: Vec<_> = planned
+            .iter()
+            .map(|p| build_planned(p).expect("a planned observation"))
+            .collect();
+        let core_cfg = build_planning_config(cfg).expect("the config");
+        let core = evaluate_plan_single(&ctx, &orbits, &core_planned, &core_cfg)
+            .expect("core's plan delivers");
+        let mut out: EmpyreanPlanResult = unsafe { std::mem::zeroed() };
+        let code = unsafe {
+            empyrean_evaluate_plan(
+                &ctx,
+                o,
+                std::ptr::null(),
+                planned.as_ptr(),
+                planned.len(),
+                cfg,
+                &mut out,
+            )
+        };
+        assert_eq!(code, 0, "the C plan delivers");
+        (core, out)
+    }
+
+    /// Two branches: `Auto` past the encounter lands on Monte Carlo and
+    /// states the survival, its triggers, the conditioning window, the census
+    /// and one branch per outcome.
+    #[test]
+    fn a_plan_with_two_branches_crosses_value_for_value() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA - 0.5, &code), optical_at(T_CA + 0.5, &code)];
+        let (core, mut c) = run(
+            &prior_s(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_AUTO, 0),
+        );
+        assert_matches_core(&core, &c);
+        assert!(
+            core.survival.is_some(),
+            "an encounter may have destroyed the object"
+        );
+        assert!(core.branch_gains.len() >= 2, "{:?}", core.branch_gains);
+        assert!(!core.escalation_triggers.is_empty());
+        unsafe { empyrean_plan_result_free(&mut c) };
+    }
+
+    /// Prior E, candidates at T + 1 and T + 9 days under `Auto`: two steps on
+    /// one capture, each result field equal to core's.
+    #[test]
+    fn a_captured_plan_with_two_steps_crosses_value_for_value() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA + 1.0, &code), optical_at(T_CA + 9.0, &code)];
+        let (core, mut c) = run(
+            &prior_e(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_AUTO, 0),
+        );
+        assert_matches_core(&core, &c);
+        assert_eq!(core.candidates.len(), 2);
+        assert!(core.branch_gains.len() >= 2, "{:?}", core.branch_gains);
+        unsafe { empyrean_plan_result_free(&mut c) };
+    }
+
+    /// A Monte Carlo plan with a radar candidate past the encounter delivers
+    /// (no pre-check refuses it) and carries the census.
+    #[test]
+    fn a_monte_carlo_plan_with_radar_delivers_and_crosses_value_for_value() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA - 0.5, &code), radar_at(T_CA + 0.5)];
+        let (core, mut c) = run(
+            &prior_s(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_MONTE_CARLO, 2000),
+        );
+        assert_matches_core(&core, &c);
+        assert!(core.survival.as_ref().is_some_and(|s| s.census.is_some()));
+        assert!(core.posterior_support_census.is_some());
+        unsafe { empyrean_plan_result_free(&mut c) };
+    }
+
+    /// A clean plan has no survival statement: absent, never zero.
+    #[test]
+    fn a_clean_plan_has_no_survival_and_one_branch() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA - 0.6, &code)];
+        let (core, mut c) = run(
+            &prior_s(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST, 0),
+        );
+        assert_matches_core(&core, &c);
+        assert!(core.survival.is_none());
+        assert_eq!(c.has_survival, 0);
+        assert!(c.survival_destruction_probability.is_nan());
+        assert_eq!(core.branch_gains.len(), 1);
+        assert!(core.planning_warnings.is_empty() && core.escalation_triggers.is_empty());
+        unsafe { empyrean_plan_result_free(&mut c) };
+    }
+
+    /// An explicit first-order plan past a destructive encounter delivers its
+    /// products unchanged and says so by name, with both numbers and the onset.
+    #[test]
+    fn an_explicit_first_order_plan_past_an_encounter_names_its_products() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA + 0.5, &code)];
+        let (core, mut c) = run(
+            &prior_s(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST, 0),
+        );
+        assert_matches_core(&core, &c);
+        assert!(
+            core.planning_warnings
+                .iter()
+                .any(|w| matches!(w, Warn::ProductsPastPossibleDestruction { .. })),
+            "{:?}",
+            core.planning_warnings
+        );
+        assert!(core.candidates[0].destruction_probability.is_some());
+        unsafe { empyrean_plan_result_free(&mut c) };
+    }
+
+    /// The captured orbit (prior E): a Monte Carlo plan past its first
+    /// perigee states its survival, with the census.
+    #[test]
+    fn a_captured_orbit_plan_crosses_value_for_value() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA + 1.0, &code)];
+        let (core, mut c) = run(
+            &prior_e(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_MONTE_CARLO, 2000),
+        );
+        assert_matches_core(&core, &c);
+        assert!(core.survival.is_some());
+        unsafe { empyrean_plan_result_free(&mut c) };
+    }
+
+    /// The survey over a captured orbit's perigees: every point states the
+    /// covariance kind it was read under and, past a perigee, a destruction probability and
+    /// its bound, the numbers the Rust and Python tests pin.
+    #[test]
+    fn a_visibility_point_past_a_capture_crosses_its_kind_and_both_probabilities() {
+        let ctx = empyrean_core::Context::from_data_dir(None)
+            .expect("the registered data directory carries the Standard tier");
+        let o = prior_e();
+        let site = CString::new("500").unwrap();
+        let mut site_cfg: EmpyreanObservatoryConfig = unsafe { std::mem::zeroed() };
+        site_cfg.obs_code = site.as_ptr();
+        site_cfg.sigma_ra_arcsec = 0.5;
+        site_cfg.sigma_dec_arcsec = 0.5;
+        site_cfg.max_apparent_mag = 40.0;
+        let mut cfg = config(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST, 0);
+        cfg.observatories = &site_cfg;
+        cfg.num_observatories = 1;
+        let mut out: EmpyreanVisibilityBatch = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            empyrean_compute_visibility(&ctx, &o, 1, T_CA + 0.5, T_CA + 3.0, 0.5, &cfg, &mut out)
+        };
+        assert_eq!(rc, 0);
+        let result = unsafe { &*out.results };
+        assert_eq!(result.delivered, 1, "{}", result.error_code);
+        let obs = unsafe { &*result.observatories };
+        let points = unsafe { std::slice::from_raw_parts(obs.points, obs.num_points) };
+        let pinned = [
+            (0u8, f64::NAN, f64::NAN),
+            (1, 0.06930895502351753, 0.06930895502351753),
+            (1, 0.06930895502351753, 0.06930895502351753),
+            (1, 0.06930895502351753, 0.06930895502351753),
+            (1, 0.1007461050853794, 0.1007461050853794),
+            (1, 0.1007461050853794, 0.1007461050853794),
+        ];
+        assert_eq!(points.len(), pinned.len());
+        for (p, (has, destroyed, upper)) in points.iter().zip(pinned) {
+            assert_eq!(
+                p.covariance_kind,
+                i32::from(crate::propagate::EMPYREAN_COVARIANCE_KIND_LINEAR)
+            );
+            assert_eq!(p.has_destruction_probability, has);
+            if has == 1 {
+                assert!(
+                    (p.destruction_probability - destroyed).abs() < 1e-9,
+                    "{}",
+                    p.destruction_probability
+                );
+                assert!((p.destruction_probability_upper - upper).abs() < 1e-9);
+            } else {
+                assert!(
+                    p.destruction_probability.is_nan() && p.destruction_probability_upper.is_nan()
+                );
+            }
+        }
+        unsafe { empyrean_visibility_result_free(&mut out) };
+    }
+
+    /// A captured orbit's explicit first-order plan states the estimate below
+    /// the bound on its survival and on its candidate, value for value.
+    #[test]
+    fn a_captured_orbit_at_first_order_crosses_the_estimate_below_the_bound() {
+        let code = CString::new("500").unwrap();
+        let planned = [optical_at(T_CA + 2.5, &code)];
+        let (core, mut c) = run(
+            &prior_e(),
+            &planned,
+            &config(crate::propagate::EMPYREAN_UNCERTAINTY_FIRST, 0),
+        );
+        assert_matches_core(&core, &c);
+        let s = core.survival.as_ref().expect("a survival statement");
+        assert!(s.destruction_probability < s.destruction_probability_upper);
+        assert!(c.survival_destruction_probability < c.survival_destruction_probability_upper);
+        let k = unsafe { &*c.candidates };
+        assert!(
+            k.has_destruction_probability == 1
+                && k.destruction_probability < k.destruction_probability_upper
+        );
+        unsafe { empyrean_plan_result_free(&mut c) };
+    }
+}
+
+#[cfg(test)]
+mod refusal_mapping {
+    use super::*;
+
+    /// Each planning refusal has its own code: none of the four destruction-probability
+    /// refusals falls into the generic category.
+    #[test]
+    fn the_destruction_probability_refusals_each_have_their_own_code() {
+        use empyrean_core::planning::PlanningError as E;
+        let sampled = E::SampledCovarianceAsPrior {
+            orbit_id: "x".to_string(),
+            kind: empyrean_core::propagation::CovarianceKind::MonteCarlo { seed: Some(1) },
+            row_epoch: Epoch::from_mjd(60000.0),
+        };
+        assert_eq!(
+            planning_error_code(&sampled),
+            EMPYREAN_PLANNING_ERROR_SAMPLED_COVARIANCE_AS_PRIOR
+        );
+        assert_eq!(EMPYREAN_PLANNING_ERROR_SAMPLED_COVARIANCE_AS_PRIOR, 22);
+        assert_eq!(EMPYREAN_PLANNING_ERROR_MEMBER_DESTROYED_BEFORE_EPOCH, 23);
+        assert_eq!(
+            EMPYREAN_PLANNING_ERROR_DESTRUCTION_PROBABILITY_FLIGHT_FAILED,
+            24
+        );
+        assert_eq!(
+            EMPYREAN_PLANNING_ERROR_MONTE_CARLO_SURVIVORS_BELOW_FLOOR,
+            25
         );
     }
 }

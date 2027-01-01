@@ -5,22 +5,25 @@
 use crate::coordinate::{Frame, Origin};
 use crate::error::{Error, Result};
 
-/// Force model tier. Each tier adds physics on top of the previous.
+/// Force model tier. Each tier adds gravitational physics on top of the
+/// previous. Every tier applies non-gravitational forces, radiation pressure
+/// and thrust when the orbit carries them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ForceModelTier {
-    /// Point-mass planets + Moon + Pluto. Fast, for visualization.
+    /// Point-mass planets, Moon and Pluto, and the Sun's relativistic term.
+    /// Fast, for visualization.
     Approximate = 0,
     /// Approximate + EIH general relativity + Sun J2.
     Basic = 1,
-    /// Basic + 16 asteroid perturbers + Earth J2-J4 + Marsden non-grav. Default.
+    /// Basic + 16 asteroid perturbers + Earth J2-J4. Default.
     Standard = 2,
 }
 
 /// Uncertainty propagation method.
 ///
 /// Picks how the input covariance is mapped through the dynamics. The
-/// default is [`UncertaintyMethod::FirstOrder`] — adequate for the bulk
+/// default is [`UncertaintyMethod::FirstOrder`], adequate for the bulk
 /// of NEO work where the dynamics stay linear over the uncertainty
 /// volume. Reach for [`UncertaintyMethod::SecondOrder`] near a
 /// planetary close approach (for the second-order impact-probability
@@ -30,15 +33,11 @@ pub enum ForceModelTier {
 pub enum UncertaintyMethod {
     /// First-order STM-only covariance propagation. Default.
     FirstOrder,
-    /// Second-order — analytic Hessians, STM + STT.
+    /// Second-order: analytic Hessians, STM + STT.
     SecondOrder,
-    /// Unscented sigma-point transform.
-    SigmaPoint {
-        /// Number of sigma deviations (default: 1.0).
-        n_sigma: f64,
-        /// Points per coordinate-plane pair (default: 8 → 120 total).
-        samples_per_plane: usize,
-    },
+    /// Unscented sigma-point transform. The engine's unscented set is
+    /// parameter-free, so the method carries no field.
+    SigmaPoint,
     /// Monte Carlo sampling.
     MonteCarlo {
         /// Number of random samples.
@@ -46,27 +45,33 @@ pub enum UncertaintyMethod {
         /// RNG seed. `None` draws from `thread_rng` (not reproducible).
         seed: Option<u64>,
     },
-    /// Adaptive method selection based on local nonlinearity. The engine
-    /// escalates the uncertainty method automatically through close
-    /// approaches and relaxes it elsewhere, combining the
-    /// [`FirstOrder`](Self::FirstOrder),
-    /// [`SecondOrder`](Self::SecondOrder), and adaptive-Gaussian-mixture
-    /// methods. The switching points are caller-tunable via the fields
-    /// below; the [`auto()`](Self::auto) constructor sets the engine
-    /// defaults. References: Park & Scheeres 2006; DeMars-Bishop-Jah
-    /// 2013; Roa et al. 2021 (Sentry-II).
-    Auto {
-        /// First-order nonlinearity tuning parameter.
-        threshold_first: f64,
-        /// Adaptive-mixture nonlinearity tuning parameter.
-        threshold_mixture: f64,
-        /// Impact-probability floor for the higher-order pass.
-        threshold_ip_skip: f64,
-        /// Adaptive-Gaussian-mixture maximum recursion depth.
-        gmm_max_depth: usize,
-        /// Adaptive-Gaussian-mixture components per split (odd).
-        gmm_components_per_split: usize,
-    },
+    /// Adaptive method selection per row. The engine chooses each row's
+    /// method from the data and reports its decision:
+    ///
+    /// - [`FirstOrder`](Self::FirstOrder) where the linear covariance
+    ///   holds. Every row starts there.
+    /// - [`SecondOrder`](Self::SecondOrder) or the adaptive Gaussian
+    ///   [`Mixture`](Self::Mixture) inside a close-approach window whose
+    ///   linear impact probability opens a second pass (above
+    ///   \(10^{-14}\)): second order where the window's
+    ///   periapsis-distance index is from 0.1 to 10, the mixture at 10 and
+    ///   above, first order below 0.1.
+    /// - [`MonteCarlo`](Self::MonteCarlo) for a row whose expansion cannot
+    ///   be trusted. Every delivered row is checked against its own
+    ///   expansion, and a row that fails is delivered from samples. The run
+    ///   starts at 1,000 members and at least doubles until its moments
+    ///   settle to 0.1 in natural-log variance, or stops at 16,000 members
+    ///   with the `AutoMonteCarloTargetNotMet` warning. Its seed is fixed,
+    ///   so the row equals an explicit `MonteCarlo` run at the count
+    ///   reached.
+    ///
+    /// A row that climbs to Monte Carlo can take hundreds or thousands of
+    /// times longer than the same row at first order. Naming a method
+    /// explicitly keeps the cost fixed; the default,
+    /// [`FirstOrder`](Self::FirstOrder), never
+    /// climbs. It carries no parameter. References: Park & Scheeres 2006;
+    /// DeMars-Bishop-Jah 2013; Roa et al. 2021 (Sentry-II).
+    Auto,
     /// Adaptive Gaussian mixture (AGM) as a top-level method. The engine
     /// recursively splits the input Gaussian into a mixture wherever the
     /// local nonlinearity exceeds `threshold`, propagating each component
@@ -76,7 +81,7 @@ pub enum UncertaintyMethod {
     /// \\( \Phi \Sigma \Phi^\top \\) mapping (like
     /// [`SecondOrder`](Self::SecondOrder)), so for a well-determined
     /// object it reads back very close to
-    /// [`FirstOrder`](Self::FirstOrder) — that is expected, not a bug.
+    /// [`FirstOrder`](Self::FirstOrder); that is expected, not a bug.
     /// Construct with [`gaussian_mixture()`](Self::gaussian_mixture) for
     /// the engine defaults. Reference: DeMars-Bishop-Jah (JGCD 2013).
     ///
@@ -101,12 +106,9 @@ pub enum UncertaintyMethod {
 }
 
 impl UncertaintyMethod {
-    /// SigmaPoint with default parameters (n_sigma = 1.0, samples_per_plane = 8).
+    /// The unscented sigma-point transform.
     pub fn sigma_point() -> Self {
-        Self::SigmaPoint {
-            n_sigma: 1.0,
-            samples_per_plane: 8,
-        }
+        Self::SigmaPoint
     }
 
     /// Monte Carlo with the given sample count and a fixed reproducibility seed.
@@ -117,15 +119,9 @@ impl UncertaintyMethod {
         }
     }
 
-    /// Auto with the engine-default thresholds.
+    /// Auto: the engine picks the method for each row from the data.
     pub fn auto() -> Self {
-        Self::Auto {
-            threshold_first: 0.1,
-            threshold_mixture: 10.0,
-            threshold_ip_skip: 1e-12,
-            gmm_max_depth: 3,
-            gmm_components_per_split: 3,
-        }
+        Self::Auto
     }
 
     /// Adaptive Gaussian mixture with the engine-default parameters
@@ -141,62 +137,33 @@ impl UncertaintyMethod {
     pub(crate) fn to_ffi(&self) -> empyrean_sys::EmpyreanUncertaintyMethod {
         let mut out = empyrean_sys::EmpyreanUncertaintyMethod {
             tag: 0,
-            sp_n_sigma: 0.0,
-            sp_samples_per_plane: 0,
             mc_n_samples: 0,
             mc_seed_some: 0,
             mc_seed: 0,
-            auto_threshold_first: 0.0,
-            auto_threshold_mixture: 0.0,
-            auto_threshold_ip_skip: 0.0,
-            auto_gmm_max_depth: 0,
-            auto_gmm_components_per_split: 0,
+            mixture_threshold: 0.0,
+            mixture_max_depth: 0,
+            mixture_components_per_split: 0,
         };
         match *self {
             Self::FirstOrder => out.tag = 0,
             Self::SecondOrder => out.tag = 1,
-            Self::SigmaPoint {
-                n_sigma,
-                samples_per_plane,
-            } => {
-                out.tag = 2;
-                out.sp_n_sigma = n_sigma;
-                out.sp_samples_per_plane = samples_per_plane as u64;
-            }
+            Self::SigmaPoint => out.tag = 2,
             Self::MonteCarlo { n_samples, seed } => {
                 out.tag = 3;
                 out.mc_n_samples = n_samples as u64;
                 out.mc_seed_some = u8::from(seed.is_some());
                 out.mc_seed = seed.unwrap_or(0);
             }
-            Self::Auto {
-                threshold_first,
-                threshold_mixture,
-                threshold_ip_skip,
-                gmm_max_depth,
-                gmm_components_per_split,
-            } => {
-                out.tag = 4;
-                out.auto_threshold_first = threshold_first;
-                out.auto_threshold_mixture = threshold_mixture;
-                out.auto_threshold_ip_skip = threshold_ip_skip;
-                out.auto_gmm_max_depth = gmm_max_depth as u64;
-                out.auto_gmm_components_per_split = gmm_components_per_split as u64;
-            }
+            Self::Auto => out.tag = 4,
             Self::Mixture {
                 threshold,
                 max_depth,
                 components_per_split,
             } => {
-                // Top-level Mixture reuses the AGM parameter slots shared
-                // with Auto (`auto_threshold_mixture` / `auto_gmm_max_depth`
-                // / `auto_gmm_components_per_split`); the tag disambiguates
-                // a standalone GaussianMixture from Auto, so no new FFI
-                // fields are needed.
                 out.tag = 5;
-                out.auto_threshold_mixture = threshold;
-                out.auto_gmm_max_depth = max_depth as u64;
-                out.auto_gmm_components_per_split = components_per_split as u64;
+                out.mixture_threshold = threshold;
+                out.mixture_max_depth = max_depth as u64;
+                out.mixture_components_per_split = components_per_split as u64;
             }
         }
         out
@@ -207,9 +174,10 @@ impl UncertaintyMethod {
 ///
 /// Numbers below are median per-step position error against a JPL
 /// Horizons reference orbit on a 1-year asteroid propagation; both
-/// integrators converge with `epsilon = 1e-9`.
+/// integrators converge with `epsilon = 1e-9`; GR15 runs at the distribution
+/// default [`GR15_DEFAULT_EPSILON`] unless set.
 ///
-/// IAS15 is intentionally not built into this distribution — callers
+/// IAS15 is intentionally not built into this distribution; callers
 /// needing it must use a custom engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IntegratorChoice {
@@ -226,11 +194,11 @@ pub enum IntegratorChoice {
 }
 
 /// Trajectory splitting at body Laplace SOIs (Amato/Baù/Bombardelli
-/// 2017 §6). Default **enabled** — chaotic Earth-encounter
+/// 2017 §6). Default **enabled**: chaotic Earth-encounter
 /// trajectories are re-centered on the dominant body during flybys,
 /// preserving sub-meter precision. Set `enabled = false` to opt out.
 ///
-/// At this surface, `enabled = true` selects every monitored body —
+/// At this surface, `enabled = true` selects every monitored body;
 /// the per-body opt-in list is not exposed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OriginSwitchingConfig {
@@ -245,8 +213,8 @@ impl Default for OriginSwitchingConfig {
         Self {
             // Harmonised with villeneuve's library default and the
             // empyrean-c `_DEFAULT` sentinel resolution. The whole
-            // distribution chain — empyrean-core, empyrean-c (C ABI),
-            // empyrean (this wrapper), empyrean-py, empyrean-cli —
+            // distribution chain, empyrean-core, empyrean-c (C ABI),
+            // empyrean (this wrapper), empyrean-py, empyrean-cli,
             // defaults `enabled = true` for the planetary-science
             // brand promise (chaotic Earth-encounter trajectories
             // preserved at sub-meter precision via re-centering on
@@ -257,10 +225,22 @@ impl Default for OriginSwitchingConfig {
     }
 }
 
+/// The default truncation-error tolerance of the GR15 integrator in this
+/// distribution: relative \\(b_6\\) of \\(10^{-7}\\). The engine's own default
+/// is \\(10^{-9}\\); this distribution sets the looser value for GR15 and
+/// documents it here. It applies to GR15 only:
+/// [`DOP853_DEFAULT_EPSILON`] is the DOP853 default.
+pub const GR15_DEFAULT_EPSILON: f64 = 1e-7;
+
+/// The default relative tolerance of the DOP853 integrator (paired with a
+/// fixed `atol = 1e-14`). It is the engine's own default and is not
+/// changed by [`GR15_DEFAULT_EPSILON`].
+pub const DOP853_DEFAULT_EPSILON: f64 = 1e-9;
+
 /// Integrator-tuning knobs.
 ///
 /// Defaults are calibrated for production. Most callers don't touch
-/// this — [`PropagationConfig::advanced`] exists to make the surface
+/// this; [`PropagationConfig::advanced`] exists to make the surface
 /// complete and to enable bespoke runs (custom step bounds for tight
 /// encounters, dense output for visualization, integrator backend
 /// switching, etc.).
@@ -268,9 +248,12 @@ impl Default for OriginSwitchingConfig {
 pub struct AdvancedIntegratorConfig {
     /// Integrator backend (default GR15).
     pub integrator: IntegratorChoice,
-    /// Truncation-error tolerance — relative b₆ for GR15, rtol for
-    /// DOP853 (paired with a fixed atol = 1e-14).
-    pub epsilon: f64,
+    /// Truncation-error tolerance: relative b₆ for GR15, rtol for
+    /// DOP853 (paired with a fixed atol = 1e-14). `None` selects the
+    /// chosen integrator's own default: [`GR15_DEFAULT_EPSILON`] for
+    /// GR15 and [`DOP853_DEFAULT_EPSILON`] for DOP853. The GR15 default
+    /// never reaches DOP853.
+    pub epsilon: Option<f64>,
     /// Initial step size in days. `None` = auto from orbital timescale.
     pub dt_initial: Option<f64>,
     /// Minimum allowed step size in days. `None` = auto.
@@ -283,7 +266,7 @@ pub struct AdvancedIntegratorConfig {
     /// interpolation (light-time iteration, dense output,
     /// arbitrary-epoch state queries).
     pub cache_integrator_steps: bool,
-    /// Origin-switching trajectory splitting. Default enabled — see
+    /// Origin-switching trajectory splitting. Default enabled; see
     /// [`OriginSwitchingConfig`].
     pub origin_switching: OriginSwitchingConfig,
 }
@@ -292,7 +275,7 @@ impl Default for AdvancedIntegratorConfig {
     fn default() -> Self {
         Self {
             integrator: IntegratorChoice::default(),
-            epsilon: 1e-9,
+            epsilon: None,
             dt_initial: None,
             dt_min: None,
             max_steps: 10_000_000,
@@ -359,7 +342,7 @@ pub struct EventConfig {
     /// above filter what is *emitted*; the detectors still run on every
     /// accepted integrator substep and still cost what they cost.
     /// Setting this `false` installs no observational detector and skips
-    /// the per-substep dispatch entirely — measured at **1.5× faster**
+    /// the per-substep dispatch entirely, measured at **1.5× faster**
     /// on a 64-orbit, covariance-free, two-epoch Standard-tier batch.
     ///
     /// # What it costs, precisely
@@ -367,7 +350,7 @@ pub struct EventConfig {
     /// **State accuracy is unchanged.** The trajectory, the STM and the
     /// dense output come back bit-for-bit identical either way, because
     /// detection is observation and not dynamics. Origin-switch zones do
-    /// alter the integrated trajectory and are **not** governed here —
+    /// alter the integrated trajectory and are **not** governed here;
     /// they follow [`OriginSwitchingConfig`](super::OriginSwitchingConfig)
     /// alone.
     ///
@@ -382,7 +365,7 @@ pub struct EventConfig {
     ///
     /// **Two uncertainty methods resolve themselves from that output, and
     /// combining them with detection off is refused** rather than served
-    /// degraded — see [`validate`](super::PropagationConfig::validate).
+    /// degraded; see [`validate`](super::PropagationConfig::validate).
     /// [`UncertaintyMethod::Auto`](super::UncertaintyMethod::Auto) picks
     /// its refinement windows from detected close approaches and gates
     /// its second pass on their impact probabilities, so with neither it
@@ -423,7 +406,7 @@ impl Default for EventConfig {
 /// [`EventConfig::dense_output`] produces.
 ///
 /// An origin change here is a pure translation by the body ephemeris,
-/// which is deterministic — so the per-point covariance is identical in
+/// which is deterministic, so the per-point covariance is identical in
 /// either choice, and only the frame the arc arrives in differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DenseOrigin {
@@ -452,7 +435,7 @@ pub enum CaptureCriterion {
     #[default]
     Population,
     /// Fedorets+ 2020 individual-object criterion: energy-bound within a
-    /// tight body-specific scale — ≈ 1 lunar distance for Earth. Reach
+    /// tight body-specific scale (≈ 1 lunar distance for Earth). Reach
     /// for it when comparing against per-object mini-moon
     /// characterization papers, whose reported capture window is
     /// anchored on a closest-approach distance rather than a
@@ -460,14 +443,14 @@ pub enum CaptureCriterion {
     Individual,
     /// Energy-only: \\(\tfrac{1}{2}v_\text{rel}^2 - \mu/r < 0\\), with no
     /// distance gate beyond the close-approach tracking radius. The most
-    /// permissive of the three — it fires on weak far-field couplings at
-    /// the outer edge of the close-approach zone — and what the engine
+    /// permissive of the three (it fires on weak far-field couplings at
+    /// the outer edge of the close-approach zone), and what the engine
     /// did before the criterion became selectable.
     EnergyOnly,
 }
 
 /// What to do when the propagated state coincides with an SB441-N16
-/// perturber's own SPK ephemeris — the self-perturbation case, where a
+/// perturber's own SPK ephemeris, the self-perturbation case, where a
 /// body is both the thing being propagated and one of the forces acting
 /// on it.
 ///
@@ -479,20 +462,20 @@ pub enum CaptureCriterion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EphemerisOverlapPolicy {
     /// Skip integration and return the matched perturber's SPK states at
-    /// the requested epochs. **Default** — the historical behaviour,
+    /// the requested epochs. **Default**: the historical behaviour,
     /// preserved bit for bit.
     ///
     /// The SPK is the authoritative solution for that body, so for the
     /// body itself these states are exact. What it costs, stated plainly:
     /// the caller's initial condition is **discarded** (two inputs within
     /// the detection threshold produce identical output, which makes the
-    /// path useless for anything differential — an OD step, a covariance
+    /// path useless for anything differential (an OD step, a covariance
     /// sweep), and nothing is integrated, so there is no STM and no
     /// sensitivity chain.
     ///
     /// Optical ephemeris generation **succeeds** here, served off the
     /// body's own SPK-backed trajectory, and reports the substitution on
-    /// the result's warnings channel — naming the body and saying
+    /// the result's warnings channel, naming the body and saying
     /// whether a declared covariance was dropped. Those rows carry no
     /// sky covariance, because a covariance describes the initial
     /// condition this policy discards.
@@ -506,7 +489,7 @@ pub enum EphemerisOverlapPolicy {
     /// report the overlap.
     ///
     /// Choose this when you need a trajectory rather than a table of SPK
-    /// samples — which is always, for ephemeris generation.
+    /// samples, which is always, for ephemeris generation.
     ExcludeAndIntegrate,
 }
 
@@ -524,7 +507,7 @@ pub struct PropagationConfig {
     // ── Force model ─────────────────────────────────────────
     /// Force-model tier preset.
     pub force_model: ForceModelTier,
-    /// Bodies to exclude from the perturber set — useful when
+    /// Bodies to exclude from the perturber set, useful when
     /// propagating an asteroid that the force model would otherwise
     /// include as a perturber (e.g. fitting Eros while excluding
     /// [`Origin::asteroid(433)`](Origin::asteroid)).
@@ -557,18 +540,36 @@ pub struct PropagationConfig {
     // ── Ephemeris-overlap policy ───────────────────────────
     /// What to do when the propagated state coincides with an SB441-N16
     /// perturber's own SPK ephemeris. Default
-    /// [`EphemerisOverlapPolicy::SubstituteSPK`] — the historical behaviour. See
+    /// [`EphemerisOverlapPolicy::SubstituteSPK`], the historical behaviour. See
     /// [`EphemerisOverlapPolicy`] for what that costs and when to change it.
     ///
     /// Overlap **detection** is on by default and decides whether this
     /// field is consulted at all. The engine suppresses detection
     /// whenever [`excluded_perturbers`](Self::excluded_perturbers) is
-    /// non-empty — a caller who named exclusions has already made the
-    /// call this policy would make for them — so setting
+    /// non-empty: a caller who named exclusions has already made the
+    /// call this policy would make for them, so setting
     /// [`ExcludeAndIntegrate`](EphemerisOverlapPolicy::ExcludeAndIntegrate)
     /// alongside an explicit exclusion does nothing. Use one or the
     /// other. The detection toggle itself is not exposed here.
     pub ephemeris_overlap_policy: EphemerisOverlapPolicy,
+
+    // ── Expansion index ────────────────────────────────────
+    /// Form the expansion index of the rows the call publishes, under every
+    /// uncertainty method. Default `false`: only
+    /// [`UncertaintyMethod::Auto`](crate::UncertaintyMethod::Auto) forms it,
+    /// so a default call does not pay for a second-order run.
+    ///
+    /// The index says whether a row's first-order covariance still describes
+    /// the distribution: it compares the spread the second-order terms would
+    /// add with the first-order spread, and at 1 the two are equal and the
+    /// first-order ellipsoid is no longer a fair picture. A method that
+    /// propagates no curvature (`FirstOrder`, `SigmaPoint`, `MonteCarlo`)
+    /// cannot form it from its own flight, so asking for it costs one extra
+    /// second-order propagation of each orbit; without it such a row's index
+    /// reads "no curvature propagated". The switch never changes a delivered
+    /// value. It applies to ephemeris generation through
+    /// [`EphemerisConfig::propagation`](crate::EphemerisConfig::propagation).
+    pub assess_expansion_validity: bool,
 }
 
 impl Default for PropagationConfig {
@@ -584,14 +585,15 @@ impl Default for PropagationConfig {
             num_threads: None,
             advanced: AdvancedIntegratorConfig::default(),
             ephemeris_overlap_policy: EphemerisOverlapPolicy::default(),
+            assess_expansion_validity: false,
         }
     }
 }
 
 /// The refusal for [`UncertaintyMethod::Auto`] under detection off.
 ///
-/// Duplicated deliberately at the C boundary, so a raw C caller — who
-/// never goes through this wrapper — gets the same sentence. The
+/// Duplicated deliberately at the C boundary, so a raw C caller, who
+/// never goes through this wrapper, gets the same sentence. The
 /// duplicate cannot be cross-checked through the FFI (both sides refuse
 /// the same pairing, so neither can provoke the other), so each side
 /// instead pins its own copy against the written-out sentence in its own
@@ -604,7 +606,7 @@ pub(crate) const DETECTION_OFF_WITH_AUTO: &str = "detection_enabled = false is i
 /// Pinned the same way as [`DETECTION_OFF_WITH_AUTO`].
 ///
 /// The method is named for the caller: `Mixture` in Rust,
-/// `gaussian_mixture` in Python, tag 5 in C — all one method, so the
+/// `gaussian_mixture` in Python, tag 5 in C (all one method), so the
 /// sentence names it the way the engine and the Python surface do.
 pub(crate) const DETECTION_OFF_WITH_MIXTURE: &str = "detection_enabled = false is incompatible with uncertainty_method = GaussianMixture: \
      the mixture splits at detected close approaches";
@@ -616,13 +618,13 @@ impl PropagationConfig {
     /// One combination is refused, in two variants.
     /// [`EventConfig::detection_enabled`] `= false` installs no
     /// observational detector, so no close approach is found and no
-    /// impact probability is computed — and two uncertainty methods
+    /// impact probability is computed, and two uncertainty methods
     /// resolve *themselves* from exactly those outputs:
     ///
     /// * [`UncertaintyMethod::Auto`] builds its second-pass refinement
     ///   windows from the first pass's close approaches and gates that
     ///   pass on their linear impact probabilities. With neither it does
-    ///   not fail — it resolves `Linear` at every epoch and returns no
+    ///   not fail; it resolves `Linear` at every epoch and returns no
     ///   impact probabilities, which is a quieter and worse outcome than
     ///   an error.
     /// * [`UncertaintyMethod::Mixture`] (adaptive Gaussian mixture)
@@ -639,7 +641,7 @@ impl PropagationConfig {
     /// the C boundary refuses the same pairing independently, so a raw C
     /// caller is covered too.
     ///
-    /// This check belongs to the engine, not to the distribution — a
+    /// This check belongs to the engine, not to the distribution: a
     /// refusal there would cover every caller including this one. It is
     /// filed for the engine, and this copy should be removed once a
     /// tracking bump makes the engine's own refusal reachable.
@@ -648,7 +650,7 @@ impl PropagationConfig {
             return Ok(());
         }
         match self.uncertainty_method {
-            UncertaintyMethod::Auto { .. } => Err(Error::invalid_input(DETECTION_OFF_WITH_AUTO)),
+            UncertaintyMethod::Auto => Err(Error::invalid_input(DETECTION_OFF_WITH_AUTO)),
             UncertaintyMethod::Mixture { .. } => {
                 Err(Error::invalid_input(DETECTION_OFF_WITH_MIXTURE))
             }
@@ -697,7 +699,7 @@ impl PropagationConfig {
                 dense_output: u8::from(self.events.dense_output),
                 dense_output_cadence_days: self.events.dense_output_cadence_days,
                 // The wrapper always knows what it wants, so it never
-                // writes `_DEFAULT` — that value exists for a C caller
+                // writes `_DEFAULT`; that value exists for a C caller
                 // who zeroed the struct, not for a layer holding a
                 // resolved `bool`.
                 detection_enabled: if self.events.detection_enabled {
@@ -740,14 +742,15 @@ impl PropagationConfig {
                     IntegratorChoice::GR15 => empyrean_sys::EMPYREAN_INTEGRATOR_GR15 as i32,
                     IntegratorChoice::DOP853 => empyrean_sys::EMPYREAN_INTEGRATOR_DOP853 as i32,
                 },
-                epsilon: self.advanced.epsilon,
+                // 0.0 asks the C layer for the integrator's own default.
+                epsilon: self.advanced.epsilon.unwrap_or(0.0),
                 dt_initial: self.advanced.dt_initial.unwrap_or(f64::NAN),
                 dt_min: self.advanced.dt_min.unwrap_or(f64::NAN),
                 max_steps: self.advanced.max_steps,
                 max_dense_steps: self.advanced.max_dense_steps,
                 cache_integrator_steps: u8::from(self.advanced.cache_integrator_steps),
                 origin_switching: empyrean_sys::EmpyreanOriginSwitchingConfig {
-                    // Tri-state encoding — wrapper bool
+                    // Tri-state encoding: wrapper bool
                     // maps to explicit ON / OFF tags (not DEFAULT) so
                     // an explicit `enabled = false` in user code
                     // reaches the engine as OFF, not as DEFAULT (which
@@ -758,7 +761,7 @@ impl PropagationConfig {
                     // `#define` and bindgen defaults to `u32` for those
                     // (unlike the explicitly-`u8` `EMPYREAN_UNCERTAINTY_*`
                     // constants which bindgen preserves via the typed
-                    // const path). The cast is safe — the values are
+                    // const path). The cast is safe: the values are
                     // 0/1/2 and the field is `u8`.
                     enabled: if self.advanced.origin_switching.enabled {
                         empyrean_sys::EMPYREAN_ORIGIN_SWITCHING_ON as u8
@@ -776,6 +779,7 @@ impl PropagationConfig {
                     empyrean_sys::EMPYREAN_EPHEMERIS_OVERLAP_POLICY_EXCLUDE_AND_INTEGRATE
                 }
             },
+            assess_expansion_validity: u8::from(self.assess_expansion_validity),
         };
         (
             cfg,
@@ -802,7 +806,7 @@ mod overlap_policy_tests {
     use super::*;
 
     /// The default must be the historical behaviour, and must marshal as
-    /// the ABI's zero — a config nobody touched has to keep meaning what
+    /// the ABI's zero: a config nobody touched has to keep meaning what
     /// it meant before the field existed.
     #[test]
     fn the_default_marshals_as_the_abi_zero() {
@@ -847,7 +851,7 @@ mod overlap_policy_tests {
 /// Origin-switching defaults, pinned at the wrapper.
 ///
 /// The default flipped to `enabled = true` upstream but five doc sites
-/// kept saying "opt-in" — including one eleven lines below the `Default`
+/// kept saying "opt-in", including one eleven lines below the `Default`
 /// impl in this file. Nothing asserted the value, so nothing caught the
 /// drift. This is that assertion.
 #[cfg(test)]
@@ -874,7 +878,7 @@ mod origin_switching_default_tests {
 mod detection_refusal_tests {
     use super::*;
 
-    /// Both refusal sentences are published contract — a caller greps
+    /// Both refusal sentences are published contract: a caller greps
     /// for them, and the C boundary carries a byte-identical copy it
     /// cannot be cross-checked against. Pin them here so editing this
     /// side without the other fails.
@@ -944,7 +948,7 @@ mod detection_refusal_tests {
 /// The wrapper's own half of the event-config marshalling: enum → C
 /// constant.
 ///
-/// The C side is well covered the other way round — its
+/// The C side is well covered the other way round: its
 /// `build_event_config_from_c` has tests for the zero-init default,
 /// every explicit value, and an off-ladder refusal. Those check
 /// *constant → engine value*. Nothing checked *wrapper enum →
@@ -987,7 +991,7 @@ mod event_config_ffi_tests {
     }
 
     /// Every `DenseOrigin` variant round-trips to its own constant. The
-    /// `assert_ne` against the sibling is what catches a swapped arm —
+    /// `assert_ne` against the sibling is what catches a swapped arm;
     /// equality alone would pass if both arms wrote the same value.
     #[test]
     fn every_dense_origin_marshals_to_its_own_constant() {
@@ -1062,5 +1066,68 @@ mod event_config_ffi_tests {
             ffi.capture_criterion,
             empyrean_sys::EMPYREAN_CAPTURE_CRITERION_POPULATION
         );
+    }
+}
+
+/// The distribution's default integrator tolerances, in every layer.
+#[cfg(test)]
+mod default_epsilon_tests {
+    use super::*;
+
+    /// The wrapper's defaults equal the C ABI's constants, and the GR15
+    /// default reaches no other integrator. This is the Rust leg of the
+    /// cross-layer default parity (the Python leg compares its own
+    /// defaults to these through the binding).
+    #[test]
+    fn the_wrapper_defaults_equal_the_c_abi_constants() {
+        assert_eq!(GR15_DEFAULT_EPSILON, 1e-7);
+        assert_eq!(
+            GR15_DEFAULT_EPSILON,
+            empyrean_sys::EMPYREAN_DEFAULT_GR15_EPSILON
+        );
+        assert_eq!(DOP853_DEFAULT_EPSILON, 1e-9);
+        assert_eq!(
+            DOP853_DEFAULT_EPSILON,
+            empyrean_sys::EMPYREAN_DEFAULT_DOP853_EPSILON
+        );
+        assert_eq!(crate::ODConfig::default().epsilon, GR15_DEFAULT_EPSILON);
+        assert_eq!(
+            crate::PlanningConfig::default().epsilon,
+            GR15_DEFAULT_EPSILON
+        );
+    }
+
+    /// An unset tolerance crosses the boundary as the `0.0` sentinel, so the
+    /// layer below resolves it per integrator; a set one is carried.
+    #[test]
+    fn an_unset_epsilon_lowers_to_the_sentinel_for_every_integrator() {
+        let mut cfg = PropagationConfig::default();
+        assert_eq!(cfg.advanced.epsilon, None);
+        assert_eq!(cfg.to_ffi_with().0.advanced.epsilon, 0.0);
+        cfg.advanced.integrator = IntegratorChoice::DOP853;
+        assert_eq!(cfg.to_ffi_with().0.advanced.epsilon, 0.0);
+        cfg.advanced.epsilon = Some(2e-11);
+        assert_eq!(cfg.to_ffi_with().0.advanced.epsilon, 2e-11);
+    }
+}
+
+#[cfg(test)]
+mod expansion_switch_tests {
+    use super::*;
+
+    /// A default call does not form the expansion index on a method that
+    /// propagates no curvature, so it does not pay for a second-order run;
+    /// asking for it marshals the switch on.
+    #[test]
+    fn the_switch_is_off_by_default_and_marshals_when_asked() {
+        assert!(!PropagationConfig::default().assess_expansion_validity);
+        let (ffi, _keep) = PropagationConfig::default().to_ffi_with();
+        assert_eq!(ffi.assess_expansion_validity, 0);
+        let on = PropagationConfig {
+            assess_expansion_validity: true,
+            ..PropagationConfig::default()
+        };
+        let (ffi, _keep) = on.to_ffi_with();
+        assert_eq!(ffi.assess_expansion_validity, 1);
     }
 }

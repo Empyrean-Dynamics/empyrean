@@ -2,15 +2,15 @@
 
 The empyrean-py wrapper accepts user-supplied `orbit_id` and `object_id`
 strings on the input batch and is expected to thread them through
-*every* output channel — propagated states, events, ephemerides, and
+*every* output channel: propagated states, events, ephemerides, and
 OD residuals. Historically the C ABI (`empyrean-c/src/propagate.rs:512`)
 fabricates a synthetic `format!("orbit_{i}")` because the underlying
 `EmpyreanOrbit` struct has no orbit_id field, and the Rust binding
 must reverse-engineer the original IDs from those positional indices.
 
-These tests pin that recovery path so a regression — e.g. event
+These tests pin that recovery path so a regression, e.g. event
 `orbit_id` defaulting back to the synthetic "orbit_0", or `object_id`
-silently going `NaN` — fails loudly.
+silently going `NaN`, fails loudly.
 
 Caught by user 2026-05-01 (Apophis SBDB → propagate → events showed
 `orbit_id="orbit_0"` and `object_id=NaN` instead of the user's
@@ -25,6 +25,7 @@ from pathlib import Path
 import empyrean
 import numpy as np
 import pytest
+import quivr as qv
 from empyrean import (
     CartesianCoordinates,
     CartesianOrbits,
@@ -41,7 +42,7 @@ from empyrean.observers.observers import Observers
 
 
 # Apophis state from SBDB at MJD 61000 TDB (heliocentric ecliptic J2000),
-# pulled from `tests/data/cartesian_sun_ecliptic.csv`. Deterministically
+# stated here. Deterministically
 # triggers Earth close approaches on year-scale propagation (notably the
 # well-known 2029 flyby at MJD ~62239), so the events table is non-empty
 # and the ID-plumbing assertions actually run.
@@ -97,7 +98,7 @@ def _earth_crosser_orbit(orbit_id: str, object_id: str) -> CartesianOrbits:
 def test_states_carry_user_orbit_id_and_object_id() -> None:
     """Propagated states must echo the user's orbit_id and object_id.
 
-    This already worked before the events fix — guarding so a future
+    This already worked before the events fix; it is here so a future
     refactor of the index-based recovery in `_propagate` doesn't silently
     drop it.
     """
@@ -132,20 +133,21 @@ def test_events_carry_user_orbit_id_and_object_id() -> None:
 
     summary_df = result.events.summary.to_dataframe()
     if summary_df.empty:
-        pytest.skip(
-            "No events fired for synthetic orbit; ID-plumbing path not exercised. "
-            "Adjust _earth_crosser_orbit to ensure events."
+        pytest.fail(
+            "No events fired for the synthetic orbit, so the ID-plumbing path was not "
+            "exercised; adjust _earth_crosser_orbit to ensure events.",
+            pytrace=False,
         )
 
     bad_orbit_ids = summary_df["orbit_id"][summary_df["orbit_id"] != "MY_ORBIT_TAG"]
     assert bad_orbit_ids.empty, (
         f"events orbit_id must be 'MY_ORBIT_TAG' for every row; "
         f"got {bad_orbit_ids.tolist()}. The C ABI's fabricated 'orbit_N' is "
-        f"leaking through — check parse_fabricated_orbit_index in lib.rs."
+        f"leaking through; check parse_fabricated_orbit_index in lib.rs."
     )
 
     # Pandas turns empty Python strings into NaN through the arrow→pandas
-    # bridge — check both forms to defend against that.
+    # bridge; check both forms to defend against that.
     bad_object_ids = summary_df["object_id"][
         (summary_df["object_id"] != "my_object_42") & summary_df["object_id"].notna()
     ]
@@ -158,7 +160,7 @@ def test_events_carry_user_orbit_id_and_object_id() -> None:
 
 def test_multiple_orbits_each_keep_their_own_id() -> None:
     """With multiple orbits in one batch, each event must carry the
-    correct orbit_id / object_id for the orbit that produced it — not
+    correct orbit_id / object_id for the orbit that produced it, not
     a shared default and not a swap with another orbit's ID.
     """
     a, b = APOPHIS_STATE, BENNU_STATE
@@ -183,8 +185,10 @@ def test_multiple_orbits_each_keep_their_own_id() -> None:
 
     df = result.events.summary.to_dataframe()
     if df.empty:
-        pytest.skip(
-            "No events fired for synthetic two-orbit batch; ID-plumbing path not exercised."
+        pytest.fail(
+            "No events fired for the synthetic two-orbit batch, so the ID-plumbing path "
+            "was not exercised.",
+            pytrace=False,
         )
 
     # Every orbit_id must be one of the user's two strings.
@@ -212,7 +216,7 @@ def test_multiple_orbits_each_keep_their_own_id() -> None:
 
 def test_ephemeris_carries_user_orbit_id_and_object_id() -> None:
     """Generated ephemerides (RA/Dec) must carry the user's orbit_id and
-    object_id — not the C ABI's fabricated 'orbit_N' and not empty
+    object_id, not the C ABI's fabricated 'orbit_N' and not empty
     object_id (which the binding previously hardcoded to ``""``).
     """
     orbits = _earth_crosser_orbit(orbit_id="EPH_TAG", object_id="eph_obj")
@@ -236,7 +240,7 @@ def test_ephemeris_carries_user_orbit_id_and_object_id() -> None:
 
 
 def _orbit_with_covariance(orbit_id: str, object_id: str) -> CartesianOrbits:
-    """Apophis-state orbit with a small diagonal covariance — required
+    """Apophis-state orbit with a small diagonal covariance, required
     for the impact / B-plane channels which need uncertainty to compute
     a probability."""
     from empyrean.coordinates.covariance import CartesianCovariance
@@ -274,10 +278,10 @@ def test_impact_probabilities_carry_user_orbit_id_and_object_id() -> None:
         end_epoch=Epochs.from_mjd([63000.0], scale="tdb"),  # past Apophis 2029 flyby
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
+    ).probabilities
     df = ips.to_dataframe()
     if df.empty:
-        pytest.skip("compute_impact_probabilities returned no rows")
+        pytest.fail("compute_impact_probabilities returned no rows", pytrace=False)
 
     bad = df["orbit_id"][df["orbit_id"] != "IP_TAG"]
     assert bad.empty, f"impact_probabilities orbit_id must be 'IP_TAG'; got {bad.unique().tolist()}"
@@ -289,35 +293,40 @@ def test_impact_probabilities_carry_user_orbit_id_and_object_id() -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BPlanes schema has no orbit_id / object_id columns yet, and the "
-        "underlying EmpyreanBPlane C struct (empyrean-c/src/impact.rs:75-94) "
-        "doesn't carry them either. A known gap — when those "
-        "fields are wired through, this test should start passing and the "
-        "xfail marker can be removed."
-    ),
-)
-def test_b_planes_carry_user_orbit_id_and_object_id() -> None:
-    """`compute_b_planes` output must carry the user's orbit_id and
-    object_id on every row. Currently the channel literally does not
-    expose these — the C ABI struct lacks the fields. The test is xfail
-    until the fix lands; remove the marker when it does.
-    """
+def test_b_planes_carry_user_orbit_id_and_an_uncertainty_status() -> None:
+    """`compute_b_planes` rows carry the input orbit's `orbit_id`, and an
+    explicit `uncertainty_status` saying why a row has, or has not, a
+    B-plane covariance. A row has no object identifier: the B-plane is a
+    property of the orbit, keyed by `orbit_id`."""
     orbits = _orbit_with_covariance(orbit_id="BP_TAG", object_id="bp_obj")
     bps = compute_b_planes(
         orbits,
         end_epoch=Epochs.from_mjd([63000.0], scale="tdb"),
         methods=[UncertaintyMethod.FIRST_ORDER],
         body_filter=[Origin.EARTH],
-    )
-    # The schema check is what currently fails — accessing a column that
-    # doesn't exist in the table.
-    orbit_ids = bps.orbit_id.to_pylist()  # AttributeError until fix
-    object_ids = bps.object_id.to_pylist()
-    assert all(oid == "BP_TAG" for oid in orbit_ids)
-    assert all(oid == "bp_obj" for oid in object_ids)
+    ).b_planes
+    assert len(bps) > 0, "the fixture must produce at least one B-plane row"
+    assert set(bps.orbit_id.to_pylist()) == {"BP_TAG"}
+    assert set(bps.uncertainty_status.to_pylist()) <= {"delivered", "withheld"}
+    assert "delivered" in set(bps.uncertainty_status.to_pylist())
+    assert not hasattr(bps, "object_id")
+
+
+def test_b_planes_orbit_id_follows_each_orbit_in_a_batch() -> None:
+    """Two orbits in one call: every row is attributed to the orbit it was
+    computed for, not to the first orbit or to a position."""
+    a = _orbit_with_covariance(orbit_id="BP_A", object_id="a")
+    b = _orbit_with_covariance(orbit_id="BP_B", object_id="b")
+    both = qv.concatenate([a, b])
+    bps = compute_b_planes(
+        both,
+        end_epoch=Epochs.from_mjd([63000.0], scale="tdb"),
+        methods=[UncertaintyMethod.FIRST_ORDER],
+        body_filter=[Origin.EARTH],
+    ).b_planes
+    ids = bps.orbit_id.to_pylist()
+    assert set(ids) == {"BP_A", "BP_B"}, ids
+    assert ids.count("BP_A") == ids.count("BP_B")
 
 
 def test_orbit_io_roundtrip_preserves_ids() -> None:

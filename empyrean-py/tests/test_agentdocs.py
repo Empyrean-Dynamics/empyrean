@@ -5,6 +5,7 @@ extension module directly from ``empyrean-py/docs/_ext`` rather than through
 Sphinx, and they double as the docs-vs-package drift guard (``api_index``).
 """
 
+import inspect
 import json
 import re
 import shutil
@@ -39,6 +40,7 @@ EXPECTED_ORDER = [
     "cookbook/sensitivity",
     "cookbook/observability",
     "cookbook/data-setup",
+    "cookbook/command-line",
     "agents",
     "reference/frames-units",
     "reference/glossary",
@@ -131,7 +133,41 @@ def test_api_index_resolves_and_renders_propagate():
     assert "_builtsystem" not in index
 
 
+def test_api_index_describes_each_class_in_a_whole_plain_sentence():
+    """An entry is the docstring's first sentence, not its first line: a line
+    stops where the source wraps and keeps the Sphinx markup."""
+    index = agentdocs.api_index((DOCS / "api.md").read_text(encoding="utf-8"), empyrean)
+    entries = re.findall(r"^`[A-Z]\w*`(?: \([^)]*\))?: (.+)$", index, re.MULTILINE)
+    assert len(entries) > 180
+    for text in entries:
+        assert text.endswith((".", "!", "?")) and not MARKUP.search(text), text
+
+
 # ── (d) check_skill_head ─────────────────────────────────────────────
+
+
+def test_every_public_name_is_in_the_api_page():
+    """The other direction of the drift check: a name the package exports, or a
+    reader or writer of ``empyrean.io``, that ``api.md`` leaves out is in no
+    reference page, no ``llms.txt`` and no agent's index."""
+    groups = agentdocs.api_groups((DOCS / "api.md").read_text("utf-8"))
+    listed = [name for _, names in groups for name in names]
+    assert len(listed) == len(set(listed)), "a name is listed twice"
+
+    def own(obj):
+        module = getattr(obj, "__module__", None) or "empyrean"
+        return module.split(".")[0] in {"empyrean", "_empyrean_rs"}
+
+    exported = {
+        f"empyrean.{name}"
+        for name, obj in vars(empyrean).items()
+        if not name.startswith("_") and not inspect.ismodule(obj) and own(obj)
+    }
+    files = {
+        f"empyrean.io.{name}" for name in vars(empyrean.io) if name.startswith(("read_", "write_"))
+    } - {"empyrean.io.read_ades"}
+    assert len(exported) > 200 and len(files) >= 18
+    assert not sorted((exported | files) - set(listed))
 
 
 def test_check_skill_head_passes_on_checked_in_skill():
@@ -576,3 +612,14 @@ def test_context7_rules_fit_its_documented_limits():
     assert 0 < len(rules) <= 50
     too_long = [(len(rule), rule[:60]) for rule in rules if len(rule) > 255]
     assert not too_long, too_long
+
+
+def test_the_guidance_states_the_real_default_uncertainty_method():
+    """What agents are told a call does without ``uncertainty_method`` is what it does."""
+    default = empyrean.PropagationConfig().uncertainty_method
+    assert default is empyrean.UncertaintyMethod.FIRST_ORDER
+    rules = " ".join(json.loads((REPO / "context7.json").read_text("utf-8"))["rules"])
+    skill = (REPO / "plugins/empyrean/skills/empyrean/SKILL.md").read_text("utf-8")
+    for text in (rules, skill):
+        assert "propagated to first order unless" in " ".join(text.split()).replace("`", "")
+        assert "automatic choice" not in text

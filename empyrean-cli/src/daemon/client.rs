@@ -1,4 +1,4 @@
-//! Daemon client — tries to connect to a running daemon.
+//! Daemon client: tries to connect to a running daemon.
 //!
 //! If the daemon is available, sends the request and returns the response.
 //! If not, returns `None` so the caller can fall back to in-process execution.
@@ -27,7 +27,7 @@ pub fn try_request(request: &Request) -> Option<Response> {
     let stream = match UnixStream::connect(&socket_path) {
         Ok(s) => s,
         Err(_) => {
-            // Socket exists but connect failed — daemon may be starting up.
+            // Socket exists but connect failed; daemon may be starting up.
             // Retry with a spinner.
             let start = Instant::now();
             let timeout = Duration::from_secs(120);
@@ -52,7 +52,7 @@ pub fn try_request(request: &Request) -> Option<Response> {
         }
     };
 
-    // Connected — daemon is listening. Send request and wait for response.
+    // Connected: daemon is listening. Send request and wait for response.
     // The daemon may still be loading context, so the read timeout is generous.
     stream
         .set_read_timeout(Some(Duration::from_secs(600)))
@@ -99,4 +99,14 @@ pub fn is_daemon_running() -> bool {
     try_request(&Request::Ping)
         .map(|r| r.success)
         .unwrap_or(false)
+}
+
+/// Print a served batch's report and exit as the in-process command would:
+/// the reply's exit code is the batch's verdict (`0`, `3` or `4`).
+pub fn finish_batch(resp: &Response) -> anyhow::Result<()> {
+    eprintln!("{}", resp.message);
+    if resp.exit_code != 0 {
+        std::process::exit(resp.exit_code);
+    }
+    Ok(())
 }

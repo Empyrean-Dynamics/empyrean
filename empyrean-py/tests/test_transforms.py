@@ -1,11 +1,18 @@
-"""Validation tests for coordinate transformations against JPL Horizons reference data.
+"""Coordinate transformations against states and rotations stated in the test.
 
-Mirrors villeneuve's test_jpl_validation_transforms.rs using the same
-CSV reference files from data/validation/.
+Each state is hardcoded: a two-body orbit at an epoch, Sun-centred, in the
+ecliptic frame of J2000 (units au and au/day), made from the elements in its
+name. The frame rotation is checked against the rotation the J2000 mean
+obliquity defines, written out here; the origin translation by what a pure
+translation must satisfy (it is the same vector for every body at one epoch,
+and undoing it returns the state); the element conversions by the round trip.
 """
+
+import math
 
 import empyrean
 import numpy as np
+import pytest
 from empyrean import (
     CartesianCoordinates,
     CometaryCoordinates,
@@ -15,224 +22,168 @@ from empyrean import (
 )
 from empyrean.coordinates.epoch import Epochs
 
-# ── Tolerances (matching villeneuve's Rust tests) ────────────
+# The mean obliquity of the ecliptic at J2000, 84381.448 arcsec (IAU 1976).
+OBLIQUITY = math.radians(84381.448 / 3600.0)
 
-FRAME_ROTATION_POS_TOL = 1e-14  # AU (~0.0015 mm)
-FRAME_ROTATION_VEL_TOL = 1e-14  # AU/day
-ORIGIN_TRANSLATION_POS_TOL = 1e-13  # AU (~0.015 mm)
-ORIGIN_TRANSLATION_VEL_TOL = 1e-15  # AU/day
-COMBINED_POS_TOL = 1e-13  # AU
-COMBINED_VEL_TOL = 1e-15  # AU/day
-ELEMENT_TOL = 1e-9
-ANGLE_TOL_DEG = np.degrees(1e-9)  # convert radian tolerance to degrees
+# (x, y, z, vx, vy, vz) in the ecliptic of J2000, Sun-centred, au and au/day.
+STATES = {
+    # a = 2.7679 au, e = 0.0758, i = 10.59 deg: a main-belt asteroid.
+    "main_belt": (
+        -1.9684606851029676,
+        -1.786104343353446,
+        0.306300427800626,
+        0.0064249754241983,
+        -0.0084203238562022,
+        -0.0014500264139451,
+    ),
+    # a = 1.4583 au, e = 0.2229, i = 10.83 deg: a near-Earth asteroid.
+    "near_earth": (
+        -1.0461003948425,
+        0.5002686373274212,
+        -0.1113894364571532,
+        -0.0086931481467713,
+        -0.0148561735141832,
+        -0.0029753792142988,
+    ),
+    # a = 17.8 au, e = 0.967, i = 162.3 deg: a Halley-like, near-parabolic orbit.
+    "halley_like": (
+        -4.670916833986862,
+        1.2610208264130025,
+        -1.4842492106661132,
+        -0.0075694002751035,
+        0.0058139566701224,
+        -0.0030369543548688,
+    ),
+}
+EPOCH_MJD_TDB = 60000.0
+
+# Tolerances (au and au/day).
+FRAME_TOL = 1e-14
+TRANSLATION_TOL = 1e-13
+ELEMENT_ROUNDTRIP_TOL = 1e-11
 
 
-# ── Helpers ──────────────────────────────────────────────────
-
-
-def cartesian_from_row(row, frame, origin):
-    """Build CartesianCoordinates from a CSV row."""
+def cartesian(state, frame=Frame.ECLIPTICJ2000, origin=Origin.SUN):
+    """A one-row table of the state."""
+    x, y, z, vx, vy, vz = state
     return CartesianCoordinates.from_kwargs(
-        epochs=Epochs.from_kwargs(mjd=[row["epoch_mjd_tdb"]], scale="tdb"),
-        x=[row["x_au"]],
-        y=[row["y_au"]],
-        z=[row["z_au"]],
-        vx=[row["vx_au_d"]],
-        vy=[row["vy_au_d"]],
-        vz=[row["vz_au_d"]],
+        epochs=Epochs.from_kwargs(mjd=[EPOCH_MJD_TDB], scale="tdb"),
+        x=[x],
+        y=[y],
+        z=[z],
+        vx=[vx],
+        vy=[vy],
+        vz=[vz],
         frame=frame.value,
         origin=[str(origin)],
     )
 
 
-def assert_cartesian_close(result, expected_row, pos_tol, vel_tol, label=""):
-    """Assert a CartesianCoordinates row matches a reference CSV row."""
-    x, y, z = result.x.to_numpy()[0], result.y.to_numpy()[0], result.z.to_numpy()[0]
-    vx, vy, vz = (
-        result.vx.to_numpy()[0],
-        result.vy.to_numpy()[0],
-        result.vz.to_numpy()[0],
+def values(table):
+    """The six state values of the first row."""
+    return np.array(
+        [
+            table.x.to_numpy()[0],
+            table.y.to_numpy()[0],
+            table.z.to_numpy()[0],
+            table.vx.to_numpy()[0],
+            table.vy.to_numpy()[0],
+            table.vz.to_numpy()[0],
+        ]
     )
 
-    dx = abs(x - expected_row["x_au"])
-    dy = abs(y - expected_row["y_au"])
-    dz = abs(z - expected_row["z_au"])
-    dvx = abs(vx - expected_row["vx_au_d"])
-    dvy = abs(vy - expected_row["vy_au_d"])
-    dvz = abs(vz - expected_row["vz_au_d"])
 
-    pos_err = np.sqrt(dx**2 + dy**2 + dz**2)
-    vel_err = np.sqrt(dvx**2 + dvy**2 + dvz**2)
-
-    name = expected_row.get("object_id", "unknown")
-    assert pos_err < pos_tol, f"{label} {name}: pos error {pos_err:.2e} AU > {pos_tol:.2e}"
-    assert vel_err < vel_tol, f"{label} {name}: vel error {vel_err:.2e} AU/d > {vel_tol:.2e}"
+def rotate_x(v, angle):
+    """A vector pair (position, velocity) turned about the x axis by `angle`."""
+    c, s = math.cos(angle), math.sin(angle)
+    out = np.array(v, dtype=float)
+    for k in (0, 3):
+        y, z = v[k + 1], v[k + 2]
+        out[k + 1] = c * y + s * z
+        out[k + 2] = -s * y + c * z
+    return out
 
 
-# ── Frame rotation tests ────────────────────────────────────
+def transform(table, **kwargs):
+    return empyrean.transform_coordinates(table, CartesianCoordinates, **kwargs).coordinates
 
 
-class TestFrameRotation:
-    def test_icrf_to_ecliptic(self, cartesian_sun_icrf, cartesian_sun_ecliptic):
-        """ICRF → Ecliptic frame rotation matches Horizons."""
-        for _, icrf_row in cartesian_sun_icrf.iterrows():
-            obj_id = icrf_row["object_id"]
-            ecl_row = cartesian_sun_ecliptic[cartesian_sun_ecliptic["object_id"] == obj_id].iloc[0]
-
-            coords = cartesian_from_row(icrf_row, Frame.ICRF, Origin.SUN)
-            result = empyrean.transform_coordinates(
-                coords,
-                CartesianCoordinates,
-                frame=Frame.ECLIPTICJ2000,
-            )
-            assert_cartesian_close(
-                result,
-                ecl_row,
-                FRAME_ROTATION_POS_TOL,
-                FRAME_ROTATION_VEL_TOL,
-                "ICRF→Ecliptic",
-            )
-
-    def test_ecliptic_to_icrf(self, cartesian_sun_icrf, cartesian_sun_ecliptic):
-        """Ecliptic → ICRF frame rotation matches Horizons."""
-        for _, ecl_row in cartesian_sun_ecliptic.iterrows():
-            obj_id = ecl_row["object_id"]
-            icrf_row = cartesian_sun_icrf[cartesian_sun_icrf["object_id"] == obj_id].iloc[0]
-
-            coords = cartesian_from_row(ecl_row, Frame.ECLIPTICJ2000, Origin.SUN)
-            result = empyrean.transform_coordinates(
-                coords,
-                CartesianCoordinates,
-                frame=Frame.ICRF,
-            )
-            assert_cartesian_close(
-                result,
-                icrf_row,
-                FRAME_ROTATION_POS_TOL,
-                FRAME_ROTATION_VEL_TOL,
-                "Ecliptic→ICRF",
-            )
+# ── Frame rotation ──────────────────────────────────────────
 
 
-# ── Origin translation tests ────────────────────────────────
+@pytest.mark.parametrize("name", sorted(STATES))
+def test_ecliptic_to_icrf_is_the_rotation_the_obliquity_defines(name):
+    """Ecliptic to ICRF turns the state about x by minus the obliquity."""
+    state = STATES[name]
+    got = values(transform(cartesian(state), frame=Frame.ICRF))
+    expected = rotate_x(state, -OBLIQUITY)
+    assert np.max(np.abs(got - expected)) < FRAME_TOL, got - expected
 
 
-class TestOriginTranslation:
-    def test_sun_to_ssb(self, cartesian_sun_icrf, cartesian_ssb_icrf):
-        """Sun → SSB origin translation matches Horizons."""
-        for _, sun_row in cartesian_sun_icrf.iterrows():
-            obj_id = sun_row["object_id"]
-            ssb_match = cartesian_ssb_icrf[cartesian_ssb_icrf["object_id"] == obj_id]
-            if ssb_match.empty:
-                continue
-            ssb_row = ssb_match.iloc[0]
-
-            coords = cartesian_from_row(sun_row, Frame.ICRF, Origin.SUN)
-            result = empyrean.transform_coordinates(
-                coords,
-                CartesianCoordinates,
-                origin=Origin.SSB,
-            )
-            assert_cartesian_close(
-                result,
-                ssb_row,
-                ORIGIN_TRANSLATION_POS_TOL,
-                ORIGIN_TRANSLATION_VEL_TOL,
-                "Sun→SSB",
-            )
-
-    def test_ssb_to_sun(self, cartesian_sun_icrf, cartesian_ssb_icrf):
-        """SSB → Sun origin translation matches Horizons."""
-        for _, ssb_row in cartesian_ssb_icrf.iterrows():
-            obj_id = ssb_row["object_id"]
-            sun_match = cartesian_sun_icrf[cartesian_sun_icrf["object_id"] == obj_id]
-            if sun_match.empty:
-                continue
-            sun_row = sun_match.iloc[0]
-
-            coords = cartesian_from_row(ssb_row, Frame.ICRF, Origin.SSB)
-            result = empyrean.transform_coordinates(
-                coords,
-                CartesianCoordinates,
-                origin=Origin.SUN,
-            )
-            assert_cartesian_close(
-                result,
-                sun_row,
-                ORIGIN_TRANSLATION_POS_TOL,
-                ORIGIN_TRANSLATION_VEL_TOL,
-                "SSB→Sun",
-            )
+@pytest.mark.parametrize("name", sorted(STATES))
+def test_icrf_to_ecliptic_is_the_rotation_the_obliquity_defines(name):
+    """ICRF to ecliptic turns the state about x by the obliquity."""
+    state = STATES[name]
+    got = values(transform(cartesian(state, frame=Frame.ICRF), frame=Frame.ECLIPTICJ2000))
+    expected = rotate_x(state, OBLIQUITY)
+    assert np.max(np.abs(got - expected)) < FRAME_TOL, got - expected
 
 
-# ── Combined transform tests ────────────────────────────────
+# ── Origin translation ──────────────────────────────────────
 
 
-class TestCombinedTransforms:
-    def test_sun_icrf_to_ssb_ecliptic(self, cartesian_sun_icrf, cartesian_ssb_ecliptic):
-        """Sun/ICRF → SSB/Ecliptic (frame + origin) matches Horizons."""
-        for _, sun_row in cartesian_sun_icrf.iterrows():
-            obj_id = sun_row["object_id"]
-            ssb_match = cartesian_ssb_ecliptic[cartesian_ssb_ecliptic["object_id"] == obj_id]
-            if ssb_match.empty:
-                continue
-            ssb_row = ssb_match.iloc[0]
+def test_origin_translation_is_one_vector_for_every_body_and_undoes_itself():
+    """Sun to SSB adds the Sun's own barycentric state, the same for every body.
 
-            coords = cartesian_from_row(sun_row, Frame.ICRF, Origin.SUN)
-            result = empyrean.transform_coordinates(
-                coords,
-                CartesianCoordinates,
-                frame=Frame.ECLIPTICJ2000,
-                origin=Origin.SSB,
-            )
-            assert_cartesian_close(
-                result,
-                ssb_row,
-                COMBINED_POS_TOL,
-                COMBINED_VEL_TOL,
-                "Sun/ICRF→SSB/Ecliptic",
-            )
+    The offset is a few solar radii at most (the Sun moves about the
+    barycentre within 0.01 au), and translating back returns the state.
+    """
+    offsets = []
+    for name in sorted(STATES):
+        state = np.array(STATES[name])
+        to_ssb = transform(cartesian(state, frame=Frame.ICRF), origin=Origin.SSB)
+        offset = values(to_ssb) - state
+        offsets.append(offset)
+        back = transform(to_ssb, origin=Origin.SUN)
+        assert np.max(np.abs(values(back) - state)) < TRANSLATION_TOL, name
+    for offset in offsets[1:]:
+        assert np.max(np.abs(offset - offsets[0])) < TRANSLATION_TOL
+    position, velocity = offsets[0][:3], offsets[0][3:]
+    assert 1e-4 < np.linalg.norm(position) < 0.01  # au
+    assert 1e-8 < np.linalg.norm(velocity) < 1e-4  # au/day
 
 
-# ── Element conversion tests ────────────────────────────────
+def test_frame_and_origin_together_are_the_two_steps_in_either_order():
+    """Sun/ICRF to SSB/ecliptic is the translation then the rotation."""
+    state = STATES["main_belt"]
+    together = transform(
+        cartesian(state, frame=Frame.ICRF), frame=Frame.ECLIPTICJ2000, origin=Origin.SSB
+    )
+    translated = transform(cartesian(state, frame=Frame.ICRF), origin=Origin.SSB)
+    stepwise = transform(translated, frame=Frame.ECLIPTICJ2000)
+    assert np.max(np.abs(values(together) - values(stepwise))) < TRANSLATION_TOL
 
 
-class TestElementConversions:
-    def test_cartesian_to_cometary_roundtrip(self, cartesian_sun_ecliptic):
-        """Cartesian → Cometary → Cartesian round-trip preserves state.
+# ── Element conversions ─────────────────────────────────────
 
-        Near-parabolic orbits (Halley, e~0.97) lose more digits in the
-        universal variable solver. Tolerance matches villeneuve's Rust test.
-        """
-        for _, row in cartesian_sun_ecliptic.iterrows():
-            coords = cartesian_from_row(row, Frame.ECLIPTICJ2000, Origin.SUN)
 
-            cometary = empyrean.transform_coordinates(coords, CometaryCoordinates)
-            back = empyrean.transform_coordinates(cometary, CartesianCoordinates)
+@pytest.mark.parametrize("name", sorted(STATES))
+def test_cartesian_to_cometary_roundtrip(name):
+    """Cartesian to cometary to Cartesian preserves the state.
 
-            assert_cartesian_close(
-                back,
-                row,
-                1e-11,
-                1e-11,
-                "Cart→Com→Cart",
-            )
+    A near-parabolic orbit (the Halley-like state, e = 0.967) loses the most
+    digits in the universal-variable solver; 1e-11 au is about 1.5 mm.
+    """
+    coords = cartesian(STATES[name])
+    cometary = empyrean.transform_coordinates(coords, CometaryCoordinates).coordinates
+    back = transform(cometary)
+    assert np.max(np.abs(values(back) - np.array(STATES[name]))) < ELEMENT_ROUNDTRIP_TOL
 
-    def test_cartesian_to_keplerian_roundtrip(self, cartesian_sun_ecliptic):
-        """Cartesian → Keplerian → Cartesian round-trip preserves state.
 
-        Tolerance matches villeneuve's Rust test (1e-11 AU ≈ 1.5 mm).
-        """
-        for _, row in cartesian_sun_ecliptic.iterrows():
-            coords = cartesian_from_row(row, Frame.ECLIPTICJ2000, Origin.SUN)
-
-            keplerian = empyrean.transform_coordinates(coords, KeplerianCoordinates)
-            back = empyrean.transform_coordinates(keplerian, CartesianCoordinates)
-
-            assert_cartesian_close(
-                back,
-                row,
-                1e-11,
-                1e-11,
-                "Cart→Kep→Cart",
-            )
+@pytest.mark.parametrize("name", sorted(STATES))
+def test_cartesian_to_keplerian_roundtrip(name):
+    """Cartesian to Keplerian to Cartesian preserves the state (1e-11 au)."""
+    coords = cartesian(STATES[name])
+    keplerian = empyrean.transform_coordinates(coords, KeplerianCoordinates).coordinates
+    back = transform(keplerian)
+    assert np.max(np.abs(values(back) - np.array(STATES[name]))) < ELEMENT_ROUNDTRIP_TOL

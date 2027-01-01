@@ -13,14 +13,14 @@ What our conversion carries
 ``Epochs.to_tdb`` / ``to_utc`` route through the engine's
 ``_convert_epochs``, which applies the leap-second table for UTC↔TAI↔TT
 and the Fairhead & Bretagnon (1990) TDB−TT series for TT↔TDB. That
-series is the **full periodic** one, not a secular-only truncation —
+series is the **full periodic** one, not a secular-only truncation,
 which is why the tolerances below are as tight as they are. The
 measured TDB−UTC offset varies by 3.3148 ms peak-to-peak over the
-six-year grid sampled below (MJD 60300–62500), and astropy's varies by
+six-year grid sampled below (MJD 60300-62500), and astropy's varies by
 the same 3.3148 ms; a secular-only implementation would show no such
 variation and would sit up to ~1.7 ms from astropy. Off leap-second days
 we agree with astropy **bit for bit** over the modern era, so
-:data:`_EXACT` is exact equality rather than a tolerance — anything
+:data:`_EXACT` is exact equality rather than a tolerance; anything
 looser would hide a regression.
 
 A tight assertion here is deliberate. If the engine's leap-second table
@@ -30,8 +30,8 @@ that failure is the point: it is a data-currency signal, not noise.
 The one place we differ
 -----------------------
 
-On a UTC day that does **not** contain 86400 seconds — the 27 historical
-leap-second days, and the pre-1972 "rubber second" days — a *fractional*
+On a UTC day that does **not** contain 86400 seconds (the 27 historical
+leap-second days, and the pre-1972 "rubber second" days) a *fractional*
 MJD is converted as if the day were exactly 86400 s long. The error
 grows linearly across such a day, from 0 at 00:00 to the full 1 s leap
 at 24:00. :func:`test_leap_second_day_fractional_mjd_matches_astropy`
@@ -46,7 +46,13 @@ import numpy as np
 import pytest
 from empyrean import Epochs
 
-astropy_time = pytest.importorskip("astropy.time", reason="astropy is a test-only dependency")
+try:
+    import astropy.time as astropy_time
+except ImportError as exc:  # a missing reference is a failure, never a skip
+    raise ImportError(
+        "astropy is required by this test (the independent time-scale reference); "
+        "install the test dependency group"
+    ) from exc
 Time = astropy_time.Time
 
 
@@ -87,11 +93,11 @@ def _tdb_minus_utc_astropy(days: np.ndarray) -> np.ndarray:
 #
 # Derived from ASTROPY, deliberately, even though the engine could
 # answer it too. This list is a parametrize argument, so it is built
-# during collection — before conftest's autouse fixture has had a chance
-# to turn a missing kernel set or an unloadable engine into a skip. An
+# during collection, before conftest's autouse fixture has had a chance
+# to turn a missing kernel set or an unloadable engine into a failure. An
 # engine call here would raise at collection instead, taking the rest of
 # the suite's collection report with it. astropy is already guarded by
-# the importorskip above, so deriving from it is collection-safe, and
+# the astropy import above, so deriving from it is collection-safe, and
 # our own table is checked against astropy's entry for entry by
 # test_our_leap_second_table_matches_astropys_entry_for_entry below.
 _LEAP_SCAN_DAYS = np.arange(41317.0, 61200.0)
@@ -117,7 +123,7 @@ def test_utc_to_tdb_matches_astropy_modern_era() -> None:
 
 
 def test_tdb_to_utc_matches_astropy_modern_era() -> None:
-    """The reverse leg, independently — not just the round trip."""
+    """The reverse leg, independently, not just the round trip."""
     tdb = Time(_MODERN, format="mjd", scale="utc").tdb.mjd
     ours = Epochs.from_mjd(tdb, scale="tdb").to_utc().to_numpy()
     reference = Time(tdb, format="mjd", scale="tdb").utc.mjd
@@ -125,12 +131,12 @@ def test_tdb_to_utc_matches_astropy_modern_era() -> None:
 
 
 def test_the_tdb_tt_series_is_periodic_not_secular() -> None:
-    """We carry the full Fairhead–Bretagnon series, and this proves it.
+    """We carry the full Fairhead-Bretagnon series, and this proves it.
 
     A secular-only TDB−TT would make the TDB−UTC offset a smooth ramp
     between leap seconds. The real series adds an annual-dominated
     periodic term of a few milliseconds peak-to-peak. Our offset varies
-    by the same amount as astropy's, to the microsecond — so the
+    by the same amount as astropy's, to the microsecond, so the
     periodic terms are present, and the tight tolerances elsewhere in
     this file are justified rather than lucky.
     """
@@ -155,7 +161,7 @@ def test_the_tdb_tt_series_is_periodic_not_secular() -> None:
 
 @pytest.mark.parametrize("day", _LEAP_SECOND_DAYS)
 def test_leap_second_day_midnight_matches_astropy(day: int) -> None:
-    """Midnight on a leap day is exact — the day-length defect is
+    """Midnight on a leap day is exact: the day-length defect is
     proportional to the fraction elapsed, so it vanishes at 00:00."""
     boundaries = np.array([float(day), float(day + 1)])
     ours = Epochs.from_mjd(boundaries, scale="utc").to_tdb().to_numpy()
@@ -166,8 +172,8 @@ def test_leap_second_day_midnight_matches_astropy(day: int) -> None:
 def test_our_leap_second_table_matches_astropys_entry_for_entry() -> None:
     """The data-currency gate.
 
-    Both sides are asked the same question — on which day boundaries
-    does TDB−UTC step by a second? — and must name the same set. If the
+    Both sides are asked the same question (on which day boundaries
+    does TDB−UTC step by a second?) and must name the same set. If the
     engine's leap table falls behind IERS while astropy's advances (or
     the reverse), this fails and names the offending days. That failure
     is the signal, not noise: it means one of the two is stale.
@@ -181,7 +187,7 @@ def test_our_leap_second_table_matches_astropys_entry_for_entry() -> None:
     )
     assert len(ours) == 27, (
         f"expected the 27 leap seconds inserted between 1972 and 2016, found "
-        f"{len(ours)}. A 28th would mean IERS announced a new one — update "
+        f"{len(ours)}. A 28th would mean IERS announced a new one; update "
         f"this count deliberately, with the engine's table refreshed."
     )
 
@@ -210,7 +216,7 @@ def test_leap_second_day_fractional_mjd_matches_astropy() -> None:
 
 
 def test_the_leap_day_defect_has_the_magnitude_we_documented() -> None:
-    """The defect is bounded and linear — assert its shape, not just that
+    """The defect is bounded and linear; assert its shape, not just that
     it exists, so a change in its character shows up as a failure here
     rather than as a silently different wrong answer."""
     day = 57753  # 2016-12-31
@@ -229,7 +235,7 @@ def test_the_leap_day_defect_has_the_magnitude_we_documented() -> None:
 
 
 def test_pre_1972_rubber_second_era_matches_astropy_at_day_boundaries() -> None:
-    """Before 1972 UTC ran on "rubber seconds" — a rate offset plus
+    """Before 1972 UTC ran on "rubber seconds", a rate offset plus
     step adjustments rather than integer leap seconds.
 
     We track astropy exactly at day boundaries, so the engine carries
@@ -245,7 +251,7 @@ def test_pre_1972_rubber_second_era_matches_astropy_at_day_boundaries() -> None:
 
 def test_future_epochs_beyond_the_leap_table_match_astropy() -> None:
     """Past the last tabulated leap second both implementations hold the
-    offset flat — no leap second is announced more than ~6 months out,
+    offset flat; no leap second is announced more than ~6 months out,
     so extrapolating one would be invention. We and astropy agree that
     TDB−UTC stays at its last known value."""
     ours = Epochs.from_mjd(_FUTURE, scale="utc").to_tdb().to_numpy()

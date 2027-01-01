@@ -1,19 +1,19 @@
 name: Bug report
-description: Report a reproducible bug — Python, Rust, CLI, or C ABI.
+description: Report a reproducible bug (Python, Rust, CLI, or C ABI).
 title: "[bug]: "
 labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for filing. We triage every issue, and the two pieces below
-        — **version output** and **reproducer** — are what determine
+        Thanks for filing. We triage every issue, and the two pieces below,
+        **version output** and **reproducer**, are what determine
         whether we can act on it the same day or whether it sits in a
         back-and-forth queue. Please fill them both in.
 
         If your bug is not reproducible by us (no version, no repro
         script), we'll close the issue and ask you to refile with both.
-        That isn't us being unfriendly — it's that without a runnable
+        That isn't us being unfriendly: it's that without a runnable
         repro, every bug is an indistinguishable shape and triage takes
         an order of magnitude longer.
 
@@ -35,7 +35,7 @@ body:
     attributes:
       label: Version output
       description: |
-        Paste the **full output** of one of these — the lines below
+        Paste the **full output** of one of these: the lines below
         carry both the wrapper version *and* the underlying
         `villeneuve` / `scott` / `nolan` git commits the cdylib was
         built against, which is what we need to reproduce.
@@ -78,21 +78,21 @@ body:
         - Include any input-file contents inline (small ADES PSV /
           orbits file) or paste a fenced block we can save and run.
         - For larger reproducers (input file > a few KB), upload to a
-          [GitHub gist](https://gist.github.com/) and link it here —
+          [GitHub gist](https://gist.github.com/) and link it here,
           but please still post a paragraph summary of what the
           reproducer does so triage doesn't require opening the gist.
         - For CLI bugs: include the exact command, the full stderr,
           and the working directory / data dir state.
 
         We can run from `pip install empyrean` / `cargo add empyrean` /
-        the published CLI binary — please don't include
+        the published CLI binary; please don't include
         `git+ssh://…/empyrean-core` or sibling-checkout `[patch]`
         blocks in your reproducer's `Cargo.toml`. If you need an
         unreleased fix, tag the issue accordingly and we'll work
         from a branch.
       render: python
       placeholder: |
-        # repro.py — Apophis 10y propagation returns NaN at the close approach.
+        # repro.py: Apophis 10y propagation returns NaN at the close approach.
         import empyrean
 
         orbits = empyrean.query_sbdb(["99942"])
@@ -144,9 +144,9 @@ body:
     attributes:
       label: Language runtime version
       description: |
-        - **Python channel** — `python --version` (e.g. `Python 3.12.4`)
-        - **Rust channel** — `rustc --version` (e.g. `rustc 1.90.0`)
-        - **CLI / C ABI** — the OS / arch alone is fine; include the
+        - **Python channel**: `python --version` (e.g. `Python 3.12.4`)
+        - **Rust channel**: `rustc --version` (e.g. `rustc 1.90.0`)
+        - **CLI / C ABI**: the OS / arch alone is fine; include the
           target triple if it's non-default.
       placeholder: Python 3.12.4
     validations:

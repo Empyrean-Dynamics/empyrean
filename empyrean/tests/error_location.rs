@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 /// Resolve a usable data dir: `EMPYREAN_DATA_DIR` (CI) else
 /// `~/.empyrean/data` (local). Returns `None` to skip when neither
-/// yields a working Context — except under `EMPYREAN_DATA_DIR`, where
+/// yields a working Context, except under `EMPYREAN_DATA_DIR`, where
 /// the kernels are supposed to be present and a skip would hide a
 /// regression rather than tolerate a bare machine.
 fn try_context() -> Option<Context> {
@@ -34,8 +34,7 @@ fn try_context() -> Option<Context> {
             Err(_) => {}
         }
     }
-    eprintln!("skipping: no data directory");
-    None
+    panic!("cannot run: no data directory")
 }
 
 /// 99942 Apophis, heliocentric ecliptic Cartesian at MJD 61000 TDB.
@@ -113,7 +112,7 @@ fn a_bad_batch_member_is_named_by_index_id_and_epoch() {
 }
 
 /// The positive control. The same batch with every element finite
-/// succeeds — so the test above is failing on the NaN, and not on
+/// succeeds, so the test above is failing on the NaN, and not on
 /// something incidental about the batch, the config or the epochs.
 #[test]
 fn the_same_batch_without_the_nan_succeeds() {
@@ -131,7 +130,7 @@ fn the_same_batch_without_the_nan_succeeds() {
 
 /// The other positive control. A failure that belongs to no single
 /// orbit reports no position at all, rather than defaulting to the first
-/// row — an index that is always present is an index that means nothing.
+/// row; an index that is always present is an index that means nothing.
 #[test]
 fn a_failure_with_no_offending_orbit_reports_no_position() {
     let Some(ctx) = try_context() else { return };
@@ -152,7 +151,7 @@ fn a_failure_with_no_offending_orbit_reports_no_position() {
     );
 }
 
-/// The position survives the `BuiltSystem` handle path too — the entry
+/// The position survives the `BuiltSystem` handle path too; the entry
 /// point a caller reaches for when it propagates the same batch shape
 /// many times, and the one where the engine hands the boundary its own
 /// typed error rather than a rendered string.

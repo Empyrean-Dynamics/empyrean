@@ -55,6 +55,7 @@ _REFERENCE_PAGES = [
     ("sensitivity.md", "cookbook/sensitivity"),
     ("observability.md", "cookbook/observability"),
     ("data-setup.md", "cookbook/data-setup"),
+    ("command-line.md", "cookbook/command-line"),
     ("frames-units.md", "reference/frames-units"),
     ("glossary.md", "reference/glossary"),
     ("validation.md", "reference/validation"),
@@ -79,7 +80,7 @@ _ROLE_RE = re.compile(r"[:{](?:func|class|attr|meth|mod|obj|data|exc)[:}]`([^`]+
 _DOC_RE = re.compile(r"[:{]doc[:}]`([^`]+)`")
 _REFTERM_RE = re.compile(r"[:{](?:ref|term)[:}]`([^`]+)`")
 _LABEL_RE = re.compile(r"^\([A-Za-z0-9_.-]+\)=\s*$")
-_API_NAME_RE = re.compile(r"^\s+(empyrean\.[A-Za-z_][A-Za-z0-9_]*)\s*$", re.MULTILINE)
+_API_NAME_RE = re.compile(r"^\s+(empyrean\.(?:[a-z_]+\.)?[A-Za-z_][A-Za-z0-9_]*)\s*$", re.MULTILINE)
 _DOTTED_RE = re.compile(r"\bempyrean\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 
@@ -438,7 +439,7 @@ def llms_index(pages, titles, summaries, base_url, version, description):
         ),
         (
             "- [Scenarios](https://github.com/Empyrean-Dynamics/empyrean-scenarios): "
-            "nine runnable walkthroughs (Python, Rust, notebooks) with "
+            "runnable walkthroughs (Python, Rust, notebooks) with "
             "reference-value tables"
         ),
         "",
@@ -557,12 +558,13 @@ def page_description(pagename, summaries, project_description, module=None):
     return ""
 
 
-def api_description(module, dotted):
+def api_description(module, dotted, limit=140):
     """Return ``"empyrean.X: <first sentence of its docstring>"`` in plain text.
 
-    Returns ``""`` when ``dotted`` does not resolve in ``module`` or the object
-    has no docstring of its own. Only classes, functions and modules have one:
-    a constant or a type alias reports its type's docstring (``int``'s, or the
+    A sentence longer than ``limit`` characters is clipped at a word. Returns
+    ``""`` when ``dotted`` does not resolve in ``module`` or the object has no
+    docstring of its own. Only classes, functions and modules have one: a
+    constant or a type alias reports its type's docstring (``int``'s, or the
     union type's), and a class without a docstring inherits its base's, so
     neither describes the object.
     """
@@ -583,7 +585,7 @@ def api_description(module, dotted):
         own = None
     if not isinstance(own, str) or not own.strip():
         return ""
-    sentence = _plain_text(first_sentence(_apply_roles(inspect.cleandoc(own), None)))
+    sentence = _plain_text(first_sentence(_apply_roles(inspect.cleandoc(own), None), limit))
     return dotted + ": " + sentence if sentence else ""
 
 
@@ -872,10 +874,10 @@ def _render_entry(module, name):
             obj = getattr(obj, part)
     except AttributeError:
         return None
-    short = parts[-1]
+    short = ".".join(parts)
     if inspect.isclass(obj):
         methods = _public_methods(obj)
-        doc = _first_doc_line(obj)
+        doc = api_description(module, name, limit=400).partition(": ")[2]
         if not methods:
             head = "`" + short + "`"
         elif len(methods) <= 8:
@@ -931,14 +933,6 @@ def _public_methods(cls):
         if inspect.isroutine(value):
             methods.append(name)
     return methods
-
-
-def _first_doc_line(obj):
-    """Return the first non-empty line of ``obj``'s docstring (``""`` if none)."""
-    for line in (inspect.getdoc(obj) or "").split("\n"):
-        if line.strip():
-            return line.strip()
-    return ""
 
 
 def _titles(docs_dir):

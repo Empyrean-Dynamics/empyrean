@@ -32,6 +32,8 @@ geometry. Passing a bare list, array or float where a time is expected
 raises `TypeError` naming the fix.
 
 ```python
+import empyrean
+
 epochs = empyrean.Epochs.from_mjd([61000.5, 61010.5], scale="tdb")
 epochs = empyrean.Epochs.from_mjd([61000.5, 61010.5], scale="utc")   # not the same instants
 epochs = empyrean.Epochs.from_iso(["2026-01-01T12:00:00.000Z"])      # ISO is UTC by format
@@ -127,8 +129,8 @@ its segment.
 
 | Quantity              | Unit                       | Notes                                  |
 |-----------------------|----------------------------|----------------------------------------|
-| Position              | astronomical units (AU)    | At the public API boundary.            |
-| Velocity              | AU / day                   | Same.                                  |
+| Position              | astronomical units (au)    | At the public API boundary.            |
+| Velocity              | au / day                   | Same.                                  |
 | Time                  | days                       | Propagation step sizes, durations, etc. |
 | Epoch                 | `Epochs` (MJD + its scale) | Every time column is an `Epochs` sub-table carrying its own scale; results come back in the scale you supplied. File and stdout writers alone use TDB `epoch_mjd_tdb` columns. See above. |
 | Angle                 | degrees                    | At the boundary; converted to radians internally. |
@@ -156,7 +158,7 @@ representations on input and output:
 
 | Representation | Elements                              | Notes                                    |
 |----------------|---------------------------------------|------------------------------------------|
-| Cartesian      | `(x, y, z, vx, vy, vz)` in AU, AU/day | The integration representation.          |
+| Cartesian      | `(x, y, z, vx, vy, vz)` in au, au/day | The integration representation.          |
 | Keplerian      | `(a, e, i, raan, ap, ma)`             | Mean anomaly. Angles in degrees.         |
 | Cometary       | `(q, e, i, raan, ap, perihelion_epochs)` | Perihelion-time element is an `Epochs` sub-table. **What SBDB returns for small bodies.** |
 | Spherical      | `(r, lon, lat, vr, vlon, vlat)`       | Topocentric or geocentric astrometry.    |

@@ -1,13 +1,13 @@
 """Observation-plan evaluation.
 
 :func:`evaluate_plan` wraps ``empyrean_core::planning::evaluate_plan_single``
-(via the C ABI). Given a barycentric orbit that already carries a 6×6
-Cartesian covariance and a list of candidate observations, it reports how
+(via the C ABI). Given an orbit that carries a covariance (in any
+representation, frame and origin) and a list of candidate observations, it reports how
 much each candidate would tighten the orbit.
 
 Ordering, the conditional nature of the marginal gains, and the
 deliberate subsetting are documented in :func:`evaluate_plan`'s own
-Notes section — this module docstring is not rendered in the API docs.
+Notes section; this module docstring is not rendered in the API docs.
 """
 
 from __future__ import annotations
@@ -17,8 +17,9 @@ from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+import pyarrow as pa
 
-from empyrean._convert import AnyOrbits, naif_to_origin
+from empyrean._convert import AnyOrbits
 from empyrean.coordinates.epoch import Epochs, _require_single_epoch
 from empyrean.od.determine import _orbits_to_dict
 from empyrean.orbits.joint import _KIND_BY_CODE, CovarianceKind, PackedJoints
@@ -28,47 +29,187 @@ from empyrean.planning.result import (
     _INT_TO_RADAR_MODE,
     STAGE_POSTERIOR,
     STAGE_PRIOR,
+    DetectionInformation,
+    EscalationTrigger,
     Nights,
     ObservatorySummary,
+    PlanBranchGain,
     PlanCandidates,
     PlanEphemeris,
     PlanMetrics,
     PlannedObservation,
     PlanningConfig,
+    PlanningWarning,
+    PlanPossibleDestruction,
+    PlanProduct,
     PlanResult,
+    PlanSurvival,
+    SurvivalCensus,
+    SurvivalWindow,
     VisibilityAnchors,
     VisibilityPoints,
     VisibilityResult,
     VisibilityWindows,
     _nan_to_null,
 )
+from empyrean.propagation.warnings import build_propagation_warnings
 
 ResultDict = dict[str, Any]
 
-# NAIF id of the Solar System barycenter — the basis the planner folds
-# every candidate's sensitivity chain against.
-_SSB_NAIF_ID = 0
 
-# `Representation::Cartesian`. The prior is consumed as a Cartesian state
-# covariance and is never converted, so this is a hard requirement rather
-# than a convenience.
-_CARTESIAN_REPRESENTATION = 0
+def _kind_name(code: int, what: str) -> str | None:
+    """A covariance-kind wire code as its value string; a negative code is
+    the wire's "none" and reads as ``None``, never a kind."""
+    if code < 0:
+        return None
+    try:
+        return str(_KIND_BY_CODE[code].value)
+    except KeyError:
+        raise RuntimeError(
+            f"engine returned an unknown {what} covariance-kind code: {code}"
+        ) from None
 
-_REPRESENTATION_NAMES: dict[int, str] = {
-    0: "cartesian",
-    1: "keplerian",
-    2: "cometary",
-    3: "spherical",
-}
 
-# One call does both conversions the planner requires, so both guards
-# name the same fix.
-_CONVERSION_HINT = "transform_coordinates(orbit.coordinates, CartesianCoordinates, origin='SSB')"
+def _kind_of(code: int, what: str) -> CovarianceKind:
+    try:
+        return CovarianceKind(_KIND_BY_CODE[code])
+    except KeyError:
+        raise RuntimeError(
+            f"engine returned an unknown {what} covariance-kind code: {code}"
+        ) from None
+
+
+def _census(d: dict[str, Any] | None) -> SurvivalCensus | None:
+    if d is None:
+        return None
+    return SurvivalCensus(
+        drawn=int(d["drawn"]), destroyed=int(d["destroyed"]), survived=int(d["survived"])
+    )
+
+
+def _plan_warning(d: dict[str, Any]) -> PlanningWarning:
+    rung = d.get("rung")
+    return PlanningWarning(
+        kind=str(d["kind"]),
+        message=str(d["message"]),
+        stage=d.get("stage"),
+        candidate_index=d.get("candidate_index"),
+        epoch_mjd_tdb=d.get("epoch_mjd_tdb"),
+        samples_survived=d.get("samples_survived"),
+        samples_impacted=d.get("samples_impacted"),
+        samples_expected=d.get("samples_expected"),
+        members_conditioned=d.get("members_conditioned"),
+        members_total=d.get("members_total"),
+        egress_epoch_mjd_tdb=d.get("egress_epoch_mjd_tdb"),
+        encounter_epoch_mjd_tdb=d.get("encounter_epoch_mjd_tdb"),
+        onset_epoch_mjd_tdb=d.get("onset_epoch_mjd_tdb"),
+        body=d.get("body"),
+        destruction_probability=d.get("destruction_probability"),
+        destruction_probability_upper=d.get("destruction_probability_upper"),
+        rung=None if rung is None else _kind_of(int(rung), "planning-warning rung"),
+        products=tuple(
+            PlanProduct(kind=str(p["kind"]), candidate_index=p.get("candidate_index"))
+            for p in d.get("products", [])
+        ),
+    )
+
+
+def _float_or_none(v: Any) -> float | None:
+    """A wire float that is ``None`` when the engine gave none."""
+    return None if v is None else float(v)
+
+
+def _pairs_or_null(wire: Any) -> pa.Array:
+    """An ``(n, 2)`` wire array as a nullable list column: a row whose two numbers the
+    engine did not measure (NaN in both slots) is null, never a pair of zeros. A row with
+    one number absent is not a state the engine writes and is refused."""
+    arr = np.asarray(wire, dtype=np.float64).reshape(-1, 2)
+    nan = np.isnan(arr)
+    if (nan.any(axis=1) & ~nan.all(axis=1)).any():
+        raise RuntimeError("engine returned a pair with one axis absent and the other present")
+    rows = [
+        None if bool(nan[i, 0]) else [float(arr[i, 0]), float(arr[i, 1])] for i in range(len(arr))
+    ]
+    return pa.array(rows, type=pa.large_list(pa.float64()))
+
+
+def _plan_destruction_fields(out: ResultDict) -> dict[str, Any]:
+    """The plan's destruction-probability statements, decoded from the extension's nested
+    wire values."""
+    surv = out["survival"]
+    survival = None
+    if surv is not None:
+        survival = PlanSurvival(
+            encounters=tuple(
+                PlanPossibleDestruction(
+                    body=str(e["body"]),
+                    epoch_mjd_tdb=float(e["epoch_mjd_tdb"]),
+                    onset_epoch_mjd_tdb=float(e["onset_epoch_mjd_tdb"]),
+                    leg=str(e["leg"]),
+                    destruction_probability=float(e["destruction_probability"]),
+                    destruction_probability_upper=float(e["destruction_probability_upper"]),
+                    rung=_kind_of(int(e["rung"]), "encounter rung"),
+                )
+                for e in surv["encounters"]
+            ),
+            destruction_probability=float(surv["destruction_probability"]),
+            destruction_probability_upper=float(surv["destruction_probability_upper"]),
+            conditioned=bool(surv["conditioned"]),
+            census=_census(surv["census"]),
+        )
+    window = out["conditioned_through"]
+    return {
+        "resolved_report_method": _kind_of(int(out["resolved_report_method"]), "report"),
+        "survival": survival,
+        "escalation_triggers": tuple(
+            EscalationTrigger._from_wire(t) for t in out["escalation_triggers"]
+        ),
+        "conditioned_through": None
+        if window is None
+        else SurvivalWindow(
+            forward_mjd_tdb=window["forward_mjd_tdb"],
+            backward_mjd_tdb=window["backward_mjd_tdb"],
+        ),
+        "posterior_support_census": _census(out["posterior_support_census"]),
+        "branch_gains": tuple(
+            PlanBranchGain(
+                through=g["through"], weight=float(g["weight"]), gain_nats=float(g["gain_nats"])
+            )
+            for g in out["branch_gains"]
+        ),
+        "detection_information": DetectionInformation(
+            bound_nats=float(out["detection_bound_nats"])
+        ),
+        "planning_warnings": tuple(_plan_warning(w) for w in out["planning_warnings"]),
+        "warnings": build_propagation_warnings(out["warnings"]),
+    }
+
+
+def _destruction_probability_columns(
+    out: ResultDict, prefix: str
+) -> tuple[pa.Array, pa.Array, list[str | None], pa.Array]:
+    """The four destruction-probability columns of a plan candidate or a visibility point,
+    null wherever no statement was made."""
+    lm = np.asarray(out[f"{prefix}destruction_probability"], dtype=np.float64)
+    lmu = np.asarray(out[f"{prefix}destruction_probability_upper"], dtype=np.float64)
+    rungs = [
+        _kind_name(int(c), "destruction-probability rung")
+        for c in out[f"{prefix}destruction_probability_rung"]
+    ]
+    cond = pa.array(
+        [
+            None if r is None else bool(c)
+            for r, c in zip(rungs, out[f"{prefix}destruction_probability_conditioned"], strict=True)
+        ],
+        type=pa.bool_(),
+    )
+    return _nan_to_null(lm), _nan_to_null(lmu), rungs, cond
+
 
 # Every column the binding fills for one planned observation, in the
 # order `PlannedObservation._to_wire_dict` emits them. Transposing
-# through this list — rather than reading whatever keys the first row
-# happened to carry — keeps a future field from being silently dropped
+# through this list, rather than reading whatever keys the first row
+# happened to carry, keeps a future field from being silently dropped
 # for the whole batch.
 _PLANNED_COLUMNS: dict[str, str] = {
     "epoch_mjd_tdb": "epochs",
@@ -76,6 +217,8 @@ _PLANNED_COLUMNS: dict[str, str] = {
     "optical_code": "optical_codes",
     "optical_sigma_ra_arcsec": "optical_sigma_ra_arcsec",
     "optical_sigma_dec_arcsec": "optical_sigma_dec_arcsec",
+    "optical_catalog": "optical_catalogs",
+    "optical_program": "optical_programs",
     "radar_transmit_station": "radar_transmit_stations",
     "radar_receive_station": "radar_receive_stations",
     "radar_mode": "radar_modes",
@@ -114,7 +257,7 @@ def _metrics_table(out: ResultDict) -> PlanMetrics:
 
     Each column is read for both stages through the same key suffix, so
     the two rows can only ever disagree about which block they came
-    from — never about which metric.
+    from, never about which metric.
     """
 
     def column(name: str) -> list[float]:
@@ -176,27 +319,30 @@ def evaluate_plan(
     candidates contribute the line-of-sight range and range-rate that
     angles-only astrometry cannot supply. A radar candidate's
     measurement σ is the Cramér-Rao bound set by the waveform bandwidth
-    and the effective SNR — supply the SNR, or leave
+    and the effective SNR: supply the SNR, or leave
     :attr:`PlannedObservation.radar_snr` at ``None`` to have it derived
     from a link budget over the target's physical properties.
+
+    A prior whose state block is singular to working precision (a state axis
+    the covariance leaves with no variance) is refused, and the message names
+    the axes, the pivot and the bound. A prior singular on its declared
+    parameter axes alone, such as a burn known exactly in direction and
+    uncertain in size, is planned on its support: a direction known exactly
+    keeps zero variance in every published posterior.
 
     Parameters
     ----------
     orbit : CartesianOrbits
-        Single orbit (exactly one row) carrying a 6×6 **Cartesian**
-        covariance, with its origin at the **Solar System barycenter**.
-        The frame is free.
-
-        Both requirements are hard: the covariance is consumed as a
-        Cartesian state prior and is never converted, so elements in
-        another representation would be silently reinterpreted. A fit in
-        another basis — a :func:`~empyrean.od.determine.determine`
-        result is heliocentric, and may be cometary or Keplerian —
-        converts in one call with
-        ``transform_coordinates(fit.orbit.coordinates,
-        CartesianCoordinates, origin="SSB")``. The origin half of that is
-        a pure translation, so the covariance and every metric below it
-        are unchanged by it.
+        Single orbit (exactly one row) carrying a covariance, in any
+        representation, frame and origin: a
+        :func:`~empyrean.od.determine.determine` result goes in as it
+        is. The planner reads its prior as a Cartesian state about the
+        Solar System barycenter, so the engine restates the orbit that
+        way first, in the orbit's own frame, with the same transform
+        :func:`~empyrean.transform_orbits` runs: the whole packed
+        covariance goes through the change, and the metrics equal those
+        of the orbit transformed by hand. A warning the transform
+        raises is listed on :attr:`PlanResult.warnings`.
     planned : sequence of PlannedObservation
         Candidate observations. Build them with
         :meth:`PlannedObservation.optical` /
@@ -218,10 +364,10 @@ def evaluate_plan(
     Raises
     ------
     ValueError
-        The orbit is not exactly one row, carries no covariance, is not
-        Cartesian, is not barycentric, or the candidate list is empty.
+        The orbit is not exactly one row, carries no covariance, or the
+        candidate list is empty.
     RuntimeError
-        The engine rejected the plan — a singular prior covariance, an
+        The engine rejected the plan: a singular prior covariance, an
         unregistered observatory code, a defunct radar dish, a
         non-positive bandwidth for a delay measurement, or a link budget
         missing a property it needs. The message names the cause.
@@ -241,47 +387,37 @@ def evaluate_plan(
     are not mistaken for oversights: the engine also offers a
     non-gravitational planning variant that solves over
     state ⊕ (A1, A2, A3) and reports the σ(A2) tightening a radar
-    campaign buys, a visibility survey over a time window, batch
-    evaluation across many orbits, and an encounter-B-plane
-    characterization. None of them is reachable from this package.
+    campaign buys, batch evaluation across many orbits, and an
+    encounter-B-plane characterization. None of them is reachable from
+    this package. The visibility survey over a time window is reachable,
+    through :func:`empyrean.compute_visibility`.
 
-    An orbit carrying non-gravitational parameters — a Yarkovsky fit,
-    say — is accepted here and evaluated **state-only**. The
-    non-gravitational acceleration still acts in the dynamics, so the
-    predicted trajectory and sky positions account for it, but the
-    solve-for set stays 6×6 (:attr:`PlanResult.active_width` reports
-    ``6``), the A1/A2/A3 columns are not folded, and no σ(A2) is
-    reported. The plan prices what the observations buy for the *state*
-    under that force model, not what they buy for the non-gravitational
-    parameters themselves.
+    An orbit carrying fitted parameters, a Yarkovsky fit say, goes
+    through this one entry and is planned over its state **and every
+    parameter its joint declares**: :attr:`PlanResult.active_width`
+    reports ``6`` plus the declared axes, and the plan prices what the
+    observations buy for those parameters too. Each planned optical row
+    is weighted by :attr:`PlanningConfig.weighting` (the default
+    weighting of a fit) and states its ``catalog`` and ``program``.
 
     This function is the **single-object** form, while ``evaluate_plan``
     is the batch name one layer down in the engine. That is deliberate:
     the C symbol ``empyrean_evaluate_plan`` has carried single-object
     semantics since v0.7.0 and is frozen, and this package mirrors the C
     ABI it wraps. If a batch form is exposed later it follows the
-    migration precedent :func:`empyrean.transform_coordinates` set — the
+    migration precedent :func:`empyrean.transform_coordinates` set, the
     batch takes the plain name and the single-object form gains a
-    ``_single`` suffix — rather than renaming this function out from
+    ``_single`` suffix, rather than renaming this function out from
     under callers now.
 
     Examples
     --------
     Two optical nights and one Goldstone radar run against a fitted
-    orbit, shifted to the barycentre first:
+    orbit:
 
-    >>> from empyrean import (  # doctest: +SKIP
-    ...     CartesianCoordinates,
-    ...     CartesianOrbits,
-    ...     PlannedObservation,
-    ...     evaluate_plan,
-    ...     transform_coordinates,
-    ... )
-    >>> coords = transform_coordinates(  # doctest: +SKIP
-    ...     fit.orbit.coordinates, CartesianCoordinates, origin="SSB"
-    ... )
-    >>> orbit = fit.orbit.set_column("coordinates", coords)  # doctest: +SKIP
-    >>> t0 = float(coords.epochs.mjd_tdb()[0])  # doctest: +SKIP
+    >>> from empyrean import PlannedObservation, evaluate_plan  # doctest: +SKIP
+    >>> orbit = fit.orbit  # doctest: +SKIP
+    >>> t0 = float(orbit.coordinates.epochs.mjd_tdb()[0])  # doctest: +SKIP
     >>> plan = evaluate_plan(  # doctest: +SKIP
     ...     orbit,
     ...     [
@@ -325,7 +461,7 @@ def evaluate_plan(
     # Same reason, same hole: PlannedObservation is mutable too, so a
     # field assigned after construction skips its __post_init__ check.
     # Re-running it here keeps every refusal a ValueError raised before
-    # the engine is touched — including the sigma positivity that no
+    # the engine is touched, including the sigma positivity that no
     # layer below Python enforces.
     for candidate in planned:
         candidate._validate()
@@ -333,39 +469,9 @@ def evaluate_plan(
     orbit_dict = _orbits_to_dict(orbit)
     if not bool(np.asarray(orbit_dict["has_covariance"])[0]):
         raise ValueError(
-            "evaluate_plan requires an orbit carrying a 6×6 covariance — it is "
+            "evaluate_plan requires an orbit carrying a 6×6 covariance; it is "
             "the information prior each candidate is folded into. Pass a "
             "determine() result, or attach a covariance to the coordinates."
-        )
-    # The prior is consumed as a 6×6 CARTESIAN state covariance: the
-    # engine inverts it directly into the Fisher accumulator that every
-    # Cartesian sensitivity Jacobian folds into. A covariance over
-    # cometary or Keplerian elements is a different matrix in different
-    # units, and nothing below this line would notice — the engine tags
-    # it by representation but never converts it, so the run returns
-    # plausible finite numbers that mean nothing.
-    representation = int(np.asarray(orbit_dict["representations"])[0])
-    if representation != _CARTESIAN_REPRESENTATION:
-        raise ValueError(
-            f"evaluate_plan requires Cartesian orbits, got "
-            f"{_REPRESENTATION_NAMES.get(representation, representation)}. The "
-            f"covariance is consumed as a 6×6 Cartesian state prior and is "
-            f"never converted, so elements in any other representation would "
-            f"be reinterpreted rather than rejected. Convert with "
-            f"{_CONVERSION_HINT}."
-        )
-    # The planner folds each candidate's sensitivity chain against the
-    # prior in one shared basis, and that basis is barycentric. Catching
-    # a non-barycentric orbit here turns a mid-propagation mismatch into
-    # an actionable message naming the fix; the engine still guards the
-    # same invariant behind it.
-    origin_naif = int(np.asarray(orbit_dict["origins"])[0])
-    if origin_naif != _SSB_NAIF_ID:
-        raise ValueError(
-            f"evaluate_plan requires an orbit with its origin at the Solar "
-            f"System barycenter, got {naif_to_origin(origin_naif)}. Convert "
-            f"with {_CONVERSION_HINT} — an origin shift is a pure translation, "
-            f"so the covariance and its metrics are unchanged."
         )
     if orbit_id is None:
         ids = orbit.orbit_id.to_pylist()
@@ -380,7 +486,7 @@ def evaluate_plan(
 
     # An unrecognized tag means this package and the engine disagree
     # about the result shape. The Rust wrapper refuses it one layer up,
-    # so these are defence in depth — but relabelling instead of raising
+    # so these are defence in depth, but relabelling instead of raising
     # would put a row of unknown shape into a typed table, which is what
     # the wrapper already declined to do.
     kind_tags = np.asarray(out["candidate_kind"])
@@ -405,6 +511,7 @@ def evaluate_plan(
         except KeyError:
             raise RuntimeError(f"engine returned an unknown radar mode: {int(tag)}") from None
 
+    destruction_cols = _destruction_probability_columns(out, "candidate_")
     candidates = PlanCandidates.from_kwargs(
         index=np.asarray(out["candidate_index"], dtype=np.uint64),
         obs_code=out["candidate_obs_code"],
@@ -433,6 +540,20 @@ def evaluate_plan(
         radar_snr=_nan_to_null(_floats(out, "candidate_radar_snr")),
         radar_range_km=_nan_to_null(_floats(out, "candidate_radar_range_km")),
         radar_provenance=out["candidate_radar_provenance"],
+        destruction_probability=destruction_cols[0],
+        destruction_probability_upper=destruction_cols[1],
+        destruction_probability_rung=destruction_cols[2],
+        destruction_probability_conditioned=destruction_cols[3],
+        sky_mean_shift_arcsec=_pairs_or_null(out["candidate_sky_mean_shift_arcsec"]),
+        curvature_index=_pairs_or_null(out["candidate_curvature_index"]),
+        sigma_ra_stated_arcsec=_nan_to_null(_floats(out, "candidate_sigma_ra_stated_arcsec")),
+        sigma_dec_stated_arcsec=_nan_to_null(_floats(out, "candidate_sigma_dec_stated_arcsec")),
+        sigma_ra_used_arcsec=_nan_to_null(_floats(out, "candidate_sigma_ra_used_arcsec")),
+        sigma_dec_used_arcsec=_nan_to_null(_floats(out, "candidate_sigma_dec_used_arcsec")),
+        sigma_scale_applied=_nan_to_null(_floats(out, "candidate_sigma_scale_applied")),
+        sigma_source=out["candidate_sigma_source"],
+        weighting_catalog=out["candidate_weighting_catalog"],
+        weighting_program=out["candidate_weighting_program"],
     )
 
     ephemeris = PlanEphemeris.from_kwargs(
@@ -457,6 +578,11 @@ def evaluate_plan(
         active_width=int(out["active_width"]),
         log_det_gain=float(out["log_det_gain"]),
         resolved_method=resolved_method,
+        report_epoch=Epochs.from_kwargs(mjd=[float(out["report_epoch_mjd_tdb"])], scale="tdb"),
+        prior_epoch=Epochs.from_kwargs(mjd=[float(out["prior_epoch_mjd_tdb"])], scale="tdb"),
+        prior_sigma_a2=_float_or_none(out["prior_sigma_a2"]),
+        posterior_sigma_a2=_float_or_none(out["posterior_sigma_a2"]),
+        **_plan_destruction_fields(out),
     )
 
 
@@ -477,7 +603,7 @@ def compute_visibility(
       observability gates and the Moon's altitude, azimuth and illuminated
       fraction);
     - the contiguous observable :class:`~empyrean.VisibilityWindows`;
-    - for a ground site, the :class:`~empyrean.Nights` product — twilight
+    - for a ground site, the :class:`~empyrean.Nights` product, twilight
       epochs, local solar midnight, the per-night observable intervals, and
       the :class:`~empyrean.VisibilityAnchors` (a chosen epoch and its
       Moon-aware circumstances under each policy).
@@ -486,7 +612,7 @@ def compute_visibility(
     :class:`~empyrean.ObservatoryConfig`: the elevation and darkness gates
     and the night-product twilight thresholds, not just the site-invariant
     pair. A :class:`~empyrean.VisibilityPoints` row's ``observable`` is the
-    conjunction of all four gates — the site-aware verdict plan evaluation
+    conjunction of all four gates: the site-aware verdict plan evaluation
     cannot give.
 
     Parameters
@@ -521,7 +647,7 @@ def compute_visibility(
         ``config`` carries no observatory, or a twilight-threshold set is
         partial.
     RuntimeError
-        The engine refused a survey — an invalid window, a non-descending
+        The engine refused a survey: an invalid window, a non-descending
         twilight set (named by the observatory), an unresolvable station
         code, or a propagation failure.
     """
@@ -544,7 +670,7 @@ def compute_visibility(
     if not config.observatories:
         raise ValueError(
             "compute_visibility needs at least one observatory in "
-            "PlanningConfig.observatories — each carries the site's gates and "
+            "PlanningConfig.observatories; each carries the site's gates and "
             "the night-product twilight thresholds."
         )
     config_wire = config._to_wire_dict()
@@ -566,13 +692,16 @@ def compute_visibility(
     for i in range(len(orbits)):
         single = orbits[i : i + 1]
         orbit_dict = _orbits_to_dict(single)
+        # The orbit's own id names every row of its survey; an orbit with no id
+        # is named by its row, as every other call names it.
+        own_id = single.orbit_id.to_pylist()[0]
         out: ResultDict = _compute_visibility(
             orbit_dict,
             config_wire,
             start_mjd_tdb,
             end_mjd_tdb,
             float(step_days),
-            None,
+            own_id or f"orbit_{i}",
         )
         orbit_id = str(out["orbit_id"])
         extend(point_cols, out, "point_", orbit_id)
@@ -606,6 +735,7 @@ def compute_visibility(
         # request scale rather than TDB. Nulls (absent anchors) round-trip.
         return Epochs.from_kwargs(mjd=mjd, scale="tdb").to_scale(window_scale)
 
+    point_destruction = _destruction_probability_columns(point_cols, "")
     points = VisibilityPoints.from_kwargs(
         orbit_id=point_cols.get("orbit_id", []),
         obs_code=point_cols.get("obs_code", []),
@@ -633,6 +763,13 @@ def compute_visibility(
             np.asarray(point_cols.get("moon_illuminated_fraction", []), dtype=np.float64)
         ),
         lunar_elongation_deg=point_cols.get("lunar_elongation_deg", []),
+        covariance_kind=[
+            _kind_name(int(c), "visibility-point") for c in point_cols.get("covariance_kind", [])
+        ],
+        destruction_probability=point_destruction[0],
+        destruction_probability_upper=point_destruction[1],
+        destruction_probability_rung=point_destruction[2],
+        destruction_probability_conditioned=point_destruction[3],
     )
 
     windows = VisibilityWindows.from_kwargs(

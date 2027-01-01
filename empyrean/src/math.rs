@@ -33,6 +33,13 @@ pub struct MixtureComponent {
 ///
 /// Returns a mixture of `k` components whose weighted moments match the
 /// input mean and covariance to second order.
+///
+/// # Errors
+///
+/// A refusal of the input is [`Error::code`] `-1` and names which one:
+/// [`Error::split_refusal`] is a [`GaussianSplitRefusal`](crate::GaussianSplitRefusal)
+/// (a `k` of zero or above the library, a non-finite input, a covariance with
+/// no usable variance along the split direction).
 pub fn split_gaussian(
     mean: &[f64; 6],
     covariance: &[[f64; 6]; 6],
@@ -54,7 +61,11 @@ pub fn split_gaussian(
         )
     };
     if code != 0 {
-        return Err(Error::capture(code));
+        // Both thread-locals are read together, before anything else can
+        // overwrite them: the message, and the named refusal beside it.
+        let mut err = Error::capture(code);
+        err.split = crate::error::GaussianSplitRefusal::last()?.map(Box::new);
+        return Err(err);
     }
 
     Ok((0..k)

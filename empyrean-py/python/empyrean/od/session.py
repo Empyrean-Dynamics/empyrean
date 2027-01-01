@@ -9,7 +9,7 @@ mask one bad night → re-fit → compare χ²*::
 
     empyrean.initialize()
 
-    # Three input forms — pick whichever fits your pipeline:
+    # Three input forms: pick whichever fits your pipeline:
     sess1 = Session("apophis_2004_2021.psv")  # path
     sess2 = Session(open("apophis.psv").read())  # PSV string
     obs = query_observations(["99942"])
@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from empyrean.od.ades_observations import ADESObservations
+from empyrean.od.radar_observations import ADESRadarObservations
 from empyrean.od.result import DetermineResult, ODConfig
 
 
@@ -78,13 +79,13 @@ class SessionDiff:
     """Δ reduced χ² (positive ⇒ current fit is worse)."""
     iterations_delta: int
     """Δ iteration count between current and prior fits, over
-    :attr:`DetermineResult.iterations` — a TOTAL across each fit's
+    :attr:`DetermineResult.iterations`, a TOTAL across each fit's
     solves. Two fits that reached the same orbit by different ladders
     differ here without either being worse."""
     n_observations_delta: int
     """Δ number of observations used (negative when masked between refines)."""
     update_norm_current: float
-    """:attr:`DetermineResult.update_norm` on the current fit — the
+    """:attr:`DetermineResult.update_norm` on the current fit, the
     μ-DAMPED last accepted step, **not** a convergence metric and **not**
     comparable to :attr:`ODConfig.convergence_tol`. It is here as a
     damping-trajectory diagnostic between two fits of the same arc. For
@@ -99,7 +100,14 @@ SessionInput = str | Path | ADESObservations
 
 
 class Session:
-    """Stateful orbit-determination handle."""
+    """Stateful orbit-determination handle.
+
+    A session fits from the observations alone: it has no seed orbit in the
+    engine, so it takes no burn record and cannot fit a burn. To fit a
+    spacecraft's burns, give the seed orbit and its record to
+    :func:`empyrean.determine` or :func:`empyrean.refine` with
+    ``thrust_arcs=``.
+    """
 
     _inner: _RustSessionProtocol
 
@@ -107,6 +115,8 @@ class Session:
         self,
         source: SessionInput,
         config: ODConfig | None = None,
+        *,
+        radar: ADESRadarObservations | None = None,
     ):
         """Construct a session from a path, PSV content, or quivr table.
 
@@ -118,14 +128,20 @@ class Session:
             - A filesystem path to an ADES PSV / MPC80 file
               (``str`` or :class:`pathlib.Path`).
             - The PSV content as a string.
-            - An :class:`ADESObservations` quivr table — typically the
+            - An :class:`ADESObservations` quivr table, typically the
               return value of :func:`empyrean.query_observations` or
               :func:`empyrean.read_ades`. No PSV round-trip.
         config : ODConfig, optional
             Full nested configuration mirroring scott's ``ODConfig``.
             Defaults to :class:`ODConfig` defaults (Standard force model,
-            VFCC2017 + EFCC2020 weighting, AUTO solve-for, adaptive
+            empyrean (VFCC2017) + EFCC2020 weighting, AUTO solve-for, adaptive
             rejection on).
+        radar : ADESRadarObservations, optional
+            Radar (delay / Doppler) rows of the same object, fitted with the
+            optical rows. The masking indices, the history and the diff count
+            the optical rows first and the radar rows after them, as one list.
+            Radar rows with no optical row are refused by name. With a path or
+            PSV content, which carries its own radar rows, ``radar`` is refused.
         """
         from empyrean._empyrean_rs import Session as _RustSession
         from empyrean.od.result import ODConfig
@@ -135,11 +151,19 @@ class Session:
         config_dict = config._to_wire_dict()
 
         if isinstance(source, ADESObservations):
-            # Already parsed — feed the flat-dict shape directly to the
+            # Already parsed; feed the flat-dict shape directly to the
             # Rust extension, bypassing PSV parsing.
-            from empyrean.od.determine import _obs_to_dict
+            from empyrean.od.determine import _obs_to_dict, _radar_to_dict
 
-            self._inner = _RustSession.from_observations_dict(_obs_to_dict(source), config_dict)
+            radar_dict = _radar_to_dict(radar) if radar is not None and len(radar) > 0 else None
+            self._inner = _RustSession.from_observations_dict(
+                _obs_to_dict(source), config_dict, radar_dict
+            )
+        elif radar is not None:
+            raise TypeError(
+                "radar= is for an ADESObservations table; a path or PSV content carries "
+                "its own radar rows"
+            )
         elif isinstance(source, Path):
             self._inner = _RustSession(str(source), config_dict)
         elif isinstance(source, str):
@@ -164,9 +188,12 @@ class Session:
         cls,
         observations: ADESObservations,
         config: ODConfig | None = None,
+        *,
+        radar: ADESRadarObservations | None = None,
     ) -> "Session":
-        """Construct a session from an :class:`ADESObservations` table."""
-        return cls(observations, config)
+        """Construct a session from an :class:`ADESObservations` table and,
+        optionally, the radar rows of the same object."""
+        return cls(observations, config, radar=radar)
 
     @property
     def n_observations(self) -> int:

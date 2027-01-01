@@ -16,8 +16,8 @@ class PhotometricParams(qv.Table):
     """
 
     model = qv.LargeStringColumn()  # "hg", "hg1g2", "hg12"
-    # Absolute magnitude. A null H is "this row has no photometry" — the
-    # model tag alone predicts nothing — and is carried through as such,
+    # Absolute magnitude. A null H is "this row has no photometry" (the
+    # model tag alone predicts nothing) and is carried through as such,
     # never coerced to 0.0. H = 0.0 itself is refused on the way to the
     # engine: it is the C ABI's "no absolute magnitude supplied" value
     # and no minor body has it.
@@ -40,7 +40,7 @@ class PhotometricParams(qv.Table):
     #
     # Rows and columns of parameters the producing fit held fixed are
     # zero, which is what an H-only fit emits. Null for a hand-built
-    # orbit with no photometric uncertainty — never a block of zeros,
+    # orbit with no photometric uncertainty, never a block of zeros,
     # which would read as a supplied zero uncertainty.
     #
     # Must be symmetric, and is validated as such on the way to the

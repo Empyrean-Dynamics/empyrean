@@ -14,11 +14,11 @@ use crate::{EmpyreanContext, set_last_error};
 pub struct EmpyreanState {
     /// Epoch as MJD TDB.
     pub epoch_mjd_tdb: f64,
-    /// Position (AU).
+    /// Position (au).
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    /// Velocity (AU/day).
+    /// Velocity (au/day).
     pub vx: f64,
     pub vy: f64,
     pub vz: f64,
@@ -92,7 +92,7 @@ pub unsafe extern "C" fn empyrean_get_states(
             }
         };
 
-        let epochs: Vec<Epoch> = epochs_raw.iter().map(|&t| Epoch::from_mjd_tdb(t)).collect();
+        let epochs: Vec<Epoch> = epochs_raw.iter().map(|&t| Epoch::from_mjd(t)).collect();
 
         let states = match body_states(ctx_ref, target, center, &epochs, e_frame) {
             Ok(s) => s,

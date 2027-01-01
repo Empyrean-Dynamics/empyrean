@@ -1,4 +1,4 @@
-"""The packed joint covariance — the one covariance home.
+"""The packed joint covariance: the one covariance home.
 
 Mirrors the three ruling tests the C and wrapper layers pin, plus the
 packed-joint surface this package exposes: the one-home authority, its
@@ -31,7 +31,7 @@ def _spd_tri(width: int) -> np.ndarray:
     """Packed lower triangle of an SPD ``width x width`` matrix.
 
     A diagonally-dominant matrix built from a fixed seed, so the triangle
-    is admissible and reproducible. Synthetic — not SPICE-backed — so a
+    is admissible and reproducible. Synthetic, not SPICE-backed, so a
     bit-identical comparison is a valid platform-independent assertion.
     """
     rng = np.random.default_rng(1234)
@@ -70,7 +70,7 @@ def test_width9_marsden_joint_round_trips_bit_identical() -> None:
     read-back.
 
     The joint is synthetic Cartesian (6 state + 3 Marsden), so a
-    ``tri.view(np.uint64)`` bit-equality is admissible — no SPICE-backed
+    ``tri.view(np.uint64)`` bit-equality is admissible; no SPICE-backed
     value rides it, and the dict wire the extension speaks is a verbatim
     carry of ``float64``. Exercises the dict wire
     (:meth:`PackedJoint.to_wire` / :meth:`PackedJoint.from_wire`) and the
@@ -175,11 +175,11 @@ def test_retired_third_order_kind_is_refused_by_name() -> None:
 
     In the Python layer the refusal lands at the dict-wire decode
     (:meth:`PackedJoint.from_wire`), before the joint can reach the
-    extension — and it raises the same :class:`PushError` the extension's
+    extension, and it raises the same :class:`PushError` the extension's
     push boundary would raise, tagged
     :attr:`PushErrorVariant.RETIRED_DISCRIMINANT`, never a bare
-    ``ValueError`` from an enum lookup. The contract the ruling pins — tag
-    2 is refused, not silently remapped — holds, and a caller classifies
+    ``ValueError`` from an enum lookup. The contract the ruling pins (tag
+    2 is refused, not silently remapped) holds, and a caller classifies
     it the same way at every layer.
     """
     wire = _joint(6).to_wire()
@@ -190,7 +190,7 @@ def test_retired_third_order_kind_is_refused_by_name() -> None:
 
 
 def test_removed_four_homes_fields_and_kwargs_raise() -> None:
-    """Every removed four-homes kwarg / field raises — no silent acceptance.
+    """Every removed four-homes kwarg / field raises: no silent acceptance.
 
     The state ``6x6``, the Marsden ``3x3`` and its border, the DT / AMRAT
     prior variances and the wide-cross carrier are gone: one packed joint
@@ -258,9 +258,9 @@ def test_transform_orbits_round_trips_state_and_joint() -> None:
     band (the C transform test's tolerance).
     """
     orb = _cartesian_orbit_with_joint()
-    kep = transform_orbits(orb, KeplerianCoordinates)
+    kep = transform_orbits(orb, KeplerianCoordinates).orbits
     assert not kep.covariance.row_is_empty(0)
-    back = transform_orbits(kep, CartesianOrbits)
+    back = transform_orbits(kep, CartesianOrbits).orbits
 
     assert back.covariance.joint(0) is not None
     # State round-trips.
@@ -289,7 +289,7 @@ def test_state_level_transform_refuses_a_covariance_and_names_transform_orbits()
 
     The refusal routes through the one translation point
     (:func:`~empyrean.errors.translate_push_errors`), so it is the same
-    exception type every packed-joint refusal takes — never a bare
+    exception type every packed-joint refusal takes, never a bare
     ``RuntimeError``.
     """
     cov = empyrean.CartesianCovariance.from_matrix(np.eye(6)[np.newaxis] * 1e-6)
@@ -312,7 +312,7 @@ def test_state_level_transform_refuses_a_covariance_and_names_transform_orbits()
 
 def test_public_kind_wire_table_pins_every_variant() -> None:
     """The public covariance-kind wire table maps every ``CovarianceKind``
-    variant to its C-ABI code and round-trips — the Python peer of the Rust
+    variant to its C-ABI code and round-trips, the Python peer of the Rust
     wrapper's ``CovarianceKind::to_u8`` / ``from_u8``. The leading-underscore
     names stay as back-compat aliases of the same objects.
     """
@@ -330,7 +330,7 @@ def test_public_kind_wire_table_pins_every_variant() -> None:
         CovarianceKind.MONTE_CARLO: 4,
         CovarianceKind.SIGMA_POINT: 5,
     }
-    # The retired third-order code 2 is absent — refused, never mapped.
+    # The retired third-order code 2 is absent, refused, never mapped.
     assert 2 not in KIND_TO_CODE.values()
     # Every variant round-trips code -> kind -> code.
     for kind, code in KIND_TO_CODE.items():

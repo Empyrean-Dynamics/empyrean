@@ -42,7 +42,7 @@ def test_advanced_config_wire_dict_includes_new_fields():
 
 
 def test_eigenvector_max_6x6_diagonal():
-    # Diagonal covariance — dominant axis is the largest variance.
+    # Diagonal covariance: dominant axis is the largest variance.
     diag = np.diag([1.0, 4.0, 2.0, 0.5, 9.0, 3.0])
     eigenvalue, eigenvector = eigenvector_max_6x6(diag)
     assert eigenvalue == pytest.approx(9.0)

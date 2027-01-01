@@ -1,4 +1,4 @@
-// PyO3 `extension-module` crates don't link libpython — the host
+// PyO3 `extension-module` crates don't link libpython; the host
 // interpreter resolves the `_Py*` symbols at import time. macOS's
 // linker rejects undefined symbols by default, so a plain `cargo
 // build` of the cdylib fails to link. Allow dynamic lookup, scoped to

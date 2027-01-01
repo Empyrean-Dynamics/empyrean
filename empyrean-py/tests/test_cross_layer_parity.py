@@ -53,13 +53,13 @@ _HEADER = Path(__file__).parents[2] / "include" / "empyrean.h"
 
 def _header_text() -> str:
     if not _HEADER.exists():
-        pytest.skip(f"C header not found at {_HEADER}")
+        pytest.fail(f"C header not found at {_HEADER}", pytrace=False)
     return _HEADER.read_text()
 
 
 def test_name_parity_push_code_family_c_header_to_python() -> None:
     """Every C push-code constant has exactly one Python ``PushErrorVariant``
-    and vice versa — a rename or a dropped code on either side fails here.
+    and vice versa: a rename or a dropped code on either side fails here.
 
     The header names each refusal ``EMPYREAN_PUSH_<AXIS>`` (plus the
     transform refusal ``EMPYREAN_TRANSFORM_COVARIANCE_UNSUPPORTED``); the
@@ -86,7 +86,7 @@ def test_name_parity_push_code_family_c_header_to_python() -> None:
 
 def test_name_parity_outcome_family_c_header_to_python() -> None:
     """Every C ``EMPYREAN_ORBIT_OUTCOME_*`` constant has exactly one Python
-    ``OrbitOutcome`` member and vice versa — a rename or a dropped status on
+    ``OrbitOutcome`` member and vice versa: a rename or a dropped status on
     either side fails here.
 
     The header names each delivery status ``EMPYREAN_ORBIT_OUTCOME_<NAME>``;
@@ -140,7 +140,7 @@ def test_name_parity_transform_and_joint_families_present_in_python() -> None:
     assert callable(transform_orbits)
     assert callable(transform_coordinates)
     # Argument order (subsetting only): both take the orbits/coords first,
-    # then the target coordinate class — pin the leading parameter names.
+    # then the target coordinate class: pin the leading parameter names.
     import inspect
 
     assert list(inspect.signature(transform_orbits).parameters)[:2] == [
@@ -152,7 +152,7 @@ def test_name_parity_transform_and_joint_families_present_in_python() -> None:
         "target",
     ]
 
-    # Joint tag families — present as Python enums / classes by name.
+    # Joint tag families: present as Python enums / classes by name.
     for cls in (
         PackedJoint,
         PackedJoints,
@@ -174,7 +174,7 @@ def _marsden_width9_tri() -> np.ndarray:
 
     Deterministic, exact-in-``float64`` decimals (no RNG, no SPICE), so a
     bit-for-bit comparison of the triangle is a valid platform-independent
-    parity assertion — the dict wire the extension speaks is a verbatim
+    parity assertion: the dict wire the extension speaks is a verbatim
     ``float64`` carry.
     """
     n = 9 * (9 + 1) // 2  # 45 lower-triangle entries
@@ -206,7 +206,7 @@ def _bits(a) -> np.ndarray:
 
 def test_value_parity_width9_marsden_tri_bit_identical_through_the_wire() -> None:
     """The same synthetic width-9 Marsden joint is bit-identical through the
-    Python C-extension wire and the quivr column — the Python-layer value
+    Python C-extension wire and the quivr column, the Python-layer value
     parity.
 
     ``to_bits`` is admissible: the triangle is synthetic Cartesian (no
@@ -236,7 +236,7 @@ def test_value_parity_width9_marsden_tri_bit_identical_through_the_wire() -> Non
 
 def test_value_parity_width9_marsden_orbit_survives_a_parquet_round_trip() -> None:
     """The width-9 Marsden joint, carried on an orbit, survives a parquet
-    round trip bit-identically — the persisted file is the one the CLI and
+    round trip bit-identically: the persisted file is the one the CLI and
     Python share.
     """
     empyrean.initialize()

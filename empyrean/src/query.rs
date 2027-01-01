@@ -127,7 +127,7 @@ fn ffi_batch_to_owned(batch: &empyrean_sys::EmpyreanOrbitBatch) -> Result<OrbitB
             ),
             // The orbit's covariance as one packed joint, read back from the
             // library-owned batch (copied into an owned Vec). SBDB publishes a
-            // state and, at most, a Marsden block — a width-0 joint reads back
+            // state and, at most, a Marsden block; a width-0 joint reads back
             // as `None`.
             covariance: unsafe { crate::PackedJoint::from_ffi(&ffi_orbit.covariance) }?,
         });
@@ -249,7 +249,7 @@ pub fn query_horizons(
 /// `command` is the Horizons COMMAND string (e.g. `"99942;"`,
 /// `"DES=C/2019 Q4;"`); `epoch` is the requested instant (a scale-carrying
 /// [`Epoch`](crate::Epoch), converted to TDB at the FFI boundary).
-/// Returns `(position, velocity)` in AU and AU/day — both solar-system
+/// Returns `(position, velocity)` in au and au/day: both solar-system
 /// barycenter (SSB) centered, ICRF. Optionally caches the JSON
 /// response on disk under `cache_dir`; pass `None` to skip caching.
 pub fn query_horizons_vectors(
@@ -337,7 +337,7 @@ pub fn query_observations(designations: &[&str], cache_dir: Option<&Path>) -> Re
 /// Query the JPL `sb_radar` API for delay/Doppler radar astrometry of one
 /// or more designations.
 ///
-/// Asteroid radar astrometry is a JPL SSD product — it is **not** served by
+/// Asteroid radar astrometry is a JPL SSD product; it is **not** served by
 /// the MPC observations API ([`query_observations`] returns only optical /
 /// occultation records), so radar ships as its own live-query entry point,
 /// parallel to [`query_observations`]. Returns a [`RadarObservation`]

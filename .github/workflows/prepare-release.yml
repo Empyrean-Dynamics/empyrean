@@ -12,7 +12,7 @@ name: Prepare Release
 # will serve. This job builds those tarballs once, pins their hashes into
 # checksums.txt, commits that, and keeps the exact tarballs as run artifacts.
 # release.yml (triggered by the tag you then push) downloads THESE artifacts,
-# re-verifies them against the committed hashes, and serves them — it never
+# re-verifies them against the committed hashes, and serves them; it never
 # rebuilds or regenerates. So a build from the git tag verifies against the
 # same binary the release serves, not just the crates.io artifact.
 #
@@ -134,7 +134,7 @@ jobs:
             fi
           fi
 
-          [ "$mismatch" -eq 0 ] || { echo; echo "Version mismatch — bump the manifests to $want before preparing."; exit 1; }
+          [ "$mismatch" -eq 0 ] || { echo; echo "Version mismatch: bump the manifests to $want before preparing."; exit 1; }
           echo
           echo "All distribution channels at version $want."
 
@@ -229,7 +229,7 @@ jobs:
           # the workflow-level `permissions: contents: write` for THIS repo. That
           # explicit grant works even when the repo's default Actions token is
           # read-only (the repo setting is only a default; a workflow `permissions`
-          # block overrides it — only an org-level cap could block it). NOT GH_PAT:
+          # block overrides it; only an org-level cap could block it). NOT GH_PAT:
           # that PAT is scoped read-only to the sibling engine repos (for cloning
           # private deps during the build) and has no write access here, so using
           # it for the push fails with a 403.
@@ -264,7 +264,7 @@ jobs:
             echo "#"
             echo "# The pinned binaries were built from the include/empyrean.h below. Hashing"
             echo "# the tarballs proves WHICH bytes were downloaded, not which struct layouts"
-            echo "# they hold, and EMPYREAN_ABI_VERSION encodes only the base version — so"
+            echo "# they hold, and EMPYREAN_ABI_VERSION encodes only the base version, so"
             echo "# inside one release cycle a struct can grow while the handshake still says"
             echo "# 1000. build.rs refuses the download whenever the header in the checkout"
             echo "# hashes to anything else. Regenerated with the hashes below."
@@ -283,7 +283,7 @@ jobs:
           set -euo pipefail
           want="${{ inputs.version }}"
           if git diff --quiet -- empyrean-sys/checksums.txt; then
-            echo "checksums.txt already matches the prepared binaries — nothing to commit."
+            echo "checksums.txt already matches the prepared binaries; nothing to commit."
           else
             git config user.name  "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"

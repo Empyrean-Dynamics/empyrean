@@ -14,6 +14,40 @@ use empyrean::{
     write_residuals_csv, write_residuals_json, write_residuals_parquet,
 };
 
+/// The writes of one command, run to completion.
+///
+/// A command that writes several files writes every one it can, then exits
+/// non-zero naming each failure, so one file that cannot be written never
+/// takes the others with it (a states file that a format refuses must not
+/// cost the run its events, status and warnings).
+#[derive(Debug, Default)]
+pub struct WriteSet {
+    failures: Vec<String>,
+}
+
+impl WriteSet {
+    /// Record the outcome of one write; a failure is kept, not raised.
+    pub fn attempt(&mut self, outcome: Result<()>) {
+        if let Err(e) = outcome {
+            let line = format!("{e:#}");
+            eprintln!("  write failed: {line}");
+            self.failures.push(line);
+        }
+    }
+
+    /// Succeed when every write did; otherwise fail naming each failure.
+    pub fn finish(self) -> Result<()> {
+        if self.failures.is_empty() {
+            return Ok(());
+        }
+        let n = self.failures.len();
+        anyhow::bail!(
+            "{n} output file(s) failed to write:\n  - {}",
+            self.failures.join("\n  - ")
+        )
+    }
+}
+
 /// Output file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OutputFormat {
@@ -83,6 +117,18 @@ pub fn write_ephemeris(
     .with_context(|| format!("failed to write {}", path.display()))?;
     eprintln!("  {} ({} rows)", path.display(), entries.len());
     Ok(())
+}
+
+/// Write the dense encounter points as `<dir>/<stem>.<ext>`, empty included:
+/// the file is the record that the run was asked for them, and a reused
+/// directory never keeps an earlier run's points.
+pub fn write_encounters(
+    dir: &Path,
+    stem: &str,
+    points: &[empyrean::EncounterPoint],
+    fmt: OutputFormat,
+) -> Result<()> {
+    super::rows::encounters_table(points)?.write(dir, stem, fmt)
 }
 
 /// Write OD residuals.

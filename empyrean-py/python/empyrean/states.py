@@ -33,7 +33,7 @@ def get_states(
     Returns
     -------
     CartesianCoordinates
-        Cartesian states (AU, AU/day) at each epoch.
+        Cartesian states (au, au/day) at each epoch.
 
     Raises
     ------

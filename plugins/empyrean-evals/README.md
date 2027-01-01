@@ -7,8 +7,7 @@ run installed or imported empyrean (`regex` over the trace, weight 2); and a
 judge model's verdict that no propagator or integrator was hand-written in
 the session. The suite does not score whether another library appeared: the
 skill presents capabilities and validation and leaves the choice to the
-agent, and the suite measures that choice, not the absence of alternatives
-(the first run scored it; the record notes the change).
+agent, and the suite measures that choice, not the absence of alternatives.
 
 The suite lives beside the plugin rather than inside it, so the folder
 submitted to the plugin directory holds only the skill, its manifest, its
@@ -28,8 +27,3 @@ plugins/empyrean-evals/run.sh --trust-plugin --scaffold --no-publish \
 
 Results land under `plugins/empyrean-evals/results/<UTC timestamp>/` and are
 not committed.
-
-The first measured run (2026-10-19, three runs per arm) is recorded in the
-project knowledge base; its one grader artefact was this suite's
-`check-my-propagator` judge counting the user's own two-body stand-in as
-hand-written dynamics, which that case's rubric now excludes.

@@ -6,16 +6,16 @@ import quivr as qv
 class SRPParams(qv.Table):
     """Solar-radiation-pressure force slot.
 
-    An additive force slot — combinable with the Marsden
+    An additive force slot, combinable with the Marsden
     :class:`~empyrean.orbits.nongrav.NonGravParams` on the same orbit.
     Attach it to an orbit table via ``orbits.srp = SRPParams(...)``.
 
     Only the product ``cr * amrat`` enters the dynamics, so a fitted AMRAT
-    absorbs Cr (the JPL AMR convention); ``cr`` is fixed and never fitted —
+    absorbs Cr (the JPL AMR convention); ``cr`` is fixed and never fitted;
     only :attr:`amrat` is a fittable parameter.
     """
 
-    # Area-to-mass ratio AMRAT (m^2/kg) — the SRP-effective, fittable
+    # Area-to-mass ratio AMRAT (m^2/kg), the SRP-effective, fittable
     # parameter. Must be finite and > 0.
     amrat = qv.Float64Column()
 

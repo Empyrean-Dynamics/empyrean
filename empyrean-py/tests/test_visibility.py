@@ -1,4 +1,4 @@
-"""`empyrean.compute_visibility` — the night product, anchors and Moon
+"""`empyrean.compute_visibility`: the night product, anchors and Moon
 circumstances through Python.
 
 The engine runs under the session-autouse context fixture (skips without
@@ -113,6 +113,11 @@ def test_tables_carry_their_pinned_columns():
         "moon_azimuth_deg",
         "moon_illuminated_fraction",
         "lunar_elongation_deg",
+        "covariance_kind",
+        "destruction_probability",
+        "destruction_probability_upper",
+        "destruction_probability_rung",
+        "destruction_probability_conditioned",
     ]:
         assert hasattr(r.points, col), f"VisibilityPoints is missing {col}"
     for col in ["night_index", "closing_gate", "hours_observable", "max_altitude_deg"]:
@@ -137,7 +142,7 @@ def _gate_window() -> empyrean.VisibilityResult:
     """F51-only survey over an 8-day window chosen so each gate flips. The
     geometry thresholds bisect the window's own geometry: min_elongation
     34 deg sits inside the 33.3-34.9 deg elongation band, and min_elevation
-    10 deg is below the object's ~15 deg culmination during darkness — so a
+    10 deg is below the object's ~15 deg culmination during darkness, so a
     dark, high-enough, far-enough row exists alongside rows failing each gate.
     Both geometry margins are ~0.7 deg or more, far above any platform-level
     ephemeris difference.
@@ -147,7 +152,7 @@ def _gate_window() -> empyrean.VisibilityResult:
     G=0.15); the geometrically observable rows (elong & elev & dark) span
     21.792-21.824. A limit of 21.81 therefore leaves some rows passing the
     magnitude gate and some failing it, and lets at least one geometrically
-    observable row also clear the magnitude gate — so magnitude_ok takes both
+    observable row also clear the magnitude gate, so magnitude_ok takes both
     values and observable has a True row. (The band bisector 21.79 would make
     magnitude_ok both-valued but leave observable all-False, since every
     observable-geometry row is fainter than 21.79.)"""
@@ -175,7 +180,7 @@ def test_observable_is_the_conjunction_of_all_four_gates():
     """``observable`` is the AND of the elongation, magnitude, elevation and
     darkness gates, not any subset. In the chosen window all four gates take
     both values and some row clears all four, so wiring ``observable`` from a
-    subset — the review's finding, e.g. ``elevation_ok & darkness_ok`` only —
+    subset, the review's finding, e.g. ``elevation_ok & darkness_ok`` only,
     breaks the equality on the rows where a dropped gate is the one that is
     False.
 
@@ -197,7 +202,7 @@ def test_observable_is_the_conjunction_of_all_four_gates():
     # from any subset breaks this on the rows where a dropped gate is False.
     assert np.array_equal(obs, elong & mag & elev & dark)
 
-    # Each gate — magnitude included, now that photometry reaches the engine —
+    # Each gate, magnitude included, now that photometry reaches the engine,
     # genuinely varies across the window, so each is load-bearing in the AND.
     for name, gate in (
         ("elongation", elong),
@@ -238,7 +243,9 @@ def test_ground_site_has_nights_moon_and_anchors_geocentre_does_not():
         f51_anchors.policy.to_numpy(zero_copy_only=False) == "midnight"
     )
     assert len(midnights) > 0
-    assert midnights.joint.width.to_numpy(zero_copy_only=False).max() > 0, (
+    # A midnight the survey window cuts has no epoch and so no covariance (the
+    # Sun's lower transit is absent there); the others carry one.
+    assert np.nanmax(midnights.joint.width.to_numpy(zero_copy_only=False)) > 0, (
         "the midnight anchor carries a packed-joint sky covariance"
     )
 

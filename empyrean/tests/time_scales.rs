@@ -33,8 +33,7 @@ fn try_context() -> Option<Context> {
             Err(_) => {}
         }
     }
-    eprintln!("skipping: no data directory");
-    None
+    panic!("cannot run: no data directory")
 }
 
 #[test]

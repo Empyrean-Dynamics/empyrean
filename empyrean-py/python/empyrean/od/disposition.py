@@ -16,14 +16,14 @@ class ParamDisposition(str, enum.Enum):
     ``non_grav.model`` already use.
 
     The three are different operations with different mathematics, and
-    using one where another is meant is silent — each produces a
+    using one where another is meant is silent: each produces a
     well-formed covariance:
 
-    - :attr:`FIXED` — marginalized out of the prior. Contributes
+    - :attr:`FIXED`: marginalized out of the prior. Contributes
       nothing and changes no number.
-    - :attr:`SOLVED` — estimated from the data. Occupies a solved slot
+    - :attr:`SOLVED`: estimated from the data. Occupies a solved slot
       and comes back with a posterior variance.
-    - :attr:`CONSIDERED` — not estimated, but uncertain: its prior
+    - :attr:`CONSIDERED`, not estimated, but uncertain: its prior
       uncertainty reaches the posterior through its measurement
       partials (Schmidt-Kalman consider analysis; Tapley, Byron D.,
       Schutz, Bob E., and Born, George H., *Statistical Orbit
@@ -58,7 +58,7 @@ class ParamDisposition(str, enum.Enum):
     def parse(cls, value: object) -> ParamDisposition:
         """Parse a wire tag, refusing anything that is not one.
 
-        A ``bool`` is refused by name rather than coerced — the whole
+        A ``bool`` is refused by name rather than coerced: the whole
         point of the tri-state is that "not solved" is two different
         answers, and ``False`` cannot say which.
         """

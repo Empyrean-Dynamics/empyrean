@@ -420,7 +420,8 @@ class Epochs(qv.Table):
 
     def jd(self) -> np.ndarray:
         """Return Julian Date values in the stored scale (= MJD + 2400000.5)."""
-        return self.to_numpy() + _JD_MJD_OFFSET
+        jd: np.ndarray = self.to_numpy() + _JD_MJD_OFFSET
+        return jd
 
     # ── Convenience constructors ─────────────────────────────
 

@@ -142,7 +142,9 @@ class ADESObservations(qv.Table):
         so the days-since-Unix-epoch normalization is fine.
         """
         cleaned = [t.rstrip("Z") if isinstance(t, str) else t for t in times]
-        return np.array(cleaned, dtype="datetime64[ns]").astype("int64") / 1e9 / 86400.0
+        nanoseconds = np.array(cleaned, dtype="datetime64[ns]").astype("int64")
+        days: np.ndarray = nanoseconds / 1e9 / 86400.0
+        return days
 
     @property
     def time_span_days(self) -> float:

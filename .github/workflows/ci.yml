@@ -416,7 +416,7 @@ jobs:
         # generics, so a per-version mypy is inconsistent, not more thorough.
         if: matrix.python == '3.12'
         run: |
-          uv pip install --system mypy
+          uv pip install --system mypy==2.5.0
           cd empyrean-py && mypy --config-file pyproject.toml python/empyrean/
 
       # empyrean-sys links libempyrean from target/release; build the

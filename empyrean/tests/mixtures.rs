@@ -316,66 +316,72 @@ fn a_covariance_less_batch_still_yields_one_empty_chain_per_orbit() {
 ///
 /// The record (`mixtures`) holds the split's components AT their capture
 /// epoch. A row past the split carries those components transported to the
-/// row's own epoch and collapsed there, so at the split epoch itself the two
-/// are not the same moment: the record's collapse of the \\(x x\\) variance
-/// is \\(1.19187 \\times 10^{-6}\\) au\\(^2\\), the row's covariance is
-/// \\(1.15521 \\times 10^{-6}\\) au\\(^2\\) (the engine's own values for the
-/// same orbit and request, read off `PropagationResult` with the distribution's
-/// integrator tolerance). Asserting the first equal to the second, as this test
-/// once did, asserted a relation the engine does not state.
+/// row's own epoch and collapsed there. A row before the split carries the
+/// orbit's single Gaussian. So the \(x x\) variance steps at the split:
+/// \(5.97265 \times 10^{-6}\) au\(^2\) just before it and
+/// \(1.15521 \times 10^{-6}\) au\(^2\) just after, while the record's own
+/// collapse is \(1.19187 \times 10^{-6}\) au\(^2\).
 ///
-/// What this test pins instead: the record's collapse (from the delivered
-/// components, weights renormalised over the ones that enter the moment) equals
-/// the engine's record value; the row's covariance equals the engine's row
-/// value; and the two differ, so a wrapper that served the record in place of
-/// the row (or the reverse) goes red. The values come from the registered
-/// kernel set, so they are held to a relative \\(10^{-6}\\), the integrator's
-/// own repeatability, not to bits.
+/// The rows are asked for [`SPLIT_MARGIN_DAYS`] to either side of the split. A
+/// row asked for at the split epoch itself lands before or after it by the last
+/// bit of that epoch, which a second run on another processor can move.
+///
+/// What this test pins: the record's collapse (from the delivered components,
+/// weights renormalised over the ones that enter the moment) equals the
+/// engine's record value; each row's covariance equals the engine's row value;
+/// and the three differ, so a wrapper that served the record in place of the
+/// row (or the reverse) goes red. The values come from the registered kernel
+/// set, so they are held to a relative \(10^{-6}\), the integrator's own
+/// repeatability, not to bits.
 #[test]
-fn the_record_and_the_row_are_the_engines_own_at_the_split_epoch() {
+fn the_record_and_the_rows_are_the_engines_own_around_the_split() {
+    /// 0.09 s: far more than the split epoch's rounding, and too little for the
+    /// variance to move by more than its own step across the split.
+    const SPLIT_MARGIN_DAYS: f64 = 1.0e-6;
+
     let Some(ctx) = try_context() else {
-        panic!("cannot run the_record_and_the_row_...: no data dir");
+        panic!("cannot run the_record_and_the_rows_...: no data dir");
     };
     let orbits = [apophis_with_loose_covariance()];
-    // A row's epoch IS a split epoch only when asked for, so the grid asks for
-    // exactly the split epochs a first run found.
+    // The split epoch a first run found places the two rows.
     let first = ctx
         .propagate(&orbits, &epochs(), &mixture_config())
         .expect("mixture propagation must succeed");
-    let grid: Vec<Epoch> = first.mixtures[0].ca_epochs.clone();
-    assert_eq!(grid.len(), 1, "one split on this fixture");
+    let splits = &first.mixtures[0].ca_epochs;
+    assert_eq!(splits.len(), 1, "one split on this fixture");
+    let split = splits[0].mjd_tdb().expect("finite epoch");
+    let grid = [split - SPLIT_MARGIN_DAYS, split + SPLIT_MARGIN_DAYS].map(Epoch::from_mjd_tdb);
     let result = ctx
         .propagate(&orbits, &grid, &mixture_config())
         .expect("mixture propagation must succeed");
 
-    let tagged = result
-        .covariance_at_cartesian(0, 0)
-        .expect("the row at the split epoch delivers a covariance");
-    assert_eq!(tagged.kind(), empyrean::CovarianceKind::Mixture);
-    let row = tagged.matrix()[0][0];
-    let epoch_mjd = tagged.epoch.mjd_tdb().expect("finite epoch");
+    let [before, after] = [0, 1].map(|row| {
+        let tagged = result
+            .covariance_at_cartesian(0, row)
+            .expect("a row beside the split epoch delivers a covariance");
+        assert_eq!(tagged.kind(), empyrean::CovarianceKind::Mixture);
+        tagged.matrix()[0][0]
+    });
     let components = result
-        .mixture_at(0, epoch_mjd, 1.0e-9)
+        .mixture_at(0, split, 1.0e-9)
         .expect("the record retained at the split epoch");
     let record = collapse(components)[0][0];
 
-    // Old: the record's collapse reproduced the row, to 1e-6 of the diagonal
-    // scale (red: 1.19187e-6 against 1.15521e-6). New: each equals its own
-    // engine value. Source: PropagationResult at the same request.
-    const ENGINE_RECORD_XX: f64 = 1.191_865_802_456e-6;
-    const ENGINE_ROW_XX: f64 = 1.155_212_178_163e-6;
+    // Source: PropagationResult at the same request.
+    for (what, got, engine) in [
+        ("the record's collapse", record, 1.191_865_802_456e-6),
+        ("the row before the split", before, 5.972_647_678_770e-6),
+        ("the row after the split", after, 1.155_213_856_206e-6),
+    ] {
+        assert!(
+            (got - engine).abs() <= 1e-6 * engine,
+            "{what}: {got:e} is not the engine's {engine:e}"
+        );
+    }
     assert!(
-        (record - ENGINE_RECORD_XX).abs() <= 1e-6 * ENGINE_RECORD_XX,
-        "the record's collapse {record:e} is not the engine's {ENGINE_RECORD_XX:e}"
-    );
-    assert!(
-        (row - ENGINE_ROW_XX).abs() <= 1e-6 * ENGINE_ROW_XX,
-        "the row's covariance {row:e} is not the engine's {ENGINE_ROW_XX:e}"
-    );
-    assert!(
-        (record - row).abs() > 1e-2 * row,
-        "the record and the row are different moments at the split epoch: \
-         {record:e} against {row:e}"
+        (record - after).abs() > 1e-2 * after,
+        "the record and the row after the split are different moments: \
+         {record:e} against {after:e}"
     );
 }
 

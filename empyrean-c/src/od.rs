@@ -26,11 +26,13 @@ use empyrean_core::photometry::{
     PhotometryResult,
 };
 use empyrean_core::propagation::CovarianceKind;
+use empyrean_core::time::ObservationEpoch;
 
 use crate::propagate::{
     EmpyreanOrbit, EmpyreanPropagatedState, EmpyreanUncertaintyMethod, covariance_kind_to_u8,
     flat_to_uncertainty_method, int_to_force_model,
 };
+use crate::time::EmpyreanTimeScale;
 use crate::{EmpyreanContext, set_last_error};
 
 mod fit_path;
@@ -1407,6 +1409,15 @@ pub struct EmpyreanObservationResult {
     /// reported sigma, seconds for a delay and hertz for a Doppler shift.
     /// NaN on an optical row.
     pub sigma_radar_pre_timing: f64,
+    /// The observation time as the record stated it, an MJD in
+    /// [`time_scale`](Self::time_scale). `epoch_mjd_tdb` is the TDB instant it
+    /// defines. NaN in a caller-built row that states none. Appended after
+    /// `sigma_radar_pre_timing`.
+    pub obs_time_mjd: f64,
+    /// The scale of `obs_time_mjd`, an `EmpyreanTimeScale`: UTC (0) from
+    /// 1960-01-01, UT (2) before it, where UTC is undefined. Read it only
+    /// where `obs_time_mjd` is not NaN.
+    pub time_scale: i32,
 }
 
 // ── Why an optical row was not debiased (mirrors scott's NotDebiased) ──
@@ -6233,6 +6244,11 @@ pub(crate) fn observation_results_to_c(
             None => (f64::NAN, f64::NAN, f64::NAN),
         };
 
+        let (obs_time_mjd, time_scale) = match obs.obs_time {
+            ObservationEpoch::UTC(e) => (e.mjd_utc(), EmpyreanTimeScale::UTC),
+            ObservationEpoch::UT(e) => (e.mjd_ut(), EmpyreanTimeScale::UT),
+        };
+
         // Rejection decision (None on the evaluate path).
         let (rej_reason, rej_crit, rej_thr, rej_eff, rej_loss) = match &obs.rejection {
             Some(d) => (
@@ -6362,6 +6378,8 @@ pub(crate) fn observation_results_to_c(
             sigma_ra_pre_timing_arcsec: obs.sigma_ra_pre_timing_arcsec,
             sigma_dec_pre_timing_arcsec: obs.sigma_dec_pre_timing_arcsec,
             sigma_radar_pre_timing: obs.sigma_radar_pre_timing.unwrap_or(f64::NAN),
+            obs_time_mjd,
+            time_scale: time_scale as i32,
         };
         unsafe {
             ptr.add(i).write(entry);

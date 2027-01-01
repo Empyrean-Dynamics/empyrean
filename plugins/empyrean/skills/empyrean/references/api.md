@@ -217,7 +217,7 @@
 `PossibleDestruction`: The destruction probability of a posterior at one encounter on the way to a transported delivery: the probability that the object has already hit a body, or entered that body's modelled atmosphere, before the date, as the engine published it.
 `AlternateSolution`: One other solution the initial orbit's window held, flown through the whole arc.
 `EvaluateResult`: Result of orbit evaluation (residuals only, no fitting).
-`ObservationResults` (57 methods): Per-observation OD results: full upstream surface.
+`ObservationResults` (59 methods): Per-observation OD results: full upstream surface.
 `ResidualSummary`: Aggregate residual statistics over a set of observations.
 `FitSummary` (60 methods): One row per input object of a batch orbit determination: delivered or not.
 `WeightingUsed`: What weighting a delivered fit used: the engine's record of the chain it weighted by, read back from the fit and not from the request.

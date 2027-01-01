@@ -103,8 +103,10 @@ column is `<role>_epochs` (`start_epochs`, `ca_epochs`,
 `perihelion_epochs`); one table carries one scale. Instants you asked for
 come back as your own values, and instants the engine found (close
 approaches, impacts, events, rise and set) are converted into your scale
-on the way out. Orbit-determination results follow the observations and
-come back in UTC. Two things keep a scale fixed by name instead: files
+on the way out. Orbit-determination results come back in TDB, and each
+residual row keeps the observation time as its record stated it
+(`time_scale`, `obs_time_mjd`): an observation from before 1960 has no UTC.
+Two things keep a scale fixed by name instead: files
 written by the `io` writers and the CLI are in TDB (a `time_scale` column beside
 `t` on orbit tables, `epoch_mjd_tdb` columns on events, ephemeris and
 residuals), and the error-location diagnostic reports `epoch_mjd_tdb`.
@@ -214,7 +216,7 @@ Tune the bounds with `AcceptabilityThresholds` on `ODConfig`.
 ### Per-observation residuals
 
 `result.observations` (and, batch-wide, `fits.residuals`) is an
-`ObservationResults` table carrying the whole 53-column residual surface,
+`ObservationResults` table carrying the whole 55-column residual surface,
 not a projection of it: the `obs_id` / `object_id` join keys, observatory
 code, catalog and epoch; the RA/Dec residuals with their effective
 combined covariance (`residual_cov_ra` / `residual_cov_dec` /
@@ -1145,7 +1147,7 @@ events = empyrean.io.read_events_parquet("events.parquet")
 Neither writer projects. The residual writers marshal every column of
 `ObservationResults` across the boundary: join keys, rejection
 attribution, influence diagnostics, sky-motion decomposition and radar
-block included, for a 54-column file (the table's 53 plus a `has_radar`
+block included, for a 56-column file (the table's 55 plus a `has_radar`
 flag), identical across all three formats; `rejection_reason` and
 `radar_kind` are written as names rather than integer codes, and a
 non-computable number is a literal `NaN` in CSV and `null` in JSON.

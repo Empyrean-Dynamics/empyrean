@@ -560,7 +560,7 @@ a terminal without a parquet tool. Join them in pandas / Polars / DuckDB
 the same way you would the propagation / ephemeris outputs.
 
 Every table is written whole. The residual file carries the complete
-54-column per-observation surface, the `obs_id` / `object_id` join keys,
+56-column per-observation surface, the `obs_id` / `object_id` join keys,
 observatory code, catalog and epoch, the effective residual covariances,
 the entire typed rejection block (reason, criterion, threshold, effective
 threshold, information loss), the influence diagnostics, the

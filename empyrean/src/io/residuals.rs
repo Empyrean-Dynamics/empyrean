@@ -16,6 +16,7 @@
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::observers::ObservationStamp;
 use crate::od::ObservationResidual;
 
 use super::path_to_cstring;
@@ -56,6 +57,18 @@ fn residuals_to_ffi_array(
     residuals
         .iter()
         .map(|r| {
+            let (obs_time_mjd, time_scale) = match r.obs_time {
+                Some(ObservationStamp::Utc(mjd)) => {
+                    (mjd, empyrean_sys::EmpyreanTimeScale_EMPYREAN_TIME_SCALE_UTC)
+                }
+                Some(ObservationStamp::Ut(mjd)) => {
+                    (mjd, empyrean_sys::EmpyreanTimeScale_EMPYREAN_TIME_SCALE_UT)
+                }
+                None => (
+                    f64::NAN,
+                    empyrean_sys::EmpyreanTimeScale_EMPYREAN_TIME_SCALE_UTC,
+                ),
+            };
             let mut code = [0u8; 4];
             let bytes = r.obs_code.as_bytes();
             // Full 4-byte width, left-aligned and NUL-padded; a code longer
@@ -137,6 +150,8 @@ fn residuals_to_ffi_array(
                 sigma_ra_pre_timing_arcsec: r.sigma_ra_pre_timing_arcsec,
                 sigma_dec_pre_timing_arcsec: r.sigma_dec_pre_timing_arcsec,
                 sigma_radar_pre_timing: r.sigma_radar_pre_timing.unwrap_or(f64::NAN),
+                obs_time_mjd,
+                time_scale,
             })
         })
         .collect()

@@ -470,7 +470,7 @@ These artifacts land under `--out-dir`:
   every delivered fit; they have no rows when the fits solved none.
 - `residuals.<ext>`: every delivered fit's per-observation rows, each
   tagged with the `object_id` it belongs to. The file carries the whole
-  54-column residual surface: the `obs_id` / `object_id` join keys,
+  56-column residual surface: the `obs_id` / `object_id` join keys,
   observatory code, epoch and star catalog, the effective residual
   covariance, the full rejection attribution (`rejection_reason`,
   criterion, threshold, effective threshold, information loss), the

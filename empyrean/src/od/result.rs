@@ -686,6 +686,11 @@ pub struct ObservationResidual {
     /// reported sigma, seconds for a delay and hertz for a Doppler shift.
     /// `None` on an optical row.
     pub sigma_radar_pre_timing: Option<f64>,
+    /// The observation time as the record stated it: a UTC stamp from
+    /// 1960-01-01, a UT stamp before it, where UTC is undefined.
+    /// [`epoch`](Self::epoch) is the TDB instant it defines. Every row of a
+    /// fit has one; `None` only on a row built without it.
+    pub obs_time: Option<crate::observers::ObservationStamp>,
 }
 
 /// Which radar observable a [`RadarResidual`] refers to.
@@ -800,6 +805,14 @@ impl ObservationResidual {
             sigma_dec_pre_timing_arcsec: r.sigma_dec_pre_timing_arcsec,
             sigma_radar_pre_timing: (!r.sigma_radar_pre_timing.is_nan())
                 .then_some(r.sigma_radar_pre_timing),
+            obs_time: (!r.obs_time_mjd.is_nan()).then(|| {
+                use crate::observers::ObservationStamp;
+                if r.time_scale == empyrean_sys::EmpyreanTimeScale_EMPYREAN_TIME_SCALE_UT {
+                    ObservationStamp::Ut(r.obs_time_mjd)
+                } else {
+                    ObservationStamp::Utc(r.obs_time_mjd)
+                }
+            }),
         }
     }
 }
@@ -1764,54 +1777,6 @@ pub enum CovarianceTrust {
         /// The fit's solved-for width (> 6).
         solved_width: u32,
     },
-}
-
-impl TrustGateEvent {
-    /// Re-express the event epoch in `scale`. The trust event is an
-    /// engine-found instant inside the OD result, so it is handed back in
-    /// the OD result's scale (the observations' scale).
-    fn into_scale(self, scale: crate::TimeScale) -> crate::error::Result<Self> {
-        Ok(match self {
-            Self::CloseApproach {
-                body,
-                epoch,
-                distance_au,
-            } => Self::CloseApproach {
-                body,
-                epoch: epoch.to_scale(scale)?,
-                distance_au,
-            },
-            Self::HighNonlinearity {
-                epoch,
-                nonlinearity,
-                threshold,
-            } => Self::HighNonlinearity {
-                epoch: epoch.to_scale(scale)?,
-                nonlinearity,
-                threshold,
-            },
-        })
-    }
-}
-
-impl CovarianceTrust {
-    /// Re-express the trust event's epoch in `scale` (the OD result's
-    /// scale). Only [`EncounterIntervenes`](Self::EncounterIntervenes)
-    /// carries an event epoch.
-    pub(super) fn into_scale(self, scale: crate::TimeScale) -> crate::error::Result<Self> {
-        Ok(match self {
-            Self::EncounterIntervenes {
-                event,
-                solved_width,
-                second_order_recoverable,
-            } => Self::EncounterIntervenes {
-                event: event.into_scale(scale)?,
-                solved_width,
-                second_order_recoverable,
-            },
-            other => other,
-        })
-    }
 }
 
 impl CovarianceTrust {

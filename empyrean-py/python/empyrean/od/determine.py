@@ -337,11 +337,7 @@ def _build_observation_results(result: ResultDict) -> ObservationResults:
         object_id=list(result.get("object_ids", [None] * len(result["obs_ids"]))),
         obs_code=list(result["obs_codes"]),
         ast_cat=list(result["ast_cats"]),
-        # ADES observation times are UTC by definition; residuals come back
-        # in that scale.
-        epochs=Epochs.from_kwargs(mjd=np.asarray(result["obs_epochs"]), scale="tdb").to_scale(
-            "utc"
-        ),
+        epochs=Epochs.from_kwargs(mjd=np.asarray(result["obs_epochs"]), scale="tdb"),
         # Core residuals
         ra_residual=np.asarray(result["ra_residuals"]),
         dec_residual=np.asarray(result["dec_residuals"]),
@@ -406,6 +402,8 @@ def _build_observation_results(result: ResultDict) -> ObservationResults:
         sigma_ra_pre_timing_arcsec=_nullable_float(np.asarray(result["sigma_ra_pre_timing"])),
         sigma_dec_pre_timing_arcsec=_nullable_float(np.asarray(result["sigma_dec_pre_timing"])),
         sigma_radar_pre_timing=_nullable_float(np.asarray(result["sigma_radar_pre_timing"])),
+        time_scale=list(result["time_scales"]),
+        obs_time_mjd=_nullable_float(np.asarray(result["obs_time_mjds"])),
     )
 
 
@@ -629,11 +627,9 @@ def _build_cartesian_orbits_single(result: ResultDict, prefix: str = "") -> Cart
     # `{p}covariance` is the joint wire, not a flat matrix.
     joint = joint_from_result(result, prefix=p)
     coord_kwargs: dict[str, KwargValue] = {
-        # The fit is anchored to the observations, which are ADES UTC by
-        # definition, so the fitted orbit's epoch follows that input-table
-        # scale: the same scale the residuals already come back in (one
-        # result, one scale). The engine returns TDB; convert to UTC.
-        "epochs": Epochs.from_kwargs(mjd=epoch, scale="tdb").to_scale("utc"),
+        # Every time a fit returns is TDB, the engine's own scale: an
+        # observation before 1960 has no UTC.
+        "epochs": Epochs.from_kwargs(mjd=epoch, scale="tdb"),
         "x": x,
         "y": y,
         "z": z,
@@ -1802,12 +1798,7 @@ def _build_covariance_trust(d: dict[str, Any] | None) -> CovarianceTrust | None:
     event = (
         TrustGateEvent(
             kind=str(event_d["kind"]),
-            # The wire carries the event epoch as MJD TDB; the OD result
-            # follows the observations' scale (UTC), like the residuals and
-            # the fitted orbit epoch.
-            epoch=Epochs.from_kwargs(mjd=[float(event_d["epoch_mjd_tdb"])], scale="tdb").to_scale(
-                "utc"
-            ),
+            epoch=Epochs.from_kwargs(mjd=[float(event_d["epoch_mjd_tdb"])], scale="tdb"),
             body=event_d.get("body"),
             distance_au=event_d.get("distance_au"),
             nonlinearity=event_d.get("nonlinearity"),

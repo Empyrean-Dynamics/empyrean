@@ -579,6 +579,8 @@ def test_residual_marshaling_carries_every_observation_column():
         "sigma_ra_pre_timing_arcsec": "sigma_ra_pre_timing",
         "sigma_dec_pre_timing_arcsec": "sigma_dec_pre_timing",
         "sigma_radar_pre_timing": "sigma_radar_pre_timing",
+        "time_scale": "time_scales",
+        "obs_time_mjd": "obs_time_mjds",
     }
 
     table_columns = {f.name for f in table.table.schema}

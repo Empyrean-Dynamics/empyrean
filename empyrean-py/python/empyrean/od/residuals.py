@@ -54,8 +54,9 @@ class ObservationResults(qv.Table):
     ast_cat = qv.LargeStringColumn(nullable=True)
     """Star catalog used for astrometric reduction (ADES `astCat`)."""
     epochs = Epochs.as_column()
-    """Observation epochs as an :class:`~empyrean.Epochs` sub-table, in UTC
-    (ADES observation times are UTC by definition)."""
+    """Observation epochs as an :class:`~empyrean.Epochs` sub-table, in TDB.
+    ``time_scale`` and ``obs_time_mjd`` hold the time as the record stated
+    it."""
 
     # ── Core residuals ────────────────────────────────────
     ra_residual = qv.Float64Column()
@@ -229,6 +230,15 @@ class ObservationResults(qv.Table):
     """A radar row's sigma before the Earth-orientation terms: the record's
     reported sigma, seconds for a delay and hertz for a Doppler shift. Null
     on an optical row."""
+
+    # ── The time as stated ────────────────────────────────
+    time_scale = qv.LargeStringColumn(nullable=True)
+    """The scale the record states the time in: ``"utc"`` from 1960-01-01,
+    ``"ut"`` (Universal Time) before it, where UTC is undefined. Null only on
+    a row built without it."""
+    obs_time_mjd = qv.Float64Column(nullable=True)
+    """The observation time as the record stated it, an MJD in
+    ``time_scale``. ``epochs`` is the TDB instant it defines."""
 
     # ── Selection helpers ─────────────────────────────────
 

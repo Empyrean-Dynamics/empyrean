@@ -518,7 +518,9 @@ fn changed_wire_layouts_are_pinned_by_size_and_offset() {
         offset_of!(EmpyreanObservationResult, sigma_radar_pre_timing),
         400
     );
-    assert_eq!(size_of::<EmpyreanObservationResult>(), 408);
+    assert_eq!(offset_of!(EmpyreanObservationResult, obs_time_mjd), 408);
+    assert_eq!(offset_of!(EmpyreanObservationResult, time_scale), 416);
+    assert_eq!(size_of::<EmpyreanObservationResult>(), 424);
     assert_eq!(offset_of!(EmpyreanODObjectResult, od_detail), 11560);
     assert_eq!(size_of::<EmpyreanODObjectResult>(), 11680);
     assert_eq!(offset_of!(EmpyreanOdErrorDetail, row), 8);

@@ -590,7 +590,7 @@ it happened. A JSON file written in the older flat shape, whose `covariance`
 field the joint replaced, is refused by name on read.
 
 Residual files carry the **whole** `ObservationResidual` surface, all
-54 columns, not a projection of it: the `obs_id` / `object_id` join
+56 columns, not a projection of it: the `obs_id` / `object_id` join
 keys, the observatory code, catalog and epoch, the effective residual
 covariances, the complete rejection attribution (reason, criterion,
 threshold, effective threshold, information loss), the influence

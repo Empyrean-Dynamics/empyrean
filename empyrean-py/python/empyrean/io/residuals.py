@@ -80,6 +80,8 @@ def _residuals_to_dict(residuals: ObservationResults) -> dict[str, Any]:
         "sigma_ra_pre_timing": _f("sigma_ra_pre_timing_arcsec"),
         "sigma_dec_pre_timing": _f("sigma_dec_pre_timing_arcsec"),
         "sigma_radar_pre_timing": _f("sigma_radar_pre_timing"),
+        "time_scales": _s("time_scale"),
+        "obs_time_mjds": _f("obs_time_mjd"),
         "not_debiased": _s("not_debiased"),
         "noise_models": _s("noise_model"),
         "noise_model_nus": _f("noise_model_nu"),

@@ -155,6 +155,7 @@ fn base_residual() -> ObservationResidual {
         sigma_ra_pre_timing_arcsec: f64::NAN,
         sigma_dec_pre_timing_arcsec: f64::NAN,
         sigma_radar_pre_timing: None,
+        obs_time: None,
     }
 }
 

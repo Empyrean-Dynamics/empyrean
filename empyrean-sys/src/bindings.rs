@@ -4346,11 +4346,15 @@ pub struct EmpyreanObservationResult {
     pub sigma_dec_pre_timing_arcsec: f64,
     #[doc = " A radar row's sigma before the Earth-orientation terms: the record's\n reported sigma, seconds for a delay and hertz for a Doppler shift.\n NaN on an optical row."]
     pub sigma_radar_pre_timing: f64,
+    #[doc = " The observation time as the record stated it, an MJD in\n [`time_scale`](Self::time_scale). `epoch_mjd_tdb` is the TDB instant it\n defines. NaN in a caller-built row that states none. Appended after\n `sigma_radar_pre_timing`."]
+    pub obs_time_mjd: f64,
+    #[doc = " The scale of `obs_time_mjd`, an `EmpyreanTimeScale`: UTC (0) from\n 1960-01-01, UT (2) before it, where UTC is undefined. Read it only\n where `obs_time_mjd` is not NaN."]
+    pub time_scale: i32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of EmpyreanObservationResult"]
-        [::std::mem::size_of::<EmpyreanObservationResult>() - 408usize];
+        [::std::mem::size_of::<EmpyreanObservationResult>() - 424usize];
     ["Alignment of EmpyreanObservationResult"]
         [::std::mem::align_of::<EmpyreanObservationResult>() - 8usize];
     ["Offset of field: EmpyreanObservationResult::obs_id"]
@@ -4467,6 +4471,10 @@ const _: () = {
         [::std::mem::offset_of!(EmpyreanObservationResult, sigma_dec_pre_timing_arcsec) - 392usize];
     ["Offset of field: EmpyreanObservationResult::sigma_radar_pre_timing"]
         [::std::mem::offset_of!(EmpyreanObservationResult, sigma_radar_pre_timing) - 400usize];
+    ["Offset of field: EmpyreanObservationResult::obs_time_mjd"]
+        [::std::mem::offset_of!(EmpyreanObservationResult, obs_time_mjd) - 408usize];
+    ["Offset of field: EmpyreanObservationResult::time_scale"]
+        [::std::mem::offset_of!(EmpyreanObservationResult, time_scale) - 416usize];
 };
 impl Default for EmpyreanObservationResult {
     fn default() -> Self {
@@ -10492,7 +10500,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_error_location_free(&self, out: *mut EmpyreanErrorLocation) {
         (self.empyrean_error_location_free)(out)
     }
-    #[doc = " Retrieve the typed cause of the most recent observation-file refusal\n on this thread.\n\n The companion to `empyrean_last_error()`: [`empyrean_read_ades`]\n returns the engine's category and the prose names the line; this\n returns the line, the column, the offending value and which refusal it\n was, as fields. Read it immediately after the failing call: the next\n call that records an error clears it.\n\n Returns 0 and fills `out`. `out->code == EMPYREAN_ADES_ERROR_NONE`\n means the last error was not an observation-file refusal; it is not\n itself an error. Returns `-1` for a null `out` and `-99` on a caught\n panic; on a non-zero return `out` is left as the caller passed it.\n **The caller owns the filled struct and releases it with\n [`empyrean_ades_error_free`].**"]
+    #[doc = " Retrieve the typed cause of the most recent observation-file refusal\n on this thread.\n\n The companion to `empyrean_last_error()`: `empyrean_read_ades`\n returns the engine's category and the prose names the line; this\n returns the line, the column, the offending value and which refusal it\n was, as fields. Read it immediately after the failing call: the next\n call that records an error clears it.\n\n Returns 0 and fills `out`. `out->code == EMPYREAN_ADES_ERROR_NONE`\n means the last error was not an observation-file refusal; it is not\n itself an error. Returns `-1` for a null `out` and `-99` on a caught\n panic; on a non-zero return `out` is left as the caller passed it.\n **The caller owns the filled struct and releases it with\n [`empyrean_ades_error_free`].**"]
     pub unsafe fn empyrean_last_ades_error(&self, out: *mut EmpyreanAdesError) -> i32 {
         (self.empyrean_last_ades_error)(out)
     }
@@ -11166,7 +11174,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_od_result_free(&self, result: *mut EmpyreanODResult) {
         (self.empyrean_od_result_free)(result)
     }
-    #[doc = " Evaluate residuals for a single orbit against observations.\n\n # A supplied joint covariance changes nothing here\n\n Evaluation measures how well a FIXED orbit predicts observations; it\n forms no prior and performs no estimation, so an orbit carrying a\n state↔Marsden border or a wide carrier scores exactly as the same\n orbit without one. Nothing is dropped: there is simply nothing for\n the joint to affect, and this result type carries no orbit to echo\n one back on. The nine other orbit-reading entry points consume it."]
+    #[doc = " Evaluate residuals for a single orbit against observations.\n\n # A supplied joint covariance changes nothing here\n\n Evaluation measures how well a FIXED orbit predicts observations; it\n forms no prior and performs no estimation, so an orbit carrying a\n state↔Marsden border or a wide carrier scores exactly as the same\n orbit without one. Nothing is dropped: there is simply nothing for\n the joint to affect, and this result type carries no orbit to echo\n one back on. The nine other orbit-reading entry points consume it.\n\n # Radar rows\n\n `radar` and `num_radar` carry the radar (delay and Doppler) rows of the\n orbit's own object, fitted or scored with the optical rows exactly as\n `empyrean_determine` takes them. `null` with `0` is none; `null` with a\n count is refused, as are radar rows with no optical row and a radar row\n whose object is not the orbit's `object_id` (an orbit that names none takes\n the rows as given). Every radar result reaches the caller: the rows carry\n residual, influence, test and minimal detectable bias, and the summary,\n the warnings and the acceptability numbers are joint over both families."]
     pub unsafe fn empyrean_evaluate(
         &self,
         ctx: *const EmpyreanContext,
@@ -11193,7 +11201,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_evaluate_result_free(&self, result: *mut EmpyreanEvaluateResult) {
         (self.empyrean_evaluate_result_free)(result)
     }
-    #[doc = " Refine a single orbit estimate with new observations using a\n Bayesian prior."]
+    #[doc = " Refine a single orbit estimate with new observations using a\n Bayesian prior.\n\n # Radar rows\n\n `radar` and `num_radar` carry the radar (delay and Doppler) rows of the\n orbit's own object, fitted or scored with the optical rows exactly as\n `empyrean_determine` takes them. `null` with `0` is none; `null` with a\n count is refused, as are radar rows with no optical row and a radar row\n whose object is not the orbit's `object_id` (an orbit that names none takes\n the rows as given). Every radar result reaches the caller: the rows carry\n residual, influence, test and minimal detectable bias, and the summary,\n the warnings and the acceptability numbers are joint over both families."]
     pub unsafe fn empyrean_refine(
         &self,
         ctx: *const EmpyreanContext,
@@ -11280,7 +11288,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_propagation_result_free(&self, result: *mut EmpyreanPropagationResult) {
         (self.empyrean_propagation_result_free)(result)
     }
-    #[doc = " Resolved-kind tagged covariance at every output epoch for one orbit,\n Cartesian basis. On success `out_series` owns the array; free with\n [`empyrean_tagged_covariance_series_free`]. On error `out_series` is\n left null and the detail is on `empyrean_last_error()`.\n\n # Safety\n `result` must be a valid pointer returned by `empyrean_propagate`;\n `out_series` must be a valid pointer to write the result into."]
+    #[doc = " Resolved-kind tagged covariance at every output epoch for one orbit,\n Cartesian basis. On success `out_series` owns the array; free with\n [`empyrean_tagged_covariance_series_free`]. On error `out_series` is\n left null and the detail is on `empyrean_last_error()`.\n\n # An orbit the propagation failed\n\n An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and\n no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`\n carries its id, its index and the engine's own reason, and the error\n location its id and index), and the return code is the failure's core\n category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`\n did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read\n `outcomes[orbit_index].status` first to tell the two apart.\n\n # Safety\n `result` must be a valid pointer returned by `empyrean_propagate`;\n `out_series` must be a valid pointer to write the result into."]
     pub unsafe fn empyrean_propagation_covariance_series_cartesian(
         &self,
         result: *const EmpyreanPropagationResult,
@@ -11289,7 +11297,7 @@ impl EmpyreanLib {
     ) -> i32 {
         (self.empyrean_propagation_covariance_series_cartesian)(result, orbit_index, out_series)
     }
-    #[doc = " The full WIDE joint (the state block together with the state↔parameter\n border and carrier) at a single `(orbit_index, epoch_index)`, as one\n packed joint.\n\n # Why this is a separate call\n\n The inline `orbit_cov` on each [`EmpyreanPropagatedState`] is the\n STATE-ONLY resolved covariance; the wide off-diagonal blocks ride the\n covariance series instead. This accessor hands back the wide joint for a\n single epoch so a caller need not walk the whole series.\n\n # Absence is reported, never fabricated\n\n The wide joint lives on the covariance series, which is a SUBSEQUENCE of\n the output epochs (a sigma row the cloud was short at, or a withheld\n orbit, carries none). The requested epoch is matched in the series by\n value; an epoch the series does not carry is refused BY NAME, never\n returned as an empty joint.\n\n # Ownership\n\n On success `out` owns the joint's heap triangle; release it with\n [`empyrean_orbit_covariance_free`]. On any non-zero return `out` is\n untouched and there is nothing to free.\n\n # Returns\n\n The same `EMPYREAN_TAGGED_COV_*` codes as the covariance-series\n accessors, so a caller branches on one set.\n\n # Safety\n `result` and `out` must be valid pointers; `result` from\n `empyrean_propagate`."]
+    #[doc = " The full WIDE joint (the state block together with the state↔parameter\n border and carrier) at a single `(orbit_index, epoch_index)`, as one\n packed joint.\n\n # Why this is a separate call\n\n The inline `orbit_cov` on each [`EmpyreanPropagatedState`] is the\n STATE-ONLY resolved covariance; the wide off-diagonal blocks ride the\n covariance series instead. This accessor hands back the wide joint for a\n single epoch so a caller need not walk the whole series.\n\n # Absence is reported, never fabricated\n\n The wide joint lives on the covariance series, which is a SUBSEQUENCE of\n the output epochs (a sigma row the cloud was short at, or a withheld\n orbit, carries none). The requested epoch is matched in the series by\n value; an epoch the series does not carry is refused BY NAME, never\n returned as an empty joint.\n\n # Ownership\n\n On success `out` owns the joint's heap triangle; release it with\n [`empyrean_orbit_covariance_free`]. On any non-zero return `out` is\n untouched and there is nothing to free.\n\n # Returns\n\n The same `EMPYREAN_TAGGED_COV_*` codes as the covariance-series\n accessors, so a caller branches on one set.\n\n # An orbit the propagation failed\n\n An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and\n no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`\n carries its id, its index and the engine's own reason, and the error\n location its id and index), and the return code is the failure's core\n category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`\n did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read\n `outcomes[orbit_index].status` first to tell the two apart.\n\n # Safety\n `result` and `out` must be valid pointers; `result` from\n `empyrean_propagate`."]
     pub unsafe fn empyrean_propagation_joint_at(
         &self,
         result: *const EmpyreanPropagationResult,
@@ -11303,7 +11311,7 @@ impl EmpyreanLib {
     pub unsafe fn empyrean_orbit_covariance_free(&self, cov: *mut EmpyreanPackedJoint) {
         (self.empyrean_orbit_covariance_free)(cov)
     }
-    #[doc = " Resolved-kind tagged covariance at a single `(orbit_index,\n epoch_index)`, Cartesian basis (the gm-free point query). `out` is\n written on success.\n\n The covariance is the engine's own for that row, the one the propagated\n state publishes and `empyrean_propagation_joint_at` returns, with the\n expansion index the engine attached to it. A row the engine holds none for\n is refused (`EMPYREAN_TAGGED_COV_SAMPLE_COVARIANCE_MISSING`, with the\n engine's reason in the last error where it names one) and never rebuilt from\n the sensitivity chain. Free `out->joint` with\n `empyrean_orbit_covariance_free`.\n\n # Safety\n `result` and `out` must be valid pointers; `result` from `empyrean_propagate`."]
+    #[doc = " Resolved-kind tagged covariance at a single `(orbit_index,\n epoch_index)`, Cartesian basis (the gm-free point query). `out` is\n written on success.\n\n The covariance is the engine's own for that row, the one the propagated\n state publishes and `empyrean_propagation_joint_at` returns, with the\n expansion index the engine attached to it. A row the engine holds none for\n is refused (`EMPYREAN_TAGGED_COV_SAMPLE_COVARIANCE_MISSING`, with the\n engine's reason in the last error where it names one) and never rebuilt from\n the sensitivity chain. Free `out->joint` with\n `empyrean_orbit_covariance_free`.\n\n # An orbit the propagation failed\n\n An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and\n no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`\n carries its id, its index and the engine's own reason, and the error\n location its id and index), and the return code is the failure's core\n category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`\n did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read\n `outcomes[orbit_index].status` first to tell the two apart.\n\n # Safety\n `result` and `out` must be valid pointers; `result` from `empyrean_propagate`."]
     pub unsafe fn empyrean_propagation_covariance_at_cartesian(
         &self,
         result: *const EmpyreanPropagationResult,

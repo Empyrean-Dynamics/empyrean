@@ -57,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use crate::ephemeris::EmpyreanEphemerisEntry;
 use crate::od::EmpyreanObservationResult;
 use crate::propagate::{EmpyreanEvent, EmpyreanOrbit};
+use crate::time::EmpyreanTimeScale;
 use crate::{CoordinateState, set_last_error};
 
 mod orbit_record;
@@ -2596,6 +2597,9 @@ struct ResidualRow {
     sigma_ra_pre_timing_arcsec: f64,
     sigma_dec_pre_timing_arcsec: f64,
     sigma_radar_pre_timing: Option<f64>,
+    // The time as stated and its scale: both null on a row that states none.
+    time_scale: Option<&'static str>,
+    obs_time_mjd: Option<f64>,
 }
 
 /// The file name of a row's error law.
@@ -2683,76 +2687,97 @@ fn rejection_reason_str(code: i32) -> std::borrow::Cow<'static, str> {
     })
 }
 
-fn residuals_to_rows(observations: &[EmpyreanObservationResult]) -> Vec<ResidualRow> {
+/// The file name of a stated time's scale, as the orbit files write theirs.
+fn observation_scale_str(code: i32) -> Result<&'static str, String> {
+    match code {
+        c if c == EmpyreanTimeScale::UTC as i32 => Ok("utc"),
+        c if c == EmpyreanTimeScale::UT as i32 => Ok("ut"),
+        other => Err(format!(
+            "time_scale {other} is not the scale of a stated observation time (expected 0=UTC, 2=UT)"
+        )),
+    }
+}
+
+fn residuals_to_rows(
+    observations: &[EmpyreanObservationResult],
+) -> Result<Vec<ResidualRow>, String> {
     observations
         .iter()
-        .map(|o| ResidualRow {
-            object_id: cstr_or_empty(o.object_id),
-            obs_id: cstr_or_empty(o.obs_id),
-            // Fixed 4-byte NUL-padded field, not a pointer.
-            obs_code: String::from_utf8_lossy(&o.obs_code)
-                .trim_end_matches('\0')
-                .to_string(),
-            ast_cat: cstr_or_empty(o.ast_cat),
-            epoch_mjd_tdb: o.epoch_mjd_tdb,
-            ra_residual_arcsec: o.ra_residual_arcsec,
-            dec_residual_arcsec: o.dec_residual_arcsec,
-            chi2: o.chi2,
-            dof: o.dof as i32,
-            probability: o.probability,
-            selected: o.selected != 0,
-            residual_cov_ra: o.residual_cov_ra,
-            residual_cov_dec: o.residual_cov_dec,
-            residual_cov_corr: o.residual_cov_corr,
-            rejection_reason: rejection_reason_str(o.rejection_reason).into_owned(),
-            rejection_criterion: o.rejection_criterion,
-            rejection_threshold: o.rejection_threshold,
-            rejection_effective_threshold: o.rejection_effective_threshold,
-            rejection_information_loss: o.rejection_information_loss,
-            cooks_distance: o.cooks_distance,
-            leverage: o.leverage,
-            fractional_information: o.fractional_information,
-            along_track_arcsec: o.along_track_arcsec,
-            cross_track_arcsec: o.cross_track_arcsec,
-            along_track_error_arcsec: o.along_track_error_arcsec,
-            cross_track_error_arcsec: o.cross_track_error_arcsec,
-            track_position_angle_deg: o.track_position_angle_deg,
-            influence_information_loss: o.influence_information_loss,
-            along_cross_covariance_arcsec2: o.along_cross_covariance_arcsec2,
-            radar_residual: o.radar_residual,
-            radar_chi2: o.radar_chi2,
-            radar_probability: o.radar_probability,
-            radar_variance: o.radar_variance,
-            radar_dof: (o.has_radar != 0).then_some(o.radar_dof as i32),
-            has_radar: o.has_radar != 0,
-            // Empty on optical rows: the discriminator is `has_radar`,
-            // and naming a kind for a row that has none would be a lie.
-            radar_kind: if o.has_radar == 0 {
-                String::new()
-            } else if o.radar_kind == crate::od::EMPYREAN_RADAR_KIND_DOPPLER {
-                "doppler".to_string()
-            } else {
-                "delay".to_string()
-            },
-            noise_model: noise_model_str(o.noise_model).to_string(),
-            noise_model_nu: o.noise_model_nu,
-            robust_weight: o.robust_weight,
-            sigma_ra_used_arcsec: o.sigma_ra_used_arcsec,
-            sigma_dec_used_arcsec: o.sigma_dec_used_arcsec,
-            sigma_eff_ra_arcsec: o.sigma_eff_ra_arcsec,
-            sigma_eff_dec_arcsec: o.sigma_eff_dec_arcsec,
-            sigma_source: sigma_source_str(o.sigma_source).to_string(),
-            sigma_scale_applied: o.sigma_scale_applied,
-            type_reading: type_reading_str(o.type_reading).to_string(),
-            radar_minimal_detectable_bias: Some(o.radar_minimal_detectable_bias)
-                .filter(|v| !v.is_nan()),
-            radar_set_statistic: Some(o.radar_set_statistic).filter(|v| !v.is_nan()),
-            not_debiased: not_debiased_str(o.not_debiased).to_string(),
-            rms_time_s: Some(o.rms_time_s).filter(|v| !v.is_nan()),
-            stamp_resolution_s: Some(o.stamp_resolution_s).filter(|v| !v.is_nan()),
-            sigma_ra_pre_timing_arcsec: o.sigma_ra_pre_timing_arcsec,
-            sigma_dec_pre_timing_arcsec: o.sigma_dec_pre_timing_arcsec,
-            sigma_radar_pre_timing: Some(o.sigma_radar_pre_timing).filter(|v| !v.is_nan()),
+        .map(|o| {
+            Ok(ResidualRow {
+                object_id: cstr_or_empty(o.object_id),
+                obs_id: cstr_or_empty(o.obs_id),
+                // Fixed 4-byte NUL-padded field, not a pointer.
+                obs_code: String::from_utf8_lossy(&o.obs_code)
+                    .trim_end_matches('\0')
+                    .to_string(),
+                ast_cat: cstr_or_empty(o.ast_cat),
+                epoch_mjd_tdb: o.epoch_mjd_tdb,
+                ra_residual_arcsec: o.ra_residual_arcsec,
+                dec_residual_arcsec: o.dec_residual_arcsec,
+                chi2: o.chi2,
+                dof: o.dof as i32,
+                probability: o.probability,
+                selected: o.selected != 0,
+                residual_cov_ra: o.residual_cov_ra,
+                residual_cov_dec: o.residual_cov_dec,
+                residual_cov_corr: o.residual_cov_corr,
+                rejection_reason: rejection_reason_str(o.rejection_reason).into_owned(),
+                rejection_criterion: o.rejection_criterion,
+                rejection_threshold: o.rejection_threshold,
+                rejection_effective_threshold: o.rejection_effective_threshold,
+                rejection_information_loss: o.rejection_information_loss,
+                cooks_distance: o.cooks_distance,
+                leverage: o.leverage,
+                fractional_information: o.fractional_information,
+                along_track_arcsec: o.along_track_arcsec,
+                cross_track_arcsec: o.cross_track_arcsec,
+                along_track_error_arcsec: o.along_track_error_arcsec,
+                cross_track_error_arcsec: o.cross_track_error_arcsec,
+                track_position_angle_deg: o.track_position_angle_deg,
+                influence_information_loss: o.influence_information_loss,
+                along_cross_covariance_arcsec2: o.along_cross_covariance_arcsec2,
+                radar_residual: o.radar_residual,
+                radar_chi2: o.radar_chi2,
+                radar_probability: o.radar_probability,
+                radar_variance: o.radar_variance,
+                radar_dof: (o.has_radar != 0).then_some(o.radar_dof as i32),
+                has_radar: o.has_radar != 0,
+                // Empty on optical rows: the discriminator is `has_radar`,
+                // and naming a kind for a row that has none would be a lie.
+                radar_kind: if o.has_radar == 0 {
+                    String::new()
+                } else if o.radar_kind == crate::od::EMPYREAN_RADAR_KIND_DOPPLER {
+                    "doppler".to_string()
+                } else {
+                    "delay".to_string()
+                },
+                noise_model: noise_model_str(o.noise_model).to_string(),
+                noise_model_nu: o.noise_model_nu,
+                robust_weight: o.robust_weight,
+                sigma_ra_used_arcsec: o.sigma_ra_used_arcsec,
+                sigma_dec_used_arcsec: o.sigma_dec_used_arcsec,
+                sigma_eff_ra_arcsec: o.sigma_eff_ra_arcsec,
+                sigma_eff_dec_arcsec: o.sigma_eff_dec_arcsec,
+                sigma_source: sigma_source_str(o.sigma_source).to_string(),
+                sigma_scale_applied: o.sigma_scale_applied,
+                type_reading: type_reading_str(o.type_reading).to_string(),
+                radar_minimal_detectable_bias: Some(o.radar_minimal_detectable_bias)
+                    .filter(|v| !v.is_nan()),
+                radar_set_statistic: Some(o.radar_set_statistic).filter(|v| !v.is_nan()),
+                not_debiased: not_debiased_str(o.not_debiased).to_string(),
+                rms_time_s: Some(o.rms_time_s).filter(|v| !v.is_nan()),
+                stamp_resolution_s: Some(o.stamp_resolution_s).filter(|v| !v.is_nan()),
+                sigma_ra_pre_timing_arcsec: o.sigma_ra_pre_timing_arcsec,
+                sigma_dec_pre_timing_arcsec: o.sigma_dec_pre_timing_arcsec,
+                sigma_radar_pre_timing: Some(o.sigma_radar_pre_timing).filter(|v| !v.is_nan()),
+                time_scale: if o.obs_time_mjd.is_nan() {
+                    None
+                } else {
+                    Some(observation_scale_str(o.time_scale)?)
+                },
+                obs_time_mjd: Some(o.obs_time_mjd).filter(|v| !v.is_nan()),
+            })
         })
         .collect()
 }
@@ -2777,6 +2802,7 @@ enum Cell<'a> {
     OptI32(Option<i32>),
     Bool(bool),
     Str(&'a str),
+    OptStr(Option<&'a str>),
 }
 
 /// A residual file column: its wire name, its parquet type, and how to
@@ -3066,12 +3092,22 @@ static RESIDUAL_COLUMNS: &[ResidualColumn] = &[
         data_type: DataType::Float64,
         get: |r| Cell::OptF64(r.sigma_radar_pre_timing),
     },
+    ResidualColumn {
+        name: "time_scale",
+        data_type: DataType::Utf8,
+        get: |r| Cell::OptStr(r.time_scale),
+    },
+    ResidualColumn {
+        name: "obs_time_mjd",
+        data_type: DataType::Float64,
+        get: |r| Cell::OptF64(r.obs_time_mjd),
+    },
 ];
 
 /// The residual columns that can be absent: the radar degrees of freedom on
 /// a row with no radar reading, the Student-t degrees of freedom of a
 /// Gaussian row, and the time fields a row states or has none of.
-const RESIDUAL_NULLABLE_COLUMNS: [&str; 7] = [
+const RESIDUAL_NULLABLE_COLUMNS: [&str; 9] = [
     "radar_dof",
     "noise_model_nu",
     "radar_minimal_detectable_bias",
@@ -3079,6 +3115,8 @@ const RESIDUAL_NULLABLE_COLUMNS: [&str; 7] = [
     "rms_time_s",
     "stamp_resolution_s",
     "sigma_radar_pre_timing",
+    "time_scale",
+    "obs_time_mjd",
 ];
 
 fn write_residual_rows_parquet(path: &Path, rows: &[ResidualRow]) -> Result<(), String> {
@@ -3099,6 +3137,7 @@ fn write_residual_rows_parquet(path: &Path, rows: &[ResidualRow]) -> Result<(), 
                 (Cell::I32(v), Builder::I32(b)) => b.append_value(v),
                 (Cell::Bool(v), Builder::Bool(b)) => b.append_value(v),
                 (Cell::Str(v), Builder::Str(b)) => b.append_value(v),
+                (Cell::OptStr(v), Builder::Str(b)) => b.append_option(v),
                 _ => return Err(format!("residual column {} type mismatch", col.name)),
             }
         }
@@ -3122,6 +3161,7 @@ fn write_residual_rows_csv(path: &Path, rows: &[ResidualRow]) -> Result<(), Stri
                 Cell::OptI32(v) => v.map(|v| v.to_string()).unwrap_or_default(),
                 Cell::Bool(v) => v.to_string(),
                 Cell::Str(v) => v.to_string(),
+                Cell::OptStr(v) => v.unwrap_or_default().to_string(),
             })
             .collect();
         wtr.write_record(&record)
@@ -3152,6 +3192,9 @@ fn write_residual_rows_json(path: &Path, rows: &[ResidualRow]) -> Result<(), Str
                         .unwrap_or(serde_json::Value::Null),
                     Cell::Bool(v) => serde_json::Value::Bool(v),
                     Cell::Str(v) => serde_json::Value::String(v.to_string()),
+                    Cell::OptStr(v) => v
+                        .map(|v| serde_json::Value::String(v.to_string()))
+                        .unwrap_or(serde_json::Value::Null),
                 };
                 map.insert(col.name.to_string(), v);
             }
@@ -3170,7 +3213,7 @@ pub unsafe extern "C" fn empyrean_residuals_write_parquet(
     num_obs: usize,
 ) -> i32 {
     array_in_op(path, obs_ptr, num_obs, |p, slice| {
-        write_residual_rows_parquet(p, &residuals_to_rows(slice))
+        write_residual_rows_parquet(p, &residuals_to_rows(slice)?)
     })
 }
 
@@ -3182,7 +3225,7 @@ pub unsafe extern "C" fn empyrean_residuals_write_json(
     num_obs: usize,
 ) -> i32 {
     array_in_op(path, obs_ptr, num_obs, |p, slice| {
-        write_residual_rows_json(p, &residuals_to_rows(slice))
+        write_residual_rows_json(p, &residuals_to_rows(slice)?)
     })
 }
 
@@ -3194,7 +3237,7 @@ pub unsafe extern "C" fn empyrean_residuals_write_csv(
     num_obs: usize,
 ) -> i32 {
     array_in_op(path, obs_ptr, num_obs, |p, slice| {
-        write_residual_rows_csv(p, &residuals_to_rows(slice))
+        write_residual_rows_csv(p, &residuals_to_rows(slice)?)
     })
 }
 
@@ -5636,7 +5679,7 @@ mod residual_writer_tests {
     /// is the contract: it is written out here independently of
     /// [`RESIDUAL_COLUMNS`], so dropping a column from the schema fails
     /// the test rather than quietly shortening the file.
-    const EXPECTED_COLUMNS: [&str; 54] = [
+    const EXPECTED_COLUMNS: [&str; 56] = [
         "object_id",
         "obs_id",
         "obs_code",
@@ -5691,6 +5734,8 @@ mod residual_writer_tests {
         "sigma_ra_pre_timing_arcsec",
         "sigma_dec_pre_timing_arcsec",
         "sigma_radar_pre_timing",
+        "time_scale",
+        "obs_time_mjd",
     ];
 
     pub(super) fn tmp_dir(tag: &str) -> std::path::PathBuf {
@@ -5746,10 +5791,15 @@ mod residual_writer_tests {
     }
 
     fn write_all(dir: &std::path::Path, rows: &[EmpyreanObservationResult]) {
-        write_residual_rows_parquet(&dir.join("r.parquet"), &residuals_to_rows(rows))
-            .expect("parquet");
-        write_residual_rows_csv(&dir.join("r.csv"), &residuals_to_rows(rows)).expect("csv");
-        write_residual_rows_json(&dir.join("r.json"), &residuals_to_rows(rows)).expect("json");
+        write_residual_rows_parquet(
+            &dir.join("r.parquet"),
+            &residuals_to_rows(rows).expect("rows"),
+        )
+        .expect("parquet");
+        write_residual_rows_csv(&dir.join("r.csv"), &residuals_to_rows(rows).expect("rows"))
+            .expect("csv");
+        write_residual_rows_json(&dir.join("r.json"), &residuals_to_rows(rows).expect("rows"))
+            .expect("json");
     }
 
     fn parquet_columns(path: &std::path::Path) -> Vec<String> {

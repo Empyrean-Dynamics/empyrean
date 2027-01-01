@@ -260,7 +260,7 @@ pub unsafe fn empyrean_error_location_free(out: *mut EmpyreanErrorLocation) {
 /** Retrieve the typed cause of the most recent observation-file refusal
 on this thread.
 
-The companion to `empyrean_last_error()`: [`empyrean_read_ades`]
+The companion to `empyrean_last_error()`: `empyrean_read_ades`
 returns the engine's category and the prose names the line; this
 returns the line, the column, the offending value and which refusal it
 was, as fields. Read it immediately after the failing call: the next
@@ -1574,7 +1574,18 @@ forms no prior and performs no estimation, so an orbit carrying a
 state↔Marsden border or a wide carrier scores exactly as the same
 orbit without one. Nothing is dropped: there is simply nothing for
 the joint to affect, and this result type carries no orbit to echo
-one back on. The nine other orbit-reading entry points consume it.*/
+one back on. The nine other orbit-reading entry points consume it.
+
+# Radar rows
+
+`radar` and `num_radar` carry the radar (delay and Doppler) rows of the
+orbit's own object, fitted or scored with the optical rows exactly as
+`empyrean_determine` takes them. `null` with `0` is none; `null` with a
+count is refused, as are radar rows with no optical row and a radar row
+whose object is not the orbit's `object_id` (an orbit that names none takes
+the rows as given). Every radar result reaches the caller: the rows carry
+residual, influence, test and minimal detectable bias, and the summary,
+the warnings and the acceptability numbers are joint over both families.*/
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn empyrean_evaluate(
@@ -1606,7 +1617,18 @@ pub unsafe fn empyrean_evaluate_result_free(result: *mut EmpyreanEvaluateResult)
     unsafe { lib().empyrean_evaluate_result_free(result) }
 }
 /** Refine a single orbit estimate with new observations using a
-Bayesian prior.*/
+Bayesian prior.
+
+# Radar rows
+
+`radar` and `num_radar` carry the radar (delay and Doppler) rows of the
+orbit's own object, fitted or scored with the optical rows exactly as
+`empyrean_determine` takes them. `null` with `0` is none; `null` with a
+count is refused, as are radar rows with no optical row and a radar row
+whose object is not the orbit's `object_id` (an orbit that names none takes
+the rows as given). Every radar result reaches the caller: the rows carry
+residual, influence, test and minimal detectable bias, and the summary,
+the warnings and the acceptability numbers are joint over both families.*/
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn empyrean_refine(
@@ -1762,6 +1784,16 @@ Cartesian basis. On success `out_series` owns the array; free with
 [`empyrean_tagged_covariance_series_free`]. On error `out_series` is
 left null and the detail is on `empyrean_last_error()`.
 
+# An orbit the propagation failed
+
+An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and
+no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`
+carries its id, its index and the engine's own reason, and the error
+location its id and index), and the return code is the failure's core
+category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`
+did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read
+`outcomes[orbit_index].status` first to tell the two apart.
+
 # Safety
 `result` must be a valid pointer returned by `empyrean_propagate`;
 `out_series` must be a valid pointer to write the result into.*/
@@ -1805,6 +1837,16 @@ untouched and there is nothing to free.
 The same `EMPYREAN_TAGGED_COV_*` codes as the covariance-series
 accessors, so a caller branches on one set.
 
+# An orbit the propagation failed
+
+An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and
+no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`
+carries its id, its index and the engine's own reason, and the error
+location its id and index), and the return code is the failure's core
+category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`
+did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read
+`outcomes[orbit_index].status` first to tell the two apart.
+
 # Safety
 `result` and `out` must be valid pointers; `result` from
 `empyrean_propagate`.*/
@@ -1844,6 +1886,16 @@ is refused (`EMPYREAN_TAGGED_COV_SAMPLE_COVARIANCE_MISSING`, with the
 engine's reason in the last error where it names one) and never rebuilt from
 the sensitivity chain. Free `out->joint` with
 `empyrean_orbit_covariance_free`.
+
+# An orbit the propagation failed
+
+An orbit whose outcome is `EMPYREAN_ORBIT_OUTCOME_FAILED` has no rows and
+no covariance. Asking for it is refused naming the orbit (`empyrean_last_error`
+carries its id, its index and the engine's own reason, and the error
+location its id and index), and the return code is the failure's core
+category (`-1` invalid argument, `-2` missing data, `-3` transform, `-4`
+did not converge), not one of the `EMPYREAN_TAGGED_COV_*` codes: read
+`outcomes[orbit_index].status` first to tell the two apart.
 
 # Safety
 `result` and `out` must be valid pointers; `result` from `empyrean_propagate`.*/

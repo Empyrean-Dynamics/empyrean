@@ -62,6 +62,7 @@ fn residual(obs_id: &str, object_id: Option<&str>, ra: f64) -> ObservationResidu
         sigma_ra_pre_timing_arcsec: f64::NAN,
         sigma_dec_pre_timing_arcsec: f64::NAN,
         sigma_radar_pre_timing: None,
+        obs_time: None,
     }
 }
 

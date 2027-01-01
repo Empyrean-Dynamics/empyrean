@@ -16,6 +16,13 @@ recompiled. Every struct size below was read from `include/empyrean.h`.
 
 **Defaults**
 
+- A fit returns every time in TDB, on the Rust and Python channels as on the C
+  one: the residual epochs, the fitted orbit's epoch, `fit_epoch`, the trust
+  event and the delivery's encounter epochs. 0.11.0 returned them in UTC, about
+  69 s behind for a present-day epoch, so code that reads `epochs.mjd` as UTC
+  must call `to_utc()` or read the time as stated (`time_scale` and
+  `obs_time_mjd`, see New). An observation from before 1960 has no UTC, so no
+  result that holds one could be returned in it.
 - A fit's orbit is delivered about the Sun, or about the body the fit was made
   around. 0.11.0 delivered it about the solar-system barycentre. A state stored
   from a 0.11.0 fit differs from the same fit now by the Sun's barycentric
@@ -577,7 +584,7 @@ These structs changed size (bytes, 0.11.0 to now). `EmpyreanODResult` 8048 to
 11392, `EmpyreanODObjectResult` 8080 to 11680, `EmpyreanFitSummary` 184 to 520,
 `EmpyreanEvent` 304 to 720, `EmpyreanOrbit` 672 to 704, `EmpyreanPackedJoint` 56
 to 80, `EmpyreanObserver` 80 to 88, `EmpyreanObservation` 264 to 352,
-`EmpyreanObservationResult` 336 to 408, `EmpyreanPlanResult` 160 to 408,
+`EmpyreanObservationResult` 336 to 424, `EmpyreanPlanResult` 160 to 408,
 `EmpyreanPlanCandidate` 192 to 320, `EmpyreanVisibilityPoint` 120 to 152,
 `EmpyreanPropagationResult` 80 to 144, `EmpyreanPropagatedState` 2504 to 2576,
 `EmpyreanMixtureComponent` 136 to 224, `EmpyreanBPlane` 128 to 152,
@@ -604,7 +611,8 @@ appended member: `EmpyreanOrbit` 704 (`dv_frame` 696),
 (`seed_prior` 553), `EmpyreanPlannedObservation` 136 (`optical_catalog` 120,
 `optical_program` 128), `EmpyreanPlanningConfig` 168 (`weighting` 104),
 `EmpyreanPlanCandidate` 320 (`has_weighting` 248), `EmpyreanObservationResult`
-408 (`radar_minimal_detectable_bias` 344; the time members below from 368),
+424 (`radar_minimal_detectable_bias` 344; the time members below from 368;
+`obs_time_mjd` 408, `time_scale` 416),
 `EmpyreanObservation` 352 (`rms_time_s` 336, `prec_time_microday` 344),
 `EmpyreanResidualSummary` 248
 (`optical_chi2` 168), `EmpyreanODResult` 11392 (`not_debiased_counts` 11296,
@@ -1015,8 +1023,18 @@ that are new in this release are `#[non_exhaustive]`.
   behind its type (`type_reading`, appended to `EmpyreanObservationResult`; the
   `type_reading` column of every residual file). The residual files and the
   Python `ObservationResults` table also carry the noise-model law, the used and
-  effective sigma, the sigma source and the scale. The residual file has 49
-  columns, `ObservationResults` 48.
+  effective sigma, the sigma source and the scale. The residual file has 56
+  columns, `ObservationResults` 55.
+- Observations from before 1960 are fitted. 0.11.0 refused the object, because
+  UTC does not exist before 1960-01-01; their times are now read as Universal
+  Time and converted through a published model of TT minus UT1, whose error
+  enters the weight of the row. Every residual row states its time as the
+  record gave it beside the TDB epoch: `time_scale` (`"utc"`, or `"ut"` before
+  1960) and `obs_time_mjd`, in the Python table and the residual files;
+  `obs_time_mjd` and `time_scale` (an `EmpyreanTimeScale`) in
+  `EmpyreanObservationResult`; `ObservationResidual::obs_time` in Rust.
+  `Epochs.from_iso` and `Epoch::from_iso_utc` still refuse a date before 1960,
+  so read the start of such an arc from the residual rows.
 - Observers can be built from a UTC or UT stamp and keep the stamp on every
   record. C: `empyrean_get_observers_at` (an epoch and a scale per request) and
   the `stamp_scale` and `stamp_mjd` fields of the observer record

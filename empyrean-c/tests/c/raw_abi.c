@@ -274,6 +274,9 @@ static void check_timing_inputs(void) {
                 CHECK(isnan(o[1].rms_time_s), "row 1 states no clock error");
                 CHECK(o[2].sigma_ra_used_arcsec > o[2].sigma_ra_pre_timing_arcsec, "a 30 s clock error widens row 2");
                 CHECK(isnan(o[0].sigma_radar_pre_timing), "no radar row");
+                CHECK(o[0].time_scale == EMPYREAN_TIME_SCALE_UTC &&
+                          fabs((o[0].epoch_mjd_tdb - o[0].obs_time_mjd) * 86400.0 - 69.184) < 0.01,
+                      "the time as stated: scale %d, MJD %f", o[0].time_scale, o[0].obs_time_mjd);
             }
         }
         empyrean_determine_results_free(&res);
@@ -544,13 +547,15 @@ static void check_fit_result_fields(void) {
           "EmpyreanPlanningConfig layout = %zu", sizeof(struct EmpyreanPlanningConfig));
     CHECK(sizeof(struct EmpyreanPlanCandidate) == 320 && offsetof(struct EmpyreanPlanCandidate, has_weighting) == 248,
           "EmpyreanPlanCandidate layout = %zu", sizeof(struct EmpyreanPlanCandidate));
-    CHECK(sizeof(struct EmpyreanObservationResult) == 408 &&
+    CHECK(sizeof(struct EmpyreanObservationResult) == 424 &&
               offsetof(struct EmpyreanObservationResult, radar_minimal_detectable_bias) == 344 &&
               offsetof(struct EmpyreanObservationResult, rms_time_s) == 368 &&
               offsetof(struct EmpyreanObservationResult, stamp_resolution_s) == 376 &&
               offsetof(struct EmpyreanObservationResult, sigma_ra_pre_timing_arcsec) == 384 &&
               offsetof(struct EmpyreanObservationResult, sigma_dec_pre_timing_arcsec) == 392 &&
-              offsetof(struct EmpyreanObservationResult, sigma_radar_pre_timing) == 400,
+              offsetof(struct EmpyreanObservationResult, sigma_radar_pre_timing) == 400 &&
+              offsetof(struct EmpyreanObservationResult, obs_time_mjd) == 408 &&
+              offsetof(struct EmpyreanObservationResult, time_scale) == 416,
           "EmpyreanObservationResult layout = %zu", sizeof(struct EmpyreanObservationResult));
     CHECK(sizeof(struct EmpyreanObservation) == 352 && offsetof(struct EmpyreanObservation, rms_time_s) == 336 &&
               offsetof(struct EmpyreanObservation, prec_time_microday) == 344,

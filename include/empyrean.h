@@ -9777,6 +9777,19 @@ struct EmpyreanObservationResult {
      * NaN on an optical row.
      */
     double sigma_radar_pre_timing;
+    /**
+     * The observation time as the record stated it, an MJD in
+     * [`time_scale`](Self::time_scale). `epoch_mjd_tdb` is the TDB instant it
+     * defines. NaN in a caller-built row that states none. Appended after
+     * `sigma_radar_pre_timing`.
+     */
+    double obs_time_mjd;
+    /**
+     * The scale of `obs_time_mjd`, an `EmpyreanTimeScale`: UTC (0) from
+     * 1960-01-01, UT (2) before it, where UTC is undefined. Read it only
+     * where `obs_time_mjd` is not NaN.
+     */
+    int32_t time_scale;
 };
 
 /**

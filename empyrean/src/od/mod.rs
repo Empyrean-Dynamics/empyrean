@@ -309,7 +309,6 @@ impl Context {
         );
         unsafe { empyrean_sys::empyrean_evaluate_result_free(&mut result) };
 
-        let residuals = residuals_in_observation_scale(residuals)?;
         Ok(EvaluateResult {
             residuals,
             summary,
@@ -514,7 +513,6 @@ impl BuiltSystem {
         );
         unsafe { empyrean_sys::empyrean_evaluate_result_free(&mut result) };
 
-        let residuals = residuals_in_observation_scale(residuals)?;
         Ok(EvaluateResult {
             residuals,
             summary,
@@ -677,14 +675,13 @@ fn ffi_od_result_to_rust(
 ) -> crate::error::Result<DetermineResult> {
     let orbit = ffi_od_result_orbit(result)?;
     let posterior = ffi_od_result_posterior(result)?;
-    let delivery = Delivery::from_ffi(result, crate::TimeScale::UTC)?;
+    let delivery = Delivery::from_ffi(result, crate::TimeScale::TDB)?;
     let residuals = unsafe {
         std::slice::from_raw_parts(result.observations, result.num_observations)
             .iter()
             .map(ObservationResidual::from_ffi)
             .collect()
     };
-    let residuals = residuals_in_observation_scale(residuals)?;
     let summary = ResidualSummary::from_ffi(&result.summary);
     let acceptability = AcceptabilityReport::from_ffi(&result.acceptability);
     let force_model_used = match result.force_model_used {
@@ -777,11 +774,7 @@ fn ffi_od_result_to_rust(
         .transpose()?;
     let photometry =
         (result.has_photometry != 0).then(|| PhotometryResult::from_ffi(&result.photometry));
-    // The trust event is part of the OD result, so its epoch comes back in
-    // the observations' scale (UTC), like the residuals and the orbit epoch.
-    let covariance_trust = CovarianceTrust::from_ffi(result)
-        .map(|ct| ct.into_scale(crate::TimeScale::UTC))
-        .transpose()?;
+    let covariance_trust = CovarianceTrust::from_ffi(result);
     Ok(DetermineResult {
         orbit,
         posterior,
@@ -794,8 +787,7 @@ fn ffi_od_result_to_rust(
             result.posterior.vz,
         ],
         posterior_covariance: result.posterior.covariance,
-        fit_epoch: crate::Epoch::from_mjd_tdb(result.fit_epoch_mjd_tdb)
-            .to_scale(crate::TimeScale::UTC)?,
+        fit_epoch: crate::Epoch::from_mjd_tdb(result.fit_epoch_mjd_tdb),
         delivery,
         covariance_mean_offset: (result.has_covariance_mean_offset != 0)
             .then_some(result.covariance_mean_offset),
@@ -887,24 +879,6 @@ fn ffi_od_result_to_rust(
 /// is what `evaluate` / `refine` / `propagate` /
 /// `compute_impact_probabilities` accept directly, no reconstruction, no
 /// silently-dropped force model.
-/// Re-express residual epochs in the observations' scale.
-///
-/// Engine residual epochs cross the FFI as MJD TDB; ADES observations are
-/// UTC by definition, so an OD result follows that input-table scale: the
-/// residual epochs and the fitted orbit epoch alike (parity with the Python
-/// OD result). These are requested observation instants, converted once.
-fn residuals_in_observation_scale(
-    residuals: Vec<ObservationResidual>,
-) -> crate::error::Result<Vec<ObservationResidual>> {
-    residuals
-        .into_iter()
-        .map(|mut r| {
-            r.epoch = r.epoch.to_scale(crate::TimeScale::UTC)?;
-            Ok(r)
-        })
-        .collect()
-}
-
 /// Carry the seed's photometry onto the fitted orbit and its posterior, unless
 /// the fit solved photometry of its own. The result of the fit has no
 /// photometry slot, so without this the fitted orbit would predict no
@@ -973,7 +947,7 @@ fn ffi_orbit_from_state(
     // the elements and the covariance together, so the two describe one
     // basis. The Cartesian state is on the result beside it
     // ([`DetermineResult::cartesian`]).
-    let epoch = crate::Epoch::from_mjd_tdb(s.epoch_mjd_tdb).to_scale(crate::TimeScale::UTC)?;
+    let epoch = crate::Epoch::from_mjd_tdb(s.epoch_mjd_tdb);
     let mut state = match result.orbit_representation {
         r if r == empyrean_sys::EMPYREAN_REPRESENTATION_CARTESIAN as i32 => {
             crate::CoordinateState::cartesian(epoch, elements, frame, origin)

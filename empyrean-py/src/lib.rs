@@ -5811,6 +5811,8 @@ fn add_residuals_to_dict(
     let mut sigma_ra_pre_timings: Vec<f64> = Vec::with_capacity(n);
     let mut sigma_dec_pre_timings: Vec<f64> = Vec::with_capacity(n);
     let mut sigma_radar_pre_timings: Vec<f64> = Vec::with_capacity(n);
+    let mut time_scales: Vec<Option<&'static str>> = Vec::with_capacity(n);
+    let mut obs_time_mjds: Vec<f64> = Vec::with_capacity(n);
     let mut not_debiaseds: Vec<Option<&'static str>> = Vec::with_capacity(n);
     // The weight each row was fitted with.
     let mut noise_models: Vec<&'static str> = Vec::with_capacity(n);
@@ -5866,6 +5868,13 @@ fn add_residuals_to_dict(
         sigma_ra_pre_timings.push(r.sigma_ra_pre_timing_arcsec);
         sigma_dec_pre_timings.push(r.sigma_dec_pre_timing_arcsec);
         sigma_radar_pre_timings.push(r.sigma_radar_pre_timing.unwrap_or(f64::NAN));
+        let (scale, mjd) = match r.obs_time {
+            Some(empyrean::ObservationStamp::Utc(m)) => (Some("utc"), m),
+            Some(empyrean::ObservationStamp::Ut(m)) => (Some("ut"), m),
+            None => (None, f64::NAN),
+        };
+        time_scales.push(scale);
+        obs_time_mjds.push(mjd);
         not_debiaseds.push(r.not_debiased.map(|t| t.name()));
         noise_models.push(r.noise_model.name());
         noise_model_nus.push(r.noise_model.nu());
@@ -5984,6 +5993,8 @@ fn add_residuals_to_dict(
         "sigma_radar_pre_timing",
         PyArray1::from_vec(py, sigma_radar_pre_timings),
     )?;
+    dict.set_item("time_scales", time_scales)?;
+    dict.set_item("obs_time_mjds", PyArray1::from_vec(py, obs_time_mjds))?;
     dict.set_item("not_debiased", not_debiaseds)?;
     dict.set_item("noise_models", noise_models)?;
     dict.set_item("noise_model_nus", PyArray1::from_vec(py, noise_model_nus))?;
@@ -10445,6 +10456,11 @@ fn pydict_to_residuals(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Obser
     let sigma_ra_pre_timings = optional_floats("sigma_ra_pre_timing")?;
     let sigma_dec_pre_timings = optional_floats("sigma_dec_pre_timing")?;
     let sigma_radar_pre_timings = optional_floats("sigma_radar_pre_timing")?;
+    let obs_time_mjds = optional_floats("obs_time_mjds")?;
+    let time_scales: Vec<Option<String>> = match dict.get_item("time_scales")? {
+        Some(v) => v.extract()?,
+        None => Vec::new(),
+    };
     let noise_models = strs("noise_models")?;
     let noise_model_nus = floats("noise_model_nus")?;
     let robust_weights = floats("robust_weights")?;
@@ -10572,6 +10588,23 @@ fn pydict_to_residuals(dict: &Bound<'_, PyDict>) -> PyResult<Vec<empyrean::Obser
                 .get(i)
                 .copied()
                 .filter(|v| !v.is_nan()),
+            obs_time: match (
+                obs_time_mjds.get(i).copied().filter(|v| !v.is_nan()),
+                time_scales
+                    .get(i)
+                    .and_then(|s| s.as_deref())
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (Some(m), Some("utc")) => Some(empyrean::ObservationStamp::Utc(m)),
+                (Some(m), Some("ut")) => Some(empyrean::ObservationStamp::Ut(m)),
+                (None, None) => None,
+                (mjd, scale) => {
+                    return Err(PyValueError::new_err(format!(
+                        "residual row {i}: obs_time_mjd {mjd:?} with time_scale {scale:?}; a \
+                         stated time has both, and its scale is \"utc\" or \"ut\""
+                    )));
+                }
+            },
             not_debiased: match not_debiased_names.get(i).map(String::as_str) {
                 None | Some("") => None,
                 Some(name) => Some(empyrean::NotDebiased::from_name(name)),

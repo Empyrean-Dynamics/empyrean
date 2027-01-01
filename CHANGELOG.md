@@ -1286,6 +1286,11 @@ that are new in this release are `#[non_exhaustive]`.
   whose `DT` was already fitted is refused at either epoch, as it was in 0.11.0;
   refine all its observations from the original seed instead. Fits that solve
   A1, A2 and A3 without `DT` are not affected.
+- Several processes started at the same moment can fail to initialise with `I/O
+  error: No such file or directory (os error 2)`, when a data file has changed
+  upstream since the last start: each of them replaces the same file. Run the
+  failed ones again, or start one process first and the rest after it. Threads
+  of one process are not affected.
 - An orbit fit that combines optical and radar observations can stop without
   declaring convergence although it has reached its solution, and whether it
   does can turn on a change of tens of metres in one observatory's

@@ -798,8 +798,12 @@ on under the variable.
 ## Known issues
 
 The [CHANGELOG](CHANGELOG.md) lists every defect known in this release. The
-one a reader of this page is most likely to meet:
+ones a reader of this page is most likely to meet:
 
+- One observation whose reported RA/Dec correlation is exactly 1 or -1 fails the
+  fit of its whole object. The Minor Planet Center publishes one such row for
+  Apophis (an occultation, station 275, May 2021); drop it before fitting the
+  live record, as the CHANGELOG shows.
 - An orbit fit that combines optical and radar observations can stop without
   declaring convergence although it has reached its solution, and whether it
   does can turn on a change of tens of metres in one observatory's

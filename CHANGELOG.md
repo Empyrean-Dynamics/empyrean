@@ -1266,6 +1266,22 @@ that are new in this release are `#[non_exhaustive]`.
 
 ### Known issues
 
+- One observation whose reported RA/Dec correlation is exactly 1 or -1 fails the
+  fit of its whole object: `reported rmsCorr must lie strictly between -1 and
+  1`. Other objects in the same call are fitted. The Minor Planet Center
+  publishes one such row for Apophis (an occultation, station 275, May 2021), so
+  a fit of its live record is refused until the row is dropped:
+  `obs.apply_mask(pc.fill_null(pc.less(pc.abs(obs.rms_corr), 1.0), True))` in
+  Python, with `import pyarrow.compute as pc`. 0.11.0 ignored the correlation.
+- A fit that solves the outgassing delay time `DT` with a prior can be refused
+  although it is right, with the message that a parameter "is marked solved but
+  the observations carry no information on it". The check after the fit misreads
+  the prior; the fits it discards agree with the same fit made at the seed's own
+  epoch to 0.001 sigma. A first `refine` from a seed works with
+  `output_epoch=OutputEpoch(mode=OutputEpochMode.IOD_EPOCH)`. Updating an orbit
+  whose `DT` was already fitted is refused at either epoch, as it was in 0.11.0;
+  refine all its observations from the original seed instead. Fits that solve
+  A1, A2 and A3 without `DT` are not affected.
 - An orbit fit that combines optical and radar observations can stop without
   declaring convergence although it has reached its solution, and whether it
   does can turn on a change of tens of metres in one observatory's

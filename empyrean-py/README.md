@@ -1368,7 +1368,7 @@ stable internal APIs but do not contain their implementations.
 Cloning the repository will not let you build a working empyrean
 from source; install the published wheel.
 
-Copyright © 2024-2026 Joachim Moeyens. All rights reserved.
+Copyright © 2024-2027 Joachim Moeyens. All rights reserved.
 
 ## Links
 

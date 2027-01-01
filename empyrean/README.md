@@ -1292,7 +1292,7 @@ Source code in this crate is licensed under the
 runtime it loads at runtime is governed by a separate proprietary
 binary license; see the main repository for the dual-license breakdown.
 
-Copyright © 2024-2026 Joachim Moeyens. All rights reserved.
+Copyright © 2024-2027 Joachim Moeyens. All rights reserved.
 
 ## Links
 

@@ -876,4 +876,4 @@ grant. Use the published binary distribution (`pip install
 empyrean`, the C dylib, the CLI binary) and treat it as the unit of
 deployment.
 
-Copyright © 2024-2026 Joachim Moeyens. All rights reserved.
+Copyright © 2024-2027 Joachim Moeyens. All rights reserved.

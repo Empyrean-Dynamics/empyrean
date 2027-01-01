@@ -17,7 +17,7 @@ project = _meta["Name"]
 release = _meta["Version"]
 version = release
 author = _meta["Author-email"].split("<")[0].strip()
-copyright = "2024-2026, Joachim Moeyens"
+copyright = "2024-2027, Joachim Moeyens"
 
 # ── Extensions ───────────────────────────────────────────────────────
 

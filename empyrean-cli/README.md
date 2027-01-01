@@ -735,4 +735,4 @@ runtime the binary loads at run time is governed by a separate
 proprietary binary license; see the main repository for the
 dual-license breakdown.
 
-Copyright © 2024-2026 Joachim Moeyens. All rights reserved.
+Copyright © 2024-2027 Joachim Moeyens. All rights reserved.

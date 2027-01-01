@@ -70,7 +70,11 @@ recompiled. Every struct size below was read from `include/empyrean.h`.
   and catalogue, and applies the paper's nightly law to CCD-class rows only: a
   night of four rows or fewer keeps its sigma, a longer night inflates it by
   \\(\sqrt{N/4}\\). 0.11.0 deweighted every night by \\(1/\sqrt{N}\\) with a
-  0.5 day gap. The default `additional_layers` is empty on every channel. A
+  0.5 day gap. The default `additional_layers` is empty on every channel,
+  where 0.11.0 held the nightly layer there. Code that turned the deweighting
+  off by emptying that list, or by passing a list without a nightly layer, now
+  leaves it on, and no error says so: set `preset_nightly` to false
+  (`preset_nightly_off` to 1 in C, `--no-nightly` on the command line). A
   `NIGHTLY_DEWEIGHTING` layer you add takes the place of the preset's own, in
   gap and in scope, and two are refused. The layer gains `scope` (Rust
   `NightlyScope`, C `nightly_scope`, Python `nightly_scope`): every optical row

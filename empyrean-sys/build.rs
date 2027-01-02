@@ -45,8 +45,8 @@ const REPO: &str = "Empyrean-Dynamics/empyrean";
 mod header_pin;
 
 /// SHA-256 of each `libempyrean-<target>.tar.gz` release asset, pinned to this
-/// crate version. Regenerated and pinned by `.github/workflows/release.yml`
-/// at publish time (one `<asset-stem> <sha256>` pair per line; `#` comments
+/// crate version. Pinned by `.github/workflows/prepare-release.yml` before the
+/// tag is cut (one `<asset-stem> <sha256>` pair per line; `#` comments
 /// ignored).
 const CHECKSUMS: &str = include_str!("checksums.txt");
 

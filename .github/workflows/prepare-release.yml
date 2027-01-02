@@ -139,8 +139,8 @@ jobs:
           echo "All distribution channels at version $want."
 
   # ── Build the libempyrean tarballs that the release will serve ──────────
-  # Identical packaging to release.yml's c-lib job. These exact tarballs (NOT a
-  # rebuild) are what get pinned and reused, so the hash holds end to end.
+  # release.yml puts these exact tarballs (NOT a rebuild) on the release page, so
+  # the pinned hash holds end to end.
   build-libs:
     name: Build libempyrean (${{ matrix.os }})
     needs: verify

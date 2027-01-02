@@ -8,6 +8,11 @@ name: Release
 # hash-pinned libempyrean tarballs; it reuses the exact tarballs prepared in
 # step 1, re-verifies them against the committed empyrean-sys/checksums.txt,
 # and fails closed on any mismatch. Run prepare-release.yml before tagging.
+# Nothing is published until every build has passed and the release page is
+# complete as a draft. Each job can be run again: if one fails for a reason
+# outside the tree, use "Re-run failed jobs" on the same run. Not "Re-run all
+# jobs": that builds the wheels again, and other bytes cannot replace published
+# ones.
 # Once PyPI and crates.io have both published a final tag, the last job
 # fast-forwards the `release` branch to it (see `release-branch` below).
 on:
@@ -17,7 +22,7 @@ on:
 
 permissions:
   contents: write
-  # `gh run download` (publish-crates) reuses the libempyrean tarballs that
+  # `gh run download` (release-page) reuses the libempyrean tarballs that
   # prepare-release.yml built, so this workflow needs to read another run's
   # artifacts. Setting any permission explicitly drops the rest to none, so
   # actions:read must be named even though contents:write is the obvious one.
@@ -183,9 +188,9 @@ jobs:
   # The hash-pinned libempyrean-<target>.tar.gz assets are built and pinned by
   # prepare-release.yml BEFORE this tag is cut, because they are not
   # reproducible; re-building here would change their bytes and break
-  # verification against the committed checksums. publish-crates downloads those
+  # verification against the committed checksums. release-page downloads those
   # exact tarballs from the Prepare Release run, re-verifies them against
-  # empyrean-sys/checksums.txt, and serves them from the release.
+  # empyrean-sys/checksums.txt, and puts them on the release page.
 
   # ── Build the macOS wheels (arm64 + x86_64, abi3) ──────────
   # One abi3 wheel per arch (cp310-abi3-macosx_*): the pyo3/abi3-py310 feature
@@ -373,122 +378,23 @@ jobs:
           name: ${{ matrix.artifact }}
           path: target/wheels/*.whl
 
-  # ── Publish wheels to PyPI ─────────────────────────────────
-  publish-pypi:
-    name: Publish wheel to PyPI
-    needs: [wheels-linux, wheels-macos]
+  # ── Prepare the release page, as a draft ────────────────────
+  # Needs every build, and both publish jobs need this one: nothing that
+  # cannot be taken back happens, and no approval is asked for, until all
+  # wheels and command-line programs are built, the prepared engine libraries
+  # match their pinned checksums, and the page holds its text and all files.
+  # Each publish job makes the page public before it publishes anything.
+  release-page:
+    name: Prepare the release page
+    needs: [cli, wheels-linux, wheels-macos]
     runs-on: ubuntu-latest
-    # Trusted Publishing (OIDC): no token. `id-token: write` mints the OIDC
-    # token PyPI verifies against the trusted-publisher config (repo +
-    # workflow + environment). The `pypi` environment SHOULD carry a
-    # required-reviewer gate so this job pauses for manual approval; the
-    # guard step below fails the job CLOSED if that gate is not actually
-    # configured, so a publish can never run unreviewed.
-    environment: pypi
-    permissions:
-      id-token: write
     steps:
-      - name: Require an armed reviewer gate (fail closed)
-        env:
-          # Needs read access to environment settings: a classic PAT with
-          # `repo` scope, or a fine-grained token with Administration:read.
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          set -uo pipefail
-          env_name=pypi
-          if ! rules=$(gh api "repos/${{ github.repository }}/environments/${env_name}" \
-                          --jq '[.protection_rules[].type] | join(",")' 2>/tmp/gate_err); then
-            echo "::error::Cannot read the '${env_name}' environment. The token (GH_PAT) needs"
-            echo "repo scope (classic) or Administration:read (fine-grained) to inspect it."
-            cat /tmp/gate_err || true
-            exit 1
-          fi
-          echo "'${env_name}' protection rules: ${rules:-<none>}"
-          case "$rules" in
-            *required_reviewers*) echo "OK: '${env_name}' requires a reviewer before publishing." ;;
-            *) echo "::error::'${env_name}' has no required-reviewers gate. Refusing to publish unreviewed."
-               echo "Arm it: repo Settings > Environments > ${env_name} > Required reviewers, then re-run."
-               exit 1 ;;
-          esac
+      - uses: actions/checkout@v4
 
-      - name: Download wheels
+      - name: Download this run's wheels and command-line programs
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      - name: Stage wheels for upload
-        run: |
-          mkdir -p dist
-          find artifacts -name '*.whl' -exec cp {} dist/ \;
-          ls -la dist
-
-      - name: Publish to PyPI (Trusted Publishing / OIDC)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
-          skip-existing: true
-
-  # ── Publish Rust crates to crates.io ────────────────────────
-  # Sequenced: empyrean-sys → empyrean → empyrean-cli, with a
-  # pause for the index to catch up between dependent crates.
-  # empyrean-c is `publish = false` (cdylib only) and is not
-  # pushed to crates.io.
-  publish-crates:
-    name: Publish to crates.io
-    needs: [verify]
-    runs-on: ubuntu-latest
-    # The `crates-io` environment SHOULD carry a required-reviewer gate (and,
-    # ideally, hold CARGO_REGISTRY_TOKEN as an environment-scoped secret) so
-    # all three crate publishes pause for manual approval. The guard step
-    # below fails the job CLOSED if that gate is not configured, so the
-    # publishes can never run unreviewed.
-    environment: crates-io
-    # `cargo publish` verifies each crate by building it from the packaged
-    # tarball, where build.rs's CARGO_MANIFEST_DIR-relative path to the engine
-    # no longer resolves. Point empyrean-sys's build.rs at the libempyrean built
-    # below so the verify build can resolve and record a path. The library is
-    # opened at run time (not linked) and the bindings are pre-generated, so
-    # there is no header / libclang dependency.
-    env:
-      EMPYREAN_LIB_DIR: ${{ github.workspace }}/target/release
-    steps:
-      - name: Require an armed reviewer gate (fail closed)
-        env:
-          # Needs read access to environment settings: a classic PAT with
-          # `repo` scope, or a fine-grained token with Administration:read.
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          set -uo pipefail
-          env_name=crates-io
-          if ! rules=$(gh api "repos/${{ github.repository }}/environments/${env_name}" \
-                          --jq '[.protection_rules[].type] | join(",")' 2>/tmp/gate_err); then
-            echo "::error::Cannot read the '${env_name}' environment. The token (GH_PAT) needs"
-            echo "repo scope (classic) or Administration:read (fine-grained) to inspect it."
-            cat /tmp/gate_err || true
-            exit 1
-          fi
-          echo "'${env_name}' protection rules: ${rules:-<none>}"
-          case "$rules" in
-            *required_reviewers*) echo "OK: '${env_name}' requires a reviewer before publishing." ;;
-            *) echo "::error::'${env_name}' has no required-reviewers gate. Refusing to publish unreviewed."
-               echo "Arm it: repo Settings > Environments > ${env_name} > Required reviewers, then re-run."
-               exit 1 ;;
-          esac
-
-      - uses: actions/checkout@v4
-
-      - name: Configure git for private dependencies
-        run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
-
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          rustflags: ""
-
-      # Build libempyrean so `cargo publish`'s verification step can resolve its
-      # path (via EMPYREAN_LIB_DIR). It is opened at run time, not linked.
-      - name: Build libempyrean (release)
-        run: cargo build -p empyrean-c --release
 
       # ── Release automation for the crates.io download path ─────────────
       # empyrean-sys's published build.rs downloads the prebuilt libempyrean for
@@ -497,16 +403,15 @@ jobs:
       # are not reproducible, so they are NOT rebuilt here: prepare-release.yml
       # built and pinned them before the tag was cut. Reuse the exact tarballs
       # from that run, re-verify them against the committed hashes (fail closed
-      # on any mismatch, no regeneration, no silent fallback), and serve them
-      # from the release so the published hashes match the artifacts byte for
+      # on any mismatch, no regeneration, no silent fallback), and put them on
+      # the release page so the published hashes match the artifacts byte for
       # byte. (The FFI bindings are pre-generated and committed (see
       # empyrean-sys/src/bindings.rs), so nothing is regenerated at publish time.)
-      - name: Reuse, verify, and serve the prepared libempyrean tarballs
+      - name: Reuse and verify the prepared libempyrean tarballs
         env:
-          # The default workflow token inherits this workflow's `contents:
-          # write` (gh release create/upload) and `actions: read` (gh run
-          # download / list). GH_PAT is scoped only for reading environment
-          # settings.
+          # The default workflow token inherits this workflow's `actions: read`
+          # (gh run download / list). GH_PAT is scoped only for reading
+          # environment settings.
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -627,76 +532,155 @@ jobs:
           fi
           echo "Verified ${pinned} pinned tarball(s), all matching the prepared bytes."
 
-          # Serve the verified tarballs from the release so build.rs can download
-          # them the instant the crate is live; the Create Release job finalises
-          # the notes afterwards. These are the prepared bytes, so they match the
-          # committed hashes exactly.
-          gh release view "$tag" >/dev/null 2>&1 \
-            || gh release create "$tag" --prerelease --title "$tag" --notes "Publishing…"
-          find libempyrean-dist -name 'libempyrean-*.tar.gz' \
-            -exec gh release upload "$tag" {} --clobber \;
-          echo "Verified and served libempyrean tarballs for ${tag}."
-
-      - name: Publish empyrean-sys
+      # The page's text is the annotated tag message. checkout fetches the tag
+      # without its annotation.
+      - name: Write the page
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p empyrean-sys --allow-dirty
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          python3 scripts/release-page.py draft "${GITHUB_REF_NAME}" artifacts libempyrean-dist
 
-      - name: Wait for crates.io to index empyrean-sys
-        run: sleep 30
-
-      - name: Publish empyrean
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p empyrean --allow-dirty
-
-      - name: Wait for crates.io to index empyrean
-        run: sleep 30
-
-      - name: Publish empyrean-cli
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p empyrean-cli --allow-dirty
-
-  # ── Create GitHub Release ──────────────────────────────────
-  release:
-    name: Create Release
-    needs: [cli, wheels-linux, wheels-macos, publish-pypi, publish-crates]
+  # ── Publish wheels to PyPI ─────────────────────────────────
+  publish-pypi:
+    name: Publish wheel to PyPI
+    needs: [release-page]
     runs-on: ubuntu-latest
+    # Trusted Publishing (OIDC): no token. `id-token: write` mints the OIDC
+    # token PyPI verifies against the trusted-publisher config (repo +
+    # workflow + environment). The `pypi` environment SHOULD carry a
+    # required-reviewer gate so this job pauses for manual approval; the
+    # guard step below fails the job CLOSED if that gate is not actually
+    # configured, so a publish can never run unreviewed.
+    environment: pypi
+    permissions:
+      id-token: write
+      # To make the release page public.
+      contents: write
     steps:
+      - name: Require an armed reviewer gate (fail closed)
+        env:
+          # Needs read access to environment settings: a classic PAT with
+          # `repo` scope, or a fine-grained token with Administration:read.
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -uo pipefail
+          env_name=pypi
+          if ! rules=$(gh api "repos/${{ github.repository }}/environments/${env_name}" \
+                          --jq '[.protection_rules[].type] | join(",")' 2>/tmp/gate_err); then
+            echo "::error::Cannot read the '${env_name}' environment. The token (GH_PAT) needs"
+            echo "repo scope (classic) or Administration:read (fine-grained) to inspect it."
+            cat /tmp/gate_err || true
+            exit 1
+          fi
+          echo "'${env_name}' protection rules: ${rules:-<none>}"
+          case "$rules" in
+            *required_reviewers*) echo "OK: '${env_name}' requires a reviewer before publishing." ;;
+            *) echo "::error::'${env_name}' has no required-reviewers gate. Refusing to publish unreviewed."
+               echo "Arm it: repo Settings > Environments > ${env_name} > Required reviewers, then re-run."
+               exit 1 ;;
+          esac
+
       - uses: actions/checkout@v4
 
-      - name: Download all artifacts
+      - name: Make the release page public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-page.py publish "${GITHUB_REF_NAME}"
+
+      - name: Download wheels
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: List artifacts
-        run: find artifacts -type f | sort
-
-      - name: Extract tag annotation as release notes
-        id: notes
+      - name: Stage wheels for upload
         run: |
-          tag="${GITHUB_REF#refs/tags/}"
-          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
-          {
-            echo 'body<<__EOF__'
-            git tag -l --format='%(contents)' "$tag"
-            echo '__EOF__'
-          } >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          find artifacts -name '*.whl' -exec cp {} dist/ \;
+          ls -la dist
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Publish to PyPI (Trusted Publishing / OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          # Use the annotated tag message as the release body (not GitHub's
-          # auto-generated changelog). Pre-release tags (-rc/-beta/-alpha) are
-          # flagged so the final vX.Y.Z stays the "Latest" release.
-          body: ${{ steps.notes.outputs.body }}
-          generate_release_notes: false
-          prerelease: ${{ contains(github.ref_name, 'rc') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}
-          files: |
-            artifacts/**/*.tar.gz
-            artifacts/**/*.whl
+          packages-dir: dist
+          skip-existing: true
+
+  # ── Publish Rust crates to crates.io ────────────────────────
+  # Sequenced: empyrean-sys → empyrean → empyrean-cli, each once
+  # the index lists the one before it.
+  # empyrean-c is `publish = false` (cdylib only) and is not
+  # pushed to crates.io.
+  publish-crates:
+    name: Publish to crates.io
+    needs: [release-page]
+    runs-on: ubuntu-latest
+    # The `crates-io` environment SHOULD carry a required-reviewer gate (and,
+    # ideally, hold CARGO_REGISTRY_TOKEN as an environment-scoped secret) so
+    # all three crate publishes pause for manual approval. The guard step
+    # below fails the job CLOSED if that gate is not configured, so the
+    # publishes can never run unreviewed.
+    environment: crates-io
+    # `cargo publish` verifies each crate by building it from the packaged
+    # tarball, where build.rs's CARGO_MANIFEST_DIR-relative path to the engine
+    # no longer resolves. Point empyrean-sys's build.rs at the libempyrean built
+    # below so the verify build can resolve and record a path. The library is
+    # opened at run time (not linked) and the bindings are pre-generated, so
+    # there is no header / libclang dependency.
+    env:
+      EMPYREAN_LIB_DIR: ${{ github.workspace }}/target/release
+    steps:
+      - name: Require an armed reviewer gate (fail closed)
+        env:
+          # Needs read access to environment settings: a classic PAT with
+          # `repo` scope, or a fine-grained token with Administration:read.
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -uo pipefail
+          env_name=crates-io
+          if ! rules=$(gh api "repos/${{ github.repository }}/environments/${env_name}" \
+                          --jq '[.protection_rules[].type] | join(",")' 2>/tmp/gate_err); then
+            echo "::error::Cannot read the '${env_name}' environment. The token (GH_PAT) needs"
+            echo "repo scope (classic) or Administration:read (fine-grained) to inspect it."
+            cat /tmp/gate_err || true
+            exit 1
+          fi
+          echo "'${env_name}' protection rules: ${rules:-<none>}"
+          case "$rules" in
+            *required_reviewers*) echo "OK: '${env_name}' requires a reviewer before publishing." ;;
+            *) echo "::error::'${env_name}' has no required-reviewers gate. Refusing to publish unreviewed."
+               echo "Arm it: repo Settings > Environments > ${env_name} > Required reviewers, then re-run."
+               exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+
+      - name: Configure git for private dependencies
+        run: git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf "ssh://git@github.com/"
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      # Build libempyrean so `cargo publish`'s verification step can resolve its
+      # path (via EMPYREAN_LIB_DIR). It is opened at run time, not linked.
+      - name: Build libempyrean (release)
+        run: cargo build -p empyrean-c --release
+
+      # The crates' build script downloads the engine library from the release
+      # page, so the page has to be public before the first crate is.
+      - name: Make the release page public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-page.py publish "${GITHUB_REF_NAME}"
+
+      # Skips a crate that is already on crates.io from this commit, and retries
+      # a server error, so this job can be run again after any failure.
+      - name: Publish the crates, dependencies first
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: python3 scripts/publish-crates.py empyrean-sys empyrean empyrean-cli
 
   # ── Move the `release` branch to this tag ───────────────────────────
   # The coding-agent plugin (plugins/empyrean) is served from the `release`
@@ -711,7 +695,7 @@ jobs:
   # so that is seen.
   release-branch:
     name: Move the release branch
-    needs: [release]
+    needs: [publish-pypi, publish-crates]
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
